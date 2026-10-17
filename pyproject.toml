@@ -5,6 +5,7 @@ description = "abra — local push-to-talk dictation for macOS (engine + replace
 requires-python = ">=3.11"
 dependencies = [
     "parakeet-mlx",
+    "mlx",
     "sounddevice",
     "soundfile",
     "numpy",

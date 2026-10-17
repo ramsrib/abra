@@ -7,6 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 import soundfile as sf
 
@@ -57,3 +58,9 @@ class Stt:
             return self._model.transcribe(wav_path).text.strip()
         finally:
             wav_path.unlink(missing_ok=True)
+            # MLX caches freed Metal buffers for reuse (limit defaults to
+            # ~0.95× RAM), and each clip length allocates different sizes:
+            # in a repro the cache grew ~0.25GB per clip while active memory
+            # stayed at 1.2GB; the engine's footprint hit 16GB after 15 days.
+            # Dropping it after each call costs ~45ms; model weights stay.
+            mx.clear_cache()

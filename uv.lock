@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.13'",
@@ -12,6 +12,7 @@ name = "abra"
 version = "0.2.0"
 source = { editable = "." }
 dependencies = [
+    { name = "mlx" },
     { name = "numba" },
     { name = "numpy" },
     { name = "parakeet-mlx" },
@@ -22,6 +23,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "mlx" },
     { name = "numba", specifier = ">=0.60" },
     { name = "numpy" },
     { name = "parakeet-mlx" },

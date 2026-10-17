@@ -27,9 +27,11 @@ The third notebook, complementing the other two:
 - [ ] **STT bench (experiment 02)** — blocked on ~30 hand-corrected clips in
   `clips/clips.db` (`corrected` column; workflow in the clips section of the
   old experiment notes / `make stats`).
-- [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use (see
-  EXPERIMENTS findings). If it recurs: periodic `mx.clear_cache()` or
-  idle-unload with ~1.3s reload cost.
+- [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use, and to
+  16GB after 15 days (2026-10-17). Not a leak: active memory flat at 1.2GB,
+  the MLX buffer cache grew ~0.25GB per clip. 0.2.8 clears it after every
+  transcription. Close this once a multi-day run stays near ~1.3GB
+  (`footprint $(pgrep -f bin/abra-engine)`).
 - [ ] **Per-app paste matrix** — AX insertion where supported, ⌘V fallback;
   test clipboard-restore races in Electron apps.
 - [ ] **First-word clipping check** — resuming the paused AVAudioEngine on

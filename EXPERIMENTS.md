@@ -20,6 +20,7 @@ real package (`abra/engine` + `abra/shell`). What it established:
 | 2026-07-16 | v2 emitted all-`<unk>` for a 6.9s English clip (2046ms). Re-run later on the same wav: perfect transcript from the same model. Transient runtime corruption, plausibly Metal under memory pressure — watch for recurrence. |
 | 2026-07-17 | Latency spikes (800–1400ms vs ~250ms baseline) cluster after idle gaps — model paged out. Confirmed from clips.db: 859ms avg <30s idle → 1650ms avg >5m idle, max 8.8s. Led to the engine keep-warm heartbeat. |
 | 2026-07-18 | Hard hang, Ctrl+C-immune. `sample` showed a CoreAudio lock-order deadlock between PortAudio's stream stop and the HAL IO thread — triggered by per-clip stream start/stop churn. Fix: one persistent mic stream, tones via afplay, transcription on a worker thread, exit via os._exit. Also: process footprint grew to 5.9GB after ~a day — watch memory over long sessions. |
+| 2026-10-17 | Engine footprint 16GB after 15 days uptime, nearly all IOAccelerator (Metal) regions, mostly swapped. Repro: active memory flat at 1.21GB while `mx.get_cache_memory()` grew ~0.25GB per varying-length clip (8.5GB after 30) — MLX's buffer cache, whose default limit is min(1.5× recommended working set, 0.95× RAM), ~22.8GiB on this 24GB M2. `mx.clear_cache()` after each transcription holds it at 0 for ~45ms/clip; a 512MB cache limit cost ~200ms/clip instead. Shipped in 0.2.8. |
 | 2026-07-16→18 | Mishear collection became the personal-dictionary seed rules (vocab.toml) and its test set. |
 
 ### STT engine bench
