@@ -25,6 +25,7 @@ mac: # build + run the native Swift shell from the terminal (dev loop)
 	cd shells/mac && swift run
 
 app: # bundle Abra.app, sign with Developer ID, install to /Applications
+	@./scripts/check-install.sh "$(SIGN_ID)"
 	cd shells/mac && swift build -c release
 	rm -rf /Applications/Abra.app
 	mkdir -p /Applications/Abra.app/Contents/MacOS
