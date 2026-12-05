@@ -40,10 +40,37 @@ The third notebook, complementing the other two:
 
 ## Operational knowledge
 
-- **Release**: `make release` does everything (build → sign → notarize →
-  staple → zip → GitHub release → cask bump). Notary credentials in `.env`
-  (App Store Connect API key, same convention as sibling projects).
-  Bump `CFBundleShortVersionString` + `CFBundleVersion` first.
+- **Release**: bump `CFBundleShortVersionString` + `CFBundleVersion`, push
+  to `main`, then `gh workflow run release -R ramsrib/abra` (`gh run watch`
+  follows it). The workflow runs `scripts/release.sh` (build → sign →
+  notarize → staple → zip → GitHub release → cask bump) on a GitHub-hosted
+  Mac. `make release` runs the same script on a Mac that holds the
+  Developer ID identity and a `.env` with the notary key (`.env.example`).
+- **Releasing from GitHub: secrets** (set once from the Mac with the
+  Developer ID key; same certificate and notary key as temple):
+
+  | Secret | Value |
+  |---|---|
+  | `DEVELOPER_ID_P12` | Developer ID Application cert + private key, exported from Keychain Access as `.p12`, base64 |
+  | `DEVELOPER_ID_P12_PASSWORD` | the password chosen at export |
+  | `NOTARY_KEY_P8` | contents of `AuthKey_<KEYID>.p8` |
+  | `NOTARY_KEY_ID` / `NOTARY_ISSUER` | its Key ID / Issuer ID |
+  | `TAP_TOKEN` | fine-grained PAT, repo `ramsrib/homebrew-tap`, Contents read/write (the cask bump) |
+
+  ```sh
+  base64 -i developer-id.p12 | gh secret set DEVELOPER_ID_P12 -R ramsrib/abra
+  gh secret set DEVELOPER_ID_P12_PASSWORD -R ramsrib/abra
+  gh secret set NOTARY_KEY_P8 -R ramsrib/abra < ~/.appstoreconnect/private_keys/AuthKey_<KEYID>.p8
+  gh secret set NOTARY_KEY_ID -R ramsrib/abra
+  gh secret set NOTARY_ISSUER -R ramsrib/abra
+  gh secret set TAP_TOKEN -R ramsrib/abra
+  ```
+  The workflow refuses to run (before building) until all six are set.
+- **`make app` guards the installed app**: it refuses to replace
+  `/Applications/Abra.app` with a build signed by another team or ad-hoc
+  (no Developer ID on that Mac), since macOS would re-ask for mic,
+  Accessibility and Input Monitoring. Dev builds: `make mac`.
+  Override: `ALLOW_RESIGN=1 make app`.
 - **After any upgrade/release, quit and relaunch the app** — see zombie
   instance above.
 - **Shell log**: `~/Library/Logs/abra-shell.log` — engine lifecycle, engine

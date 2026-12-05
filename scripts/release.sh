@@ -2,17 +2,24 @@
 # abra release — the whole pipeline, atomically:
 #   build → sign → notarize → staple → zip → GitHub release → tap sha/version bump
 # Fails loudly at any step; never leaves the release asset and the cask out of sync.
-# Needs: .env with NOTARY_* (see .env.example), gh authenticated, tap checkout nearby.
+# Needs: NOTARY_* (from .env on a Mac, see .env.example; from secrets in CI),
+# a Developer ID identity in the keychain, gh authenticated, a tap checkout
+# ($TAP, default ~/Projects/active/homebrew-tap).
+# Runs from a Mac or from .github/workflows/release.yml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 [[ -z $(git status --porcelain) ]] || { echo "!! working tree not clean"; exit 1; }
-set -a; source ./.env; set +a
+if [[ -f .env ]]; then set -a; source ./.env; set +a; fi
 KEY="${NOTARY_KEY_PATH/#\~/$HOME}"
 [[ -f $KEY ]] || { echo "!! notary key missing: $KEY"; exit 1; }
 
 VERSION=$(plutil -extract CFBundleShortVersionString raw shells/mac/Sources/AbraShell/Info.plist)
 echo "== releasing abra $VERSION"
+
+# Never publish an ad-hoc build: it would install as a different app.
+grep -q '"Developer ID Application' <<<"$(security find-identity -v -p codesigning)" \
+    || { echo "!! no Developer ID Application identity in the keychain"; exit 1; }
 
 make app
 
@@ -36,10 +43,11 @@ to /Applications, and set up the engine per the README."
 if gh release view "v$VERSION" >/dev/null 2>&1; then
     gh release upload "v$VERSION" "$ZIP" --clobber
 else
-    gh release create "v$VERSION" "$ZIP" --title "abra $VERSION" --notes "$NOTES"
+    gh release create "v$VERSION" "$ZIP" --target "$(git rev-parse HEAD)" \
+        --title "abra $VERSION" --notes "$NOTES"
 fi
 
-TAP="$HOME/Projects/active/homebrew-tap"
+TAP="${TAP:-$HOME/Projects/active/homebrew-tap}"
 sed -i '' \
     -e "s/^  version \".*\"/  version \"$VERSION\"/" \
     -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" \
