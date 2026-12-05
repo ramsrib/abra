@@ -748,6 +748,50 @@ final class HotkeyTap {
 
 // MARK: - app
 
+/// The status button's tooltip, changed only while the pointer is over it.
+/// Reassigning `toolTip` on every state change (hotkey-driven, pointer usually
+/// far from the menu bar) made the tooltip pop up wherever the pointer was and
+/// stay until the abra icon was hovered and left. Likely cause: AppKit's
+/// tooltip manager missed the pointer leaving the status-bar window, so each
+/// re-registration showed the tip at the current pointer location. An update
+/// made while the pointer is elsewhere clears the tooltip (dismissing a stuck
+/// one) and the text is applied when the pointer next enters the button.
+final class StatusTooltip: NSObject {
+    private weak var button: NSStatusBarButton?
+    private var latest = ""
+
+    init(_ button: NSStatusBarButton) {
+        self.button = button
+        super.init()
+        button.addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self, userInfo: nil))
+    }
+
+    func set(_ text: String) {
+        latest = text
+        apply()
+    }
+
+    // AppKit sends mouseEntered:/mouseExited: to a tracking area's owner; the
+    // explicit selectors pin that (a `with:` label would export mouseEnteredWith:).
+    @objc(mouseEntered:) func mouseEntered(_ event: NSEvent) { apply() }
+    @objc(mouseExited:) func mouseExited(_ event: NSEvent) {}
+
+    private var pointerInside: Bool {
+        guard let button, let window = button.window, window.isVisible else { return false }
+        let inWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        return button.visibleRect.contains(button.convert(inWindow, from: nil))
+    }
+
+    private func apply() {
+        guard let button else { return }
+        let want: String? = pointerInside ? latest : nil
+        if button.toolTip != want { button.toolTip = want }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusLine: NSMenuItem!  // visible only while starting or on error
@@ -763,9 +807,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recording = false  // hotkey held; guards stale audio callbacks
     private var captureId = 0
     private var captureFailed = false  // this press's mic never came up
+    private var tooltip: StatusTooltip!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        tooltip = StatusTooltip(statusItem.button!)
         let menu = NSMenu()
         statusLine = NSMenuItem(title: "starting…", action: nil, keyEquivalent: "")
         menu.addItem(statusLine)
@@ -1004,7 +1050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setIcon(_ symbol: String, help: String) {
         statusItem.button?.image = NSImage(systemSymbolName: symbol,
                                            accessibilityDescription: "abra")
-        statusItem.button?.toolTip = help
+        tooltip.set(help)
     }
 
     private func fail(_ msg: String) {
