@@ -1,7 +1,7 @@
 # abra — common entry points. `make run` is the daily driver; targets stay
 # stable while the implementation behind them changes.
 
-.PHONY: help run print engine mac app stats kill
+.PHONY: help run print engine mac app stats kill release release-verify release-local
 
 # Auto-detect a Developer ID cert; fall back to ad-hoc signing.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $$2; exit}')
@@ -10,7 +10,7 @@ SIGN_ID = -
 endif
 
 help:
-	@grep -E '^[a-z]+:.*#' Makefile | awk -F':.*# ' '{printf "  make %-8s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*#' Makefile | awk -F':.*# ' '{printf "  make %-15s %s\n", $$1, $$2}'
 
 run: # start dictation (hold right Option, speak, release)
 	uv run abra
@@ -51,5 +51,12 @@ stats: # corpus numbers: per-model latency and the idle→latency curve
 kill: # stop a running abra instance
 	@pkill -f '\.venv/bin/abra' && echo "killed" || echo "no abra running"
 
-release: # local fallback for the GitHub release workflow (NOTES.md): build, sign, notarize, staple, zip, gh release, tap bump
+BUMP ?= patch
+release: # release from GitHub: bump version (BUMP=patch|minor|major), sign, notarize, publish, cask
+	./scripts/gh-release.sh $(BUMP)
+
+release-verify: # GitHub dry run: sign + notarize the current version, publish nothing
+	./scripts/gh-release.sh --verify
+
+release-local: # fallback: release the current Info.plist version from this Mac (Developer ID + .env)
 	./scripts/release.sh

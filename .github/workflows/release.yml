@@ -1,7 +1,12 @@
 # Release abra from GitHub Actions (NOTES.md, "Releasing from GitHub"):
 #
-#   gh workflow run release -R ramsrib/abra                 # release
-#   gh workflow run release -R ramsrib/abra -f verify=true  # sign, notarize, zip; nothing published
+#   make release                 # bump patch, release (scripts/gh-release.sh runs and follows this)
+#   make release BUMP=minor      # or major
+#   make release-verify          # sign, notarize, zip the current version; nothing pushed or published
+#
+# The version step bumps Info.plist and pushes the bump to main unless the
+# current version is not fully released yet (scripts/next-version.sh), so a
+# run that failed partway is finished by running it again.
 #
 # Runs scripts/release.sh, the same as `make release` (build, sign, notarize, staple, zip, GitHub
 # release, tap bump) for the version in shells/mac/Sources/AbraShell/Info.plist.
@@ -12,8 +17,13 @@ name: release
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Part of the version to bump: patch, minor or major"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
       verify:
-        description: "Sign, notarize and zip, then stop: no GitHub release, no cask bump"
+        description: "Sign, notarize and zip the current version, then stop: no bump, no GitHub release, no cask bump"
         type: boolean
         default: false
 
@@ -49,6 +59,10 @@ jobs:
           [[ $HAVE_TAP == true ]] || { echo "::error::secret TAP_DEPLOY_KEY (write deploy key on ramsrib/homebrew-tap) is not set"; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main          # the tip, not the dispatch commit: a re-run sees an earlier run's bump
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Check out the tap
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +70,22 @@ jobs:
           repository: ramsrib/homebrew-tap
           ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}   # persisted, so release.sh can push
           path: homebrew-tap
+
+      - name: Version
+        if: ${{ !inputs.verify }}
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          version=$(./scripts/next-version.sh "$BUMP" homebrew-tap/Casks/abra.rb)
+          if [[ -n $(git status --porcelain shells/mac/Sources/AbraShell/Info.plist) ]]; then
+            git commit -qm "$version: release" shells/mac/Sources/AbraShell/Info.plist
+            git push -q origin HEAD:main
+            echo "Bumped to $version ($BUMP) and pushed to main." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Releasing $version as is: not fully released yet." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Signing keychain
         env:

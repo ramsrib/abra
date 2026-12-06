@@ -40,26 +40,34 @@ The third notebook, complementing the other two:
 
 ## Operational knowledge
 
-- **Release** (from GitHub, the normal path): bump
-  `CFBundleShortVersionString` + `CFBundleVersion` in
-  `shells/mac/Sources/AbraShell/Info.plist`, push to `main`, then
+- **Release**: one command from a checkout of `main` with everything pushed:
 
   ```sh
-  gh workflow run release -R ramsrib/abra                 # release that version
-  gh workflow run release -R ramsrib/abra -f verify=true  # test: sign, notarize, zip; nothing published
-  gh run watch -R ramsrib/abra                            # follow it
+  make release              # bump patch (0.2.9 → 0.2.10) and release
+  make release BUMP=minor   # or major
+  make release-verify       # test: sign, notarize, zip the current version; nothing pushed or published
   ```
 
-  The workflow runs `scripts/release.sh` (build → sign → notarize → staple →
-  zip → GitHub release `v<version>` tagged at the built commit → cask bump
-  pushed to `ramsrib/homebrew-tap`) on a GitHub-hosted Mac (`xcode-27`, the
-  same runner as temple). Run a verify after setting or renewing any secret or
-  changing the workflow or `release.sh`; it keeps the zip as a run artifact
-  for 14 days (`gh run download <run-id>`). A run that fails after publishing
-  (cask push) is finished by running it again: the release's asset is
-  replaced and the cask bumped. `make release` runs the same script on a Mac
-  that holds the Developer ID identity and a `.env` with the notary key
-  (`.env.example`): the fallback, not the routine.
+  `scripts/gh-release.sh` dispatches `.github/workflows/release.yml` and
+  follows the run (no checkout needed: `gh workflow run release -R
+  ramsrib/abra -f bump=patch` does the same from anywhere). The workflow, on a
+  GitHub-hosted Mac (`xcode-27`, the same runner as temple):
+  1. bumps `CFBundleShortVersionString` and `CFBundleVersion` in
+     `shells/mac/Sources/AbraShell/Info.plist` and pushes `<version>: release`
+     to `main` (`scripts/next-version.sh`);
+  2. runs `scripts/release.sh`: build → sign → notarize → staple → zip →
+     GitHub release `v<version>` tagged at the bump commit → cask bump pushed
+     to `ramsrib/homebrew-tap`.
+
+  `make release` pulls the bump commit back afterwards. The version only bumps
+  when the current one is fully released (tag exists and the cask points at
+  it), so a run that failed partway is finished by running `make release`
+  again, and a version set by hand in Info.plist is released as is. Run
+  `make release-verify` after setting or renewing any secret or changing the
+  workflow or `release.sh`; it keeps the zip as a run artifact for 14 days
+  (`gh run download <run-id>`). `make release-local` runs `release.sh` on a
+  Mac that holds the Developer ID identity and a `.env` with the notary key
+  (`.env.example`): the fallback, releasing the Info.plist version as is.
 - **Releasing from GitHub: secrets** (set 2026-12-05 from mac-personal, which
   holds the Developer ID key; same certificate and notary key as temple):
 
