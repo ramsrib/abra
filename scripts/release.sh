@@ -5,6 +5,8 @@
 # Needs: NOTARY_* (from .env on a Mac, see .env.example; from secrets in CI),
 # a Developer ID identity in the keychain, gh authenticated, a tap checkout
 # ($TAP, default ~/Projects/active/homebrew-tap).
+# VERIFY=1 stops after the signed, notarized zip: nothing published, no tag,
+# no cask bump (the workflow's verify mode; a test after renewing secrets).
 # Runs from a Mac or from .github/workflows/release.yml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,6 +37,12 @@ rm dist/Abra-notarize.zip
 ZIP="dist/Abra-$VERSION-darwin-arm64.zip"  # MLX engine is Apple Silicon-only
 ditto -c -k --keepParent /Applications/Abra.app "$ZIP"
 SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+
+if [[ ${VERIFY:-} == 1 ]]; then
+    echo "== verified v$VERSION: signed, notarized, stapled; nothing published"
+    echo "   $ZIP  sha256: $SHA"
+    exit 0
+fi
 
 NOTES="Signed and notarized Abra.app.
 

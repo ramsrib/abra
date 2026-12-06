@@ -8,7 +8,7 @@ talks to the Python engine over the stdio JSON protocol defined in
 ## Status
 
 **The daily driver** — shipped as the signed, notarized `Abra.app` via
-`make release` / `brew install ramsrib/tap/abra`. Features:
+the GitHub release workflow (`NOTES.md`, "Release") / `brew install ramsrib/tap/abra`. Features:
 
 - Menu bar app (no dock icon); icon shows state, tooltip shows latency and
   the last transcript; menu stays quiet unless starting or erroring

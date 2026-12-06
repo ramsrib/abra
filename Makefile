@@ -51,5 +51,5 @@ stats: # corpus numbers: per-model latency and the idle→latency curve
 kill: # stop a running abra instance
 	@pkill -f '\.venv/bin/abra' && echo "killed" || echo "no abra running"
 
-release: # full release: build, sign, notarize, staple, zip, gh release, tap bump
+release: # local fallback for the GitHub release workflow (NOTES.md): build, sign, notarize, staple, zip, gh release, tap bump
 	./scripts/release.sh

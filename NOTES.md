@@ -40,30 +40,64 @@ The third notebook, complementing the other two:
 
 ## Operational knowledge
 
-- **Release**: bump `CFBundleShortVersionString` + `CFBundleVersion`, push
-  to `main`, then `gh workflow run release -R ramsrib/abra` (`gh run watch`
-  follows it). The workflow runs `scripts/release.sh` (build → sign →
-  notarize → staple → zip → GitHub release → cask bump) on a GitHub-hosted
-  Mac. `make release` runs the same script on a Mac that holds the
-  Developer ID identity and a `.env` with the notary key (`.env.example`).
-- **Releasing from GitHub: secrets** (set once from the Mac with the
-  Developer ID key; same certificate and notary key as temple):
+- **Release** (from GitHub, the normal path): bump
+  `CFBundleShortVersionString` + `CFBundleVersion` in
+  `shells/mac/Sources/AbraShell/Info.plist`, push to `main`, then
+
+  ```sh
+  gh workflow run release -R ramsrib/abra                 # release that version
+  gh workflow run release -R ramsrib/abra -f verify=true  # test: sign, notarize, zip; nothing published
+  gh run watch -R ramsrib/abra                            # follow it
+  ```
+
+  The workflow runs `scripts/release.sh` (build → sign → notarize → staple →
+  zip → GitHub release `v<version>` tagged at the built commit → cask bump
+  pushed to `ramsrib/homebrew-tap`) on a GitHub-hosted Mac (`xcode-27`, the
+  same runner as temple). Run a verify after setting or renewing any secret or
+  changing the workflow or `release.sh`; it keeps the zip as a run artifact
+  for 14 days (`gh run download <run-id>`). A run that fails after publishing
+  (cask push) is finished by running it again: the release's asset is
+  replaced and the cask bumped. `make release` runs the same script on a Mac
+  that holds the Developer ID identity and a `.env` with the notary key
+  (`.env.example`): the fallback, not the routine.
+- **Releasing from GitHub: secrets** (set 2026-12-05 from mac-personal, which
+  holds the Developer ID key; same certificate and notary key as temple):
 
   | Secret | Value |
   |---|---|
-  | `DEVELOPER_ID_P12` | Developer ID Application cert + private key, exported from Keychain Access as `.p12`, base64 |
-  | `DEVELOPER_ID_P12_PASSWORD` | the password chosen at export |
-  | `NOTARY_KEY_P8` | contents of `AuthKey_<KEYID>.p8` |
-  | `NOTARY_KEY_ID` / `NOTARY_ISSUER` | its Key ID / Issuer ID |
-  | `TAP_TOKEN` | fine-grained PAT, repo `ramsrib/homebrew-tap`, Contents read/write (the cask bump) |
+  | `DEVELOPER_ID_P12` | the Developer ID Application identity (cert + private key) only, as `.p12`, base64 |
+  | `DEVELOPER_ID_P12_PASSWORD` | the `.p12`'s password |
+  | `NOTARY_KEY_P8` | contents of the App Store Connect key `.p8` that `.env`'s `NOTARY_KEY_PATH` points at |
+  | `NOTARY_KEY_ID` / `NOTARY_ISSUER` | its Key ID / Issuer ID (`.env`) |
+  | `TAP_DEPLOY_KEY` | private half of the write deploy key "abra-release cask bump (CI)" on `ramsrib/homebrew-tap` |
+
+  **The Developer ID certificate expires 2027-02-01.** After renewing it in
+  Xcode/Keychain, re-export and re-set the two `DEVELOPER_ID_P12*` secrets
+  (also temple's `TEMPLE_DEVELOPER_ID_P12*`), then run a verify. To export
+  only that identity (Keychain asks to allow each key export):
 
   ```sh
-  base64 -i developer-id.p12 | gh secret set DEVELOPER_ID_P12 -R ramsrib/abra
-  gh secret set DEVELOPER_ID_P12_PASSWORD -R ramsrib/abra
-  gh secret set NOTARY_KEY_P8 -R ramsrib/abra < ~/.appstoreconnect/private_keys/AuthKey_<KEYID>.p8
-  gh secret set NOTARY_KEY_ID -R ramsrib/abra
-  gh secret set NOTARY_ISSUER -R ramsrib/abra
-  gh secret set TAP_TOKEN -R ramsrib/abra
+  security export -k ~/Library/Keychains/login.keychain-db -t identities \
+      -f pkcs12 -P "$EXP_PW" -o all.p12           # every identity in the keychain
+  # openssl: keep the "Developer ID Application" cert and the key whose public
+  # key matches it, then re-pack with -legacy (macOS `security import` wants it):
+  openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -passout pass:"$P12_PW" -out devid.p12
+  base64 -i devid.p12 | gh secret set DEVELOPER_ID_P12 -R ramsrib/abra
+  printf %s "$P12_PW" | gh secret set DEVELOPER_ID_P12_PASSWORD -R ramsrib/abra
+  ```
+
+  The rest, from the repo root:
+
+  ```sh
+  (set -a; . ./.env; set +a
+   gh secret set NOTARY_KEY_P8 -R ramsrib/abra < "${NOTARY_KEY_PATH/#\~/$HOME}"
+   printf %s "$NOTARY_KEY_ID" | gh secret set NOTARY_KEY_ID -R ramsrib/abra
+   printf %s "$NOTARY_ISSUER" | gh secret set NOTARY_ISSUER -R ramsrib/abra)
+  ssh-keygen -t ed25519 -N '' -C "abra-release cask bump (CI)" -f tap_key
+  gh api -X POST repos/ramsrib/homebrew-tap/keys -f title="abra-release cask bump (CI)" \
+      -f key="$(cat tap_key.pub)" -F read_only=false
+  gh secret set TAP_DEPLOY_KEY -R ramsrib/abra < tap_key
+  rm tap_key tap_key.pub   # and every .p12/.pem from the export
   ```
   The workflow refuses to run (before building) until all six are set.
 - **`make app` guards the installed app**: it refuses to replace

@@ -1,6 +1,9 @@
-# Release abra from GitHub Actions: `gh workflow run release -R ramsrib/abra`.
+# Release abra from GitHub Actions (NOTES.md, "Releasing from GitHub"):
 #
-# Runs scripts/release.sh unchanged (build, sign, notarize, staple, zip, GitHub
+#   gh workflow run release -R ramsrib/abra                 # release
+#   gh workflow run release -R ramsrib/abra -f verify=true  # sign, notarize, zip; nothing published
+#
+# Runs scripts/release.sh, the same as `make release` (build, sign, notarize, staple, zip, GitHub
 # release, tap bump) for the version in shells/mac/Sources/AbraShell/Info.plist.
 # This file only gives it what a releasing Mac has: the Developer ID identity,
 # the notary key and a tap checkout. Secrets: NOTES.md, "Releasing from GitHub".
@@ -8,6 +11,11 @@ name: release
 
 on:
   workflow_dispatch:
+    inputs:
+      verify:
+        description: "Sign, notarize and zip, then stop: no GitHub release, no cask bump"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # release.sh creates the GitHub release and its tag
@@ -33,12 +41,12 @@ jobs:
           REF: ${{ github.ref }}
           HAVE_CERT: ${{ secrets.DEVELOPER_ID_P12 != '' && secrets.DEVELOPER_ID_P12_PASSWORD != '' }}
           HAVE_NOTARY: ${{ secrets.NOTARY_KEY_P8 != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER != '' }}
-          HAVE_TAP: ${{ secrets.TAP_TOKEN != '' }}
+          HAVE_TAP: ${{ secrets.TAP_DEPLOY_KEY != '' }}
         run: |
           [[ $REF == refs/heads/main ]] || { echo "::error::releases run from main, not $REF"; exit 1; }
           [[ $HAVE_CERT == true ]] || { echo "::error::secrets DEVELOPER_ID_P12 and DEVELOPER_ID_P12_PASSWORD are not set"; exit 1; }
           [[ $HAVE_NOTARY == true ]] || { echo "::error::secrets NOTARY_KEY_P8, NOTARY_KEY_ID and NOTARY_ISSUER are not all set"; exit 1; }
-          [[ $HAVE_TAP == true ]] || { echo "::error::secret TAP_TOKEN (push access to ramsrib/homebrew-tap) is not set"; exit 1; }
+          [[ $HAVE_TAP == true ]] || { echo "::error::secret TAP_DEPLOY_KEY (write deploy key on ramsrib/homebrew-tap) is not set"; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -46,7 +54,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ramsrib/homebrew-tap
-          token: ${{ secrets.TAP_TOKEN }}
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}   # persisted, so release.sh can push
           path: homebrew-tap
 
       - name: Signing keychain
@@ -84,8 +92,17 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
           GH_TOKEN: ${{ github.token }}
           TAP: ${{ github.workspace }}/homebrew-tap
+          VERIFY: ${{ inputs.verify && '1' || '' }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           echo homebrew-tap/ >> .git/info/exclude   # release.sh wants a clean tree
           ./scripts/release.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the zip
+        if: inputs.verify
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abra-zip
+          path: dist/Abra-*-darwin-arm64.zip
+          retention-days: 14
