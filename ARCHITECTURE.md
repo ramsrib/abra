@@ -27,8 +27,8 @@ wins becomes an engine-internal choice.
 
 **STT stays local; cloud is strictly optional and used for non-critical acceleration and teaching.**
 
-- **Local STT = the owned, evolving core.** Keeping transcription on-device (`cohere-transcribe-2.0-8bit` default, swappable to `parakeet-tdt-0.6b-v3` for low-RAM mode) keeps audio private, works offline, and — crucially — gives us full control of the weights so periodic personal LoRA fine-tunes adapt the local model itself to the user's accent and vocabulary.
-- **Cloud = optional booster & teacher.** Fast cloud repair (`groq:qwen/qwen3.8-27b` ~180–280ms with automatic `gemini:gemini-3.5-flash-lite` fallback) bridges today's accuracy gap; the async Shadow Teacher (`gemini-4-neon` on saved `.wav`s) catches mistakes without manual proofreading; and off-laptop GPU runs (local GPU box or cloud notebook) train personal LoRA adapters once ~250 verified clips accumulate.
+- **Local STT = the owned, evolving core.** Keeping transcription on-device (`cohere-transcribe-2.0-8bit` default, swappable to `parakeet-tdt-0.6b-v3` for low-RAM mode) keeps audio private, works offline, and — crucially — gives us full control of the weights so on-device MLX QLoRA fine-tunes (`abra-finetune`) adapt the local model itself to the user's accent and vocabulary.
+- **Cloud = optional booster & teacher.** Fast cloud repair (`groq:qwen/qwen3.8-27b` ~180–280ms with automatic `gemini:gemini-3.5-flash-lite` fallback) bridges today's accuracy gap, and the async Shadow Teacher (`gemini-4-neon` on saved `.wav`s) catches mistakes without manual proofreading. Personal LoRA fine-tuning runs natively on Apple Silicon via MLX (no PyTorch or cloud GPU required), gated on strict held-out WER improvement.
 - **Everything optional & swappable.** Every heavy or networked component (`repair`, `context`, `memory`, `edit_watcher`, `keep_warm`) can be disabled independently in `~/.abra/config.toml` or all at once via `--minimal` / `minimal = true`. Switching STT between `cohere` and `parakeet` (lazy imports) never affects the rest of the pipeline.
 
 ### Self-improving loop invariants
@@ -40,8 +40,8 @@ wins becomes an engine-internal choice.
 
 ## Layout
 
-- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends, lazy imports), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` `sessions.context` / `sessions.ls` + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
-- `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`)
+- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` `sessions.context` / `sessions.ls` + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
+- `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
 - `shells/mac/` — the Swift shell (daily driver), talks to `abra-engine` over stdio.
 - `scripts/` — `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
@@ -87,7 +87,7 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
   preserves the full raw audio for `clips.db` / Shadow Teacher / LoRA training, and runs one
   coherent dictionary + repair pass over the joined text. Older shells or `ABRA_STREAMING=0`
   fall back cleanly to `transcribe {wav}`.
-- `status` → `{stt_backend, stt_model, repair_provider, repair_model, context_enabled, memory_enabled, memory_count, edit_watcher_enabled, flagged_count, clip_status_counts}`
+- `status` → `{stt_backend, stt_model, stt_adapter, repair_provider, repair_model, context_enabled, memory_enabled, memory_count, edit_watcher_enabled, flagged_count, clip_status_counts}`
 - `dictionary` / `dictionary_add {from, to}` / `dictionary_remove {from}` →
   `{path, rules: [{from, to, builtin}]}` — all three answer with the full
   post-change list, so a shell never has to model the merge itself. `builtin`

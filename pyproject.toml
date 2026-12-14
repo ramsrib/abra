@@ -19,6 +19,7 @@ abra = "abra.shell.main:main"
 abra-engine = "abra.engine.serve:main"
 abra-review = "abra.cli.review:main"
 abra-teacher = "abra.engine.teacher:main"
+abra-finetune = "abra.cli.finetune:main"
 
 [build-system]
 requires = ["hatchling"]

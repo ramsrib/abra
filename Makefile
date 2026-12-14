@@ -1,7 +1,7 @@
 # abra — common entry points. `make run` is the daily driver; targets stay
 # stable while the implementation behind them changes.
 
-.PHONY: help run print engine mac app dev dev-status dev-watch prod test review teacher stats kill release release-verify release-local
+.PHONY: help run print engine mac app dev dev-status dev-watch prod test review teacher finetune stats kill release release-verify release-local
 
 # Auto-detect a Developer ID cert; fall back to ad-hoc signing.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $$2; exit}')
@@ -41,6 +41,9 @@ review: # review flagged shadow-teacher diffs and update personal memory
 
 teacher: # run async shadow teacher on recent unreviewed clips
 	uv run abra-teacher --clips-dir clips --limit 10
+
+finetune: # train & evaluate personal MLX LoRA adapter on verified clips (dry-run: ARGS=--dry-run)
+	uv run abra-finetune --clips-dir clips $(ARGS)
 
 mac: # build + run the native Swift shell from the terminal (dev loop)
 	cd shells/mac && swift run

@@ -126,16 +126,26 @@ class CohereBackend:
         *,
         language: str = "en",
         transcript_mode: str = "clean",
+        adapter_path: str = "",
     ):
         self.model_id = model_id
         self._language = language
         self._transcript_mode = transcript_mode
+        self.adapter_path = ""
         _log(f"loading [cohere] {model_id} …")
         t0 = time.perf_counter()
         import mlx.core as mx
         from mlx_audio.stt.utils import load_model
         self._mx = mx
         self._model = load_model(model_id)
+        if adapter_path.strip():
+            cand = Path(adapter_path).expanduser()
+            if cand.exists():
+                from .lora import load_adapter
+                load_adapter(self._model, cand, expected_base_model=model_id)
+                self.adapter_path = str(cand.resolve())
+            else:
+                _log(f"lora: adapter path not found ({cand}), using base model")
         self.load_ms = (time.perf_counter() - t0) * 1000
         _log(f"model ready in {self.load_ms / 1000:.1f}s")
 
@@ -210,6 +220,7 @@ def create_stt(config: SttConfig) -> SttBackend:
             config.model,
             language=config.language,
             transcript_mode=config.transcript_mode,
+            adapter_path=config.adapter,
         )
     if name == "http":
         if not config.url.strip():

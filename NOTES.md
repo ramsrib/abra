@@ -20,7 +20,7 @@ The third notebook, complementing the other two:
 - [x] **Milestone 3: Temple `sessions.context` integration** — added read-only `sessions.context` (`max_lines`, returning opt-in `screen_lines` for local and SSH tabs, plus verified local-only `transcript` paths, with fallback to `sessions.ls` on older Temple) and pre-paste offset + focus-verified `paste_confirmed` arming in `AbraShell`.
 - [x] **Local pause-chunked streaming STT** — shipped `abra/engine/stream.py` + stdio `stream_start`/`stream_chunk`/`stream_end`/`stream_abort` + `AbraShell` chunk streaming (local STT backends only, with automatic batch WAV fallback) so long clips overlap transcription with speech while keeping STT 100% local.
 - [ ] **Bounded EngineClient I/O deadlines** — give `AbraShell`'s stdio transport per-generation pipes, reply ID checks, and request deadlines so a hung engine child can be retired and retried cleanly without stalling capture fallback.
-- [ ] **Milestone 4: Personal LoRA fine-tuning pipeline** — once ~250 verified `(wav, corrected)` clips accumulate from Signals A + B, add `scripts/finetune_lora.py` targeting `cohere-transcribe-2.0` on a GPU host with a strict held-out 20% WER promotion gate.
+- [x] **Milestone 4: Personal MLX QLoRA fine-tuning pipeline** — shipped `abra/engine/lora.py`, `abra/engine/eval.py`, `abra-finetune` (`make finetune`), and optional `[stt] adapter` loading in `CohereBackend`: runs natively on Apple Silicon in pure MLX with frozen encoder prefix caching, strict verified-only dataset selection (`user_edit`, `teacher_approved`, `teacher_agreed`), persistent hash-based 20% holdout split evaluated against the current incumbent adapter, strict WER improvement gate, and serialized atomic promote/rollback symlinks under `~/.abra/adapters/`.
 - [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use, and to
   16GB after 15 days (2026-10-17). Not a leak: active memory flat at 1.2GB,
   the MLX buffer cache grew ~0.25GB per clip. 0.2.8 clears it after every
@@ -124,5 +124,6 @@ The third notebook, complementing the other two:
   - `make prod` — switches `/Applications/Abra.app` back to `~/.abra/engine`.
   - `make test` — offline unit + regression suite (<0.1s, no MLX weights needed).
   - `make teacher` / `make review` — run async Shadow Teacher and approve flagged diffs into `~/.abra/memory.db`.
+  - `make finetune` (`ARGS="--dry-run"` or `ARGS="--rollback"`) — check verified corpus readiness, train a personal MLX LoRA adapter on Apple Silicon, and atomically promote only if held-out WER improves.
 - **Corpus queries**: `make stats`, or sqlite3 against `clips/clips.db`
   (`clips` + `sessions` tables).

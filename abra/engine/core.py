@@ -84,6 +84,7 @@ class Engine:
                 stt=SttConfig(
                     backend="auto",
                     model=model_id,
+                    adapter=cfg.stt.adapter,
                     transcript_mode=cfg.stt.transcript_mode,
                     language=cfg.stt.language,
                     url=cfg.stt.url,
@@ -346,6 +347,7 @@ class Engine:
         return {
             "stt_backend": getattr(self.stt, "backend_name", "unknown"),
             "stt_model": self.model_id,
+            "stt_adapter": getattr(self.stt, "adapter_path", ""),
             "repair_provider": self.repair.provider_name,
             "repair_model": self.repair.model,
             "context_enabled": not isinstance(self.context_provider, NullContextProvider),

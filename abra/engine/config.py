@@ -41,6 +41,7 @@ _OPENAI_COMPAT_HOST_ENV: dict[str, tuple[str, ...]] = {
 class SttConfig:
     backend: str = "auto"               # auto | cohere | parakeet | http
     model: str = DEFAULT_STT_MODEL
+    adapter: str = ""                   # optional local LoRA adapter dir (e.g. ~/.abra/adapters/active)
     transcript_mode: str = "clean"      # used by cohere-transcribe-2.0
     language: str = "en"
     url: str = ""                       # optional remote HTTP STT endpoint
@@ -98,7 +99,7 @@ class AbraConfig:
 
     def as_minimal(self, *, use_parakeet: bool = False) -> AbraConfig:
         """Return a bare-minimum, local-only, lowest-overhead config."""
-        stt = replace(self.stt, url="", keep_warm=False)
+        stt = replace(self.stt, url="", adapter="", keep_warm=False)
         if use_parakeet:
             stt = replace(stt, backend="parakeet", model=LEGACY_PARAKEET_MODEL)
         elif stt.backend == "http":
@@ -193,6 +194,7 @@ def load_config(path: Path | None = None) -> AbraConfig:
     stt = SttConfig(
         backend=backend,
         model=model,
+        adapter=str(os.environ.get("ABRA_STT_ADAPTER", s.get("adapter", ""))),
         transcript_mode=str(s.get("transcript_mode", "clean")),
         language=str(s.get("language", "en")),
         url=str(stt_url),

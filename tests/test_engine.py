@@ -21,6 +21,7 @@ from unittest import mock
 import numpy as np
 import soundfile as sf
 
+from abra.cli.finetune import _CachedExample, run_finetune, train_lora_on_model
 from abra.cli.review import _flagged_payload, apply_review_decision, format_inline_diff
 from abra.engine.config import (
     DEFAULT_STT_MODEL,
@@ -41,6 +42,18 @@ from abra.engine.context import (
 from abra.engine.core import Engine
 from abra.engine.dictionary import Dictionary
 from abra.engine.edit_watcher import EditWatcher, classify_submission
+from abra.engine.eval import compute_wer, export_verified_dataset, should_promote
+from abra.engine.lora import (
+    AdapterConfig,
+    LoRALinear,
+    apply_lora,
+    count_trainable_params,
+    load_adapter,
+    promote_adapter,
+    remove_lora,
+    rollback_adapter,
+    save_adapter,
+)
 from abra.engine.memory import Correction, CorrectionMemory, extract_diff_pairs
 from abra.engine.repair import (
     AnthropicRepairBackend,
@@ -1014,6 +1027,301 @@ class Milestone3AndStreamingTests(unittest.TestCase):
             self.assertEqual(streams, {})
             assert_all_snake_case_keys(self, r_abort)
             store.close()
+
+
+class Milestone4LoraAndEvalTests(unittest.TestCase):
+    def _build_tiny_cohere_model(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        class TinyAttn(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.q_proj = nn.QuantizedLinear.from_linear(nn.Linear(d, d, bias=False), group_size=32, bits=8)
+                self.k_proj = nn.QuantizedLinear.from_linear(nn.Linear(d, d, bias=False), group_size=32, bits=8)
+                self.v_proj = nn.QuantizedLinear.from_linear(nn.Linear(d, d, bias=False), group_size=32, bits=8)
+                self.o_proj = nn.Linear(d, d, bias=False)
+
+            def __call__(self, x, memory=None):
+                src = memory if memory is not None else x
+                q = self.q_proj(x)
+                k = self.k_proj(src)
+                v = self.v_proj(src)
+                attn = mx.softmax((q @ k.swapaxes(-1, -2)) / (q.shape[-1] ** 0.5), axis=-1)
+                return self.o_proj(attn @ v)
+
+        class TinyEncLayer(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.self_attn = TinyAttn(d)
+                self.bn = nn.BatchNorm(d)
+
+            def __call__(self, x, valid):
+                return self.bn(x + self.self_attn(x))
+
+        class TinyDecLayer(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.self_attn = TinyAttn(d)
+                self.encoder_attn = TinyAttn(d)
+
+            def __call__(self, x, memory):
+                x = x + self.self_attn(x)
+                return x + self.encoder_attn(x, memory=memory)
+
+        class TinyEncoder(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.layers = [TinyEncLayer(d) for _ in range(3)]
+                self.out_norm = nn.RMSNorm(d)
+
+        class TinyDecoder(nn.Module):
+            def __init__(self, d, vocab):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, d)
+                self.proj = nn.Linear(d, d, bias=False)
+                self.layers = [TinyDecLayer(d) for _ in range(2)]
+                self.norm = nn.RMSNorm(d)
+
+        class TinyCohereModel(nn.Module):
+            def __init__(self, d=32, vocab=64):
+                super().__init__()
+                self.model = {"encoder": TinyEncoder(d), "decoder": TinyDecoder(d, vocab)}
+
+            def decode(self, ids, memory, valid, cache):
+                dec = self.model["decoder"]
+                x = dec.embed_tokens(ids)
+                for layer in dec.layers:
+                    x = layer(x, memory)
+                return dec.embed_tokens.as_linear(dec.norm(x))
+
+        mx.random.seed(7)
+        m = TinyCohereModel()
+        mx.eval(m.parameters())
+        return m
+
+    def test_lora_zero_init_training_save_load_and_rollback(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        model = self._build_tiny_cohere_model()
+        model.eval()
+
+        hidden = mx.random.normal((1, 4, 32))
+        valid = mx.ones((1, 4), dtype=mx.bool_)
+        input_ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+        labels = mx.array([[2, 3, 4, 5]], dtype=mx.int32)
+
+        def forward(m):
+            h = m.model["encoder"].layers[2](hidden, valid)
+            h = m.model["encoder"].out_norm(h)
+            mem = m.model["decoder"].proj(h)
+            return m.decode(input_ids, mem, valid, [None, None])
+
+        base_logits = forward(model)
+        mx.eval(base_logits)
+
+        adapted = apply_lora(model, rank=4, alpha=8.0, encoder_layers=1)
+        self.assertGreater(len(adapted), 0)
+        self.assertGreater(count_trainable_params(model), 0)
+        # Step-0 LoRA output MUST match base model bit-for-bit (zero-init B)
+        init_logits = forward(model)
+        mx.eval(init_logits)
+        self.assertTrue(bool(mx.allclose(base_logits, init_logits, atol=1e-5)))
+
+        # Train a few steps on a cached example and confirm loss drops while BatchNorm stays eval
+        ex = _CachedExample(
+            clip_id=1, hidden=hidden, valid=valid, input_ids=input_ids, labels=labels, n_prompt=2, weight=1
+        )
+        losses = train_lora_on_model(
+            model, [ex], encoder_layers=1, epochs=6, learning_rate=5e-2, seed=42
+        )
+        self.assertLess(losses[-1], losses[0])
+        self.assertFalse(model.model["encoder"].layers[2].bn.training)
+
+        trained_logits = forward(model)
+        mx.eval(trained_logits)
+        self.assertFalse(bool(mx.allclose(base_logits, trained_logits, atol=1e-4)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapters_root = Path(tmp) / "adapters"
+            run1 = adapters_root / "run1"
+            run2 = adapters_root / "run2"
+            cfg = AdapterConfig(base_model="test/cohere-v2", rank=4, alpha=8.0, encoder_layers=1)
+            save_adapter(model, run1, cfg)
+            self.assertEqual((run1 / "adapters.safetensors").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((run1 / "adapter_config.json").stat().st_mode & 0o777, 0o600)
+
+            # Reload into a fresh identical base model -> exact same logits
+            fresh = self._build_tiny_cohere_model()
+            load_adapter(fresh, run1, expected_base_model="test/cohere-v2")
+            reloaded_logits = forward(fresh)
+            mx.eval(reloaded_logits)
+            self.assertTrue(bool(mx.allclose(trained_logits, reloaded_logits, atol=1e-5)))
+
+            # Base model mismatch MUST fail fast without mutating model
+            untouched = self._build_tiny_cohere_model()
+            with self.assertRaises(ValueError):
+                load_adapter(untouched, run1, expected_base_model="other/model")
+            self.assertNotIsInstance(untouched.model["decoder"].proj, LoRALinear)
+
+            # Malformed tensor shape MUST fail BEFORE mutating model
+            bad_dir = adapters_root / "bad_shape"
+            save_adapter(model, bad_dir, cfg)
+            bad_weights = mx.load(str(bad_dir / "adapters.safetensors"))
+            bad_weights["model.decoder.proj.lora_a"] = mx.zeros((1, 1), dtype=mx.float32)
+            mx.save_safetensors(str(bad_dir / "adapters.safetensors"), bad_weights)
+            untouched2 = self._build_tiny_cohere_model()
+            with self.assertRaises(ValueError):
+                load_adapter(untouched2, bad_dir, expected_base_model="test/cohere-v2")
+            self.assertNotIsInstance(untouched2.model["decoder"].proj, LoRALinear)
+
+            # remove_lora restores exact base logits
+            self.assertGreater(remove_lora(fresh), 0)
+            restored_logits = forward(fresh)
+            mx.eval(restored_logits)
+            self.assertTrue(bool(mx.allclose(base_logits, restored_logits, atol=1e-5)))
+
+            # Non-power-of-two QuantizedLinear bit widths (e.g. 6-bit) derive in_dim via scales * group_size
+            q6 = nn.QuantizedLinear.from_linear(nn.Linear(64, 32, bias=False), group_size=32, bits=6)
+            l6 = LoRALinear(q6, rank=4, alpha=8.0)
+            self.assertEqual((l6.in_dim, l6.out_dim), (64, 32))
+
+            # Incomplete dir or base_model mismatch cannot be promoted
+            incomplete = adapters_root / "incomplete"
+            incomplete.mkdir()
+            (incomplete / "adapters.safetensors").write_bytes(b"")
+            with self.assertRaises(FileNotFoundError):
+                promote_adapter(incomplete, adapters_root)
+            with self.assertRaises(ValueError):
+                promote_adapter(run1, adapters_root, expected_base_model="other/model")
+
+            # Promote + rollback atomic symlinks
+            save_adapter(model, run2, cfg)
+            active = promote_adapter(run1, adapters_root)
+            self.assertEqual(active.resolve(), run1.resolve())
+            promote_adapter(run2, adapters_root)
+            self.assertEqual(active.resolve(), run2.resolve())
+            rolled = rollback_adapter(adapters_root)
+            self.assertEqual(rolled, run1.resolve())
+            self.assertEqual(active.resolve(), run1.resolve())
+            self.assertIsNone(rollback_adapter(adapters_root))
+            self.assertFalse(active.exists())
+
+    def test_wer_promotion_gate_and_verified_dataset_export(self):
+        # WER math + promotion gate invariants
+        before = compute_wer(["check this Claude session on Temple"], ["check this clot session on tempo"])
+        after = compute_wer(["check this Claude session on Temple"], ["check this Claude session on Temple"])
+        self.assertAlmostEqual(before.wer, 2 / 6, places=4)
+        self.assertEqual(after.wer, 0.0)
+        assert_all_snake_case_keys(self, before.to_dict())
+
+        ok, _ = should_promote(before, after)
+        self.assertTrue(ok)
+
+        # Reject no improvement or regression
+        self.assertFalse(should_promote(after, before)[0])
+        self.assertFalse(should_promote(before, before)[0])
+
+        # Reject degenerate empty output spike even if edits looked lower
+        empty_after = compute_wer(["a b c d", "hello"], ["a b c d", ""])
+        non_empty_before = compute_wer(["a b c d", "hello"], ["x y z w", "hallo"])
+        self.assertFalse(should_promote(non_empty_before, empty_after)[0])
+
+        # Unicode curly apostrophe & CJK normalization + unscorable zero-ref rejection
+        self.assertEqual(compute_wer(["don\u2019t stop"], ["don't stop"]).wer, 0.0)
+        cjk = compute_wer(["今日は良い天気"], ["今日はいい天気"])
+        self.assertEqual(cjk.total_ref_words, 7)
+        self.assertEqual(cjk.total_edits, 1)
+        zero_ref = compute_wer(["..."], ["..."])
+        self.assertFalse(should_promote(zero_ref, zero_ref)[0])
+
+        # Verified dataset export strictly excludes unreviewed/unedited/flagged/rejected clips
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            store = Store(clips_dir)
+            audio = np.zeros(SAMPLE_RATE * 2, dtype=np.float32)
+
+            def add_clip(idx, txt):
+                return store.save_clip(
+                    audio, raw_text=txt, final_text=txt,
+                    started=time.time() + idx, ended=time.time() + idx + 2, idle_s=1.0,
+                    stt_ms=100, model_id="cohere", session_id=1,
+                )
+
+            c_edit1, _ = add_clip(1, "check clot")
+            store.mark_user_edit(c_edit1, "check Claude")
+            c_edit2, _ = add_clip(2, "run aux length")
+            store.mark_user_edit(c_edit2, "run oxlint")
+            c_tapp, _ = add_clip(3, "want temple")
+            store.mark_teacher_result(c_tapp, teacher_text="own Temple", teacher_model="g4", agreed=False)
+            store.resolve_flagged(c_tapp, decision="teacher_approved", corrected_text="own Temple")
+            c_tagr1, _ = add_clip(4, "looks good")
+            store.mark_teacher_result(c_tagr1, teacher_text="looks good", teacher_model="g4", agreed=True)
+            c_tagr2, _ = add_clip(5, "ship it")
+            store.mark_teacher_result(c_tagr2, teacher_text="ship it", teacher_model="g4", agreed=True)
+
+            # Must ALL be excluded:
+            c_pend, _ = add_clip(6, "still pending")
+            c_uned, _ = add_clip(7, "unedited send")
+            store.mark_unedited_send(c_uned)
+            c_flag, _ = add_clip(8, "still flagged")
+            store.mark_teacher_result(c_flag, teacher_text="other", teacher_model="g4", agreed=False)
+            c_rej, _ = add_clip(9, "rejected clip")
+            store.mark_teacher_result(c_rej, teacher_text="wrong", teacher_model="g4", agreed=False)
+            store.resolve_flagged(c_rej, decision="rejected", corrected_text=None)
+            store.close()
+
+            split = export_verified_dataset(clips_dir, val_fraction=0.2, seed=42)
+            self.assertEqual(split.total_verified, 5)
+            all_ids = {c.clip_id for c in split.train + split.val}
+            self.assertEqual(all_ids, {c_edit1, c_edit2, c_tapp, c_tagr1, c_tagr2})
+            self.assertTrue({c_pend, c_uned, c_flag, c_rej}.isdisjoint(all_ids))
+            self.assertGreaterEqual(len(split.val), 1)
+            by_id = {c.clip_id: c for c in split.train + split.val}
+            self.assertEqual(by_id[c_edit1].weight, 2)
+            self.assertEqual(by_id[c_tagr1].weight, 1)
+
+            # Persistent holdout invariant: adding more clips NEVER moves earlier train clips into val
+            store2 = Store(clips_dir)
+            for idx in range(20, 40):
+                cid, _ = store2.save_clip(
+                    audio, raw_text=f"clip {idx}", final_text=f"clip {idx}",
+                    started=time.time() + idx, ended=time.time() + idx + 2, idle_s=1.0,
+                    stt_ms=100, model_id="cohere", session_id=1,
+                )
+                store2.mark_user_edit(cid, f"clip {idx} fixed")
+            store2.close()
+            split_big = export_verified_dataset(clips_dir, val_fraction=0.2, seed=42)
+            val_ids_big = {c.clip_id for c in split_big.val}
+            train_ids_big = {c.clip_id for c in split_big.train}
+            # Every clip in split_big stays in the exact same side when another 10 clips arrive
+            store3 = Store(clips_dir)
+            for idx in range(40, 50):
+                cid, _ = store3.save_clip(
+                    audio, raw_text=f"clip {idx}", final_text=f"clip {idx}",
+                    started=time.time() + idx, ended=time.time() + idx + 2, idle_s=1.0,
+                    stt_ms=100, model_id="cohere", session_id=1,
+                )
+                store3.mark_user_edit(cid, f"clip {idx} fixed")
+            store3.close()
+            split_bigger = export_verified_dataset(clips_dir, val_fraction=0.2, seed=42)
+            self.assertTrue(val_ids_big.issubset({c.clip_id for c in split_bigger.val}))
+            self.assertTrue(train_ids_big.issubset({c.clip_id for c in split_bigger.train}))
+
+            # Dry-run report uses snake_case keys and respects min_clips
+            dry = run_finetune(clips_dir=clips_dir, model_id=DEFAULT_STT_MODEL, min_clips=50, dry_run=True)
+            self.assertFalse(dry["ready"])
+            self.assertEqual(dry["verified_clips"], 35)
+            assert_all_snake_case_keys(self, dry)
+
+            # Config adapter parsing + minimal clearing
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('[stt]\nadapter = "~/.abra/adapters/active"\n')
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.stt.adapter, "~/.abra/adapters/active")
+            self.assertEqual(cfg.as_minimal().stt.adapter, "")
 
 
 if __name__ == "__main__":
