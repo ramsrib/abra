@@ -17,9 +17,10 @@ The third notebook, complementing the other two:
   `brew upgrade`/`make release` bundle swaps and keeps executing old code
   ("zombie instance"). Detect the bundle change on disk and prompt to relaunch.
 - [x] **STT bench + live repair + self-improving loop (experiment 02, 2026-12-14)** — graduated `cohere-transcribe-2.0-8bit` (swappable with `parakeet`), keep-alive Groq/Gemini repair, Temple `control.sock` context, `~/.abra/memory.db`, Signal A `edit_watcher`, Signal B `abra-teacher`, and `abra-review`.
-- [ ] **Milestone 3: Temple `sessions.context` integration** — add a read-only `sessions.context` endpoint to Temple's `ControlService.swift` (returning the last ~25 visible Ghostty terminal lines) so remote SSH tabs and plain shells get live context too, plus a shell-confirmed paste hook for `AbraShell`.
+- [x] **Milestone 3: Temple `sessions.context` integration** — added read-only `sessions.context` (`max_lines`, returning opt-in `screen_lines` for local and SSH tabs, plus verified local-only `transcript` paths, with fallback to `sessions.ls` on older Temple) and pre-paste offset + focus-verified `paste_confirmed` arming in `AbraShell`.
+- [x] **Local pause-chunked streaming STT** — shipped `abra/engine/stream.py` + stdio `stream_start`/`stream_chunk`/`stream_end`/`stream_abort` + `AbraShell` chunk streaming (local STT backends only, with automatic batch WAV fallback) so long clips overlap transcription with speech while keeping STT 100% local.
+- [ ] **Bounded EngineClient I/O deadlines** — give `AbraShell`'s stdio transport per-generation pipes, reply ID checks, and request deadlines so a hung engine child can be retired and retried cleanly without stalling capture fallback.
 - [ ] **Milestone 4: Personal LoRA fine-tuning pipeline** — once ~250 verified `(wav, corrected)` clips accumulate from Signals A + B, add `scripts/finetune_lora.py` targeting `cohere-transcribe-2.0` on a GPU host with a strict held-out 20% WER promotion gate.
-- [ ] **Local pause-chunked streaming STT** — stream chunks over stdio while Fn is held and transcribe completed pause segments in the background so 15–30s clips finish within ~200ms of key release while keeping STT 100% local.
 - [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use, and to
   16GB after 15 days (2026-10-17). Not a leak: active memory flat at 1.2GB,
   the MLX buffer cache grew ~0.25GB per clip. 0.2.8 clears it after every

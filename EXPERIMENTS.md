@@ -99,13 +99,13 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
 - LLM-pass injection: "the user's vocabulary includes: …"
 - **Measure:** proper-noun accuracy on the Phase 1 clip suite before/after.
 
-### Local pause-chunked streaming transcription (next latency leap)
+### Local pause-chunked streaming transcription ✅ shipped (in `stream.py` + `AbraShell`)
 **Question:** can we cut post-release STT latency on 10–30s clips from ~900–1500ms down to ~150–250ms while keeping STT 100% local?
 
-- **Approach:** Keep `cohere-transcribe-2.0-8bit` local (so personal LoRA fine-tuning still applies!), and stream audio chunks from the shell to `abra-engine` while Fn is held (`stream_start` / `stream_chunk` / `stream_end` on the stdio protocol).
-- **Pause-boundary chunking (Silero VAD or energy-based pause detector):** Whenever a ~300–450ms speech pause occurs (or max 10–12s window), transcribe the completed segment immediately on the engine worker thread while the user keeps speaking.
-- **On Fn release:** Only transcribe the short final tail (~1–3s → ~150–250ms), join the pre-transcribed segments, and run ONE fast Groq repair pass (~200ms) over the full stitched text (preserving full-utterance coherence + self-corrections).
-- **Measure:** Post-release p50/p95 latency on 10–30s clips vs batch-on-release, and check whether chunk boundaries introduce boundary word-drop errors.
+- **Shipped approach:** `cohere-transcribe-2.0-8bit` stays 100% local (so personal LoRA fine-tuning still applies). While Fn is held, `AbraShell` flushes 16 kHz float32 PCM chunks every 450 ms over stdio (`stream_start` / `stream_chunk` / `stream_end` / `stream_abort`, opt-out via `ABRA_STREAMING=0` with automatic fallback to batch WAV).
+- **Pause-boundary chunking (`abra/engine/stream.py`):** A pure-numpy 50 ms RMS detector splits right at ≥400 ms pauses after ≥2.0 s of speech (or a 10 s max cap) and transcribes completed segments on a background MLX worker thread while the user keeps speaking. Full raw audio is preserved untouched for `clips.db`, Signal B Shadow Teacher, and LoRA training.
+- **On Fn release:** Only the short final tail needs transcribing; completed segments + tail are joined and passed into one coherent dictionary + repair pass. If any background segment errors, `finish()` falls back to a full-audio transcription instead of dropping text.
+- **Next measurement:** Track post-release `stt_ms` p50/p95 on 10–30 s live clips and verify zero boundary word-drop regressions.
 
 ## Phase 4 — become a real app
 

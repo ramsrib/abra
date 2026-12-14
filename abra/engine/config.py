@@ -67,6 +67,7 @@ class ContextConfig:
     temple_socket: Path = DEFAULT_TEMPLE_SOCKET
     include_git_files: bool = True
     include_recent_turns: bool = True
+    include_screen_lines: bool = False  # opt-in: live terminal viewport lines (never persisted to clips.db)
     max_context_chars: int = 1200
 
 
@@ -227,6 +228,7 @@ def load_config(path: Path | None = None) -> AbraConfig:
         temple_socket=temple_sock,
         include_git_files=bool(c.get("include_git_files", True)),
         include_recent_turns=bool(c.get("include_recent_turns", True)),
+        include_screen_lines=bool(c.get("include_screen_lines", False)),
         max_context_chars=int(c.get("max_context_chars", 1200)),
     )
 

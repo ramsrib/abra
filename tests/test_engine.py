@@ -5,6 +5,7 @@ Runs fast and completely offline (no MLX weights, no network calls).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -53,6 +54,7 @@ from abra.engine.repair import (
 )
 from abra.engine.serve import handle_request
 from abra.engine.store import Store
+from abra.engine.stream import StreamSession
 from abra.engine.stt import SAMPLE_RATE, infer_backend_name
 from abra.engine.teacher import run_teacher_batch, texts_substantively_agree
 
@@ -251,25 +253,30 @@ class ContextAndEditWatcherTests(unittest.TestCase):
                 + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Checking oxlint config."}]}}) + "\n"
             )
 
-            # Spin up a tiny mock Temple control socket
+            # Spin up a tiny mock Temple control socket (simulating an older Temple
+            # that does not implement sessions.context and falls back to sessions.ls).
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
-            srv.listen(1)
+            srv.listen(4)
 
-            def serve_once():
-                conn, _ = srv.accept()
-                _ = conn.recv(4096)
-                resp = {
-                    "sessions": [
-                        {"id": "other", "focused": False, "cli": "claude", "project": str(tmp_path), "title": "other", "host": ""},
-                        {"id": "sess-1", "focused": True, "cli": "claude", "project": str(tmp_path), "title": "abra work", "host": ""},
-                    ]
-                }
-                conn.sendall((json.dumps(resp) + "\n").encode())
-                conn.close()
+            def serve_legacy():
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    req = json.loads(conn.recv(4096).decode().strip())
+                    if req.get("command") == "sessions.context":
+                        resp = {"version": 4, "error": {"code": "invalid", "message": "unknown command"}}
+                    else:
+                        resp = {
+                            "sessions": [
+                                {"id": "other", "focused": False, "cli": "claude", "project": str(tmp_path), "title": "other", "host": ""},
+                                {"id": "sess-1", "focused": True, "cli": "claude", "project": str(tmp_path), "title": "abra work", "host": ""},
+                            ]
+                        }
+                    conn.sendall((json.dumps(resp) + "\n").encode())
+                    conn.close()
                 srv.close()
 
-            t = threading.Thread(target=serve_once, daemon=True)
+            t = threading.Thread(target=serve_legacy, daemon=True)
             t.start()
 
             with mock.patch("abra.engine.context.resolve_transcript_path", return_value=tx_path):
@@ -675,6 +682,328 @@ class ReviewRegressionTests(unittest.TestCase):
             watcher.stop()
             store.close()
             mem.close()
+
+
+class Milestone3AndStreamingTests(unittest.TestCase):
+    def test_temple_sessions_context_viewport_and_remote_tab(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sock_path = tmp_path / "control.sock"
+            tx_path = tmp_path / "local.jsonl"
+            tx_path.write_text("")
+            seen_reqs: list[dict] = []
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+
+            def serve_two():
+                # 1) Local tab with verified transcript path + viewport lines
+                # 2) Remote SSH tab (host != "") still returns viewport screen_lines
+                responses = [
+                    {
+                        "version": 4,
+                        "context": {
+                            "session": {
+                                "id": "local-1",
+                                "focused": True,
+                                "cli": "claude",
+                                "project": str(tmp_path),
+                                "title": "refactor engine",
+                                "host": "",
+                            },
+                            "screen_lines": ["$ pytest tests/", "16 passed in 0.04s"],
+                            "transcript": str(tx_path),
+                        },
+                    },
+                    {
+                        "version": 4,
+                        "context": {
+                            "session": {
+                                "id": "remote-1",
+                                "focused": True,
+                                "cli": "codex",
+                                "project": "/srv/app",
+                                "title": "remote deploy",
+                                "host": "build-box",
+                            },
+                            "screen_lines": ["kubectl get pods", "api-7f8d Running"],
+                        },
+                    },
+                ]
+                for resp in responses:
+                    conn, _ = srv.accept()
+                    seen_reqs.append(json.loads(conn.recv(4096).decode().strip()))
+                    conn.sendall((json.dumps(resp) + "\n").encode())
+                    conn.close()
+                srv.close()
+
+            t = threading.Thread(target=serve_two, daemon=True)
+            t.start()
+
+            prov = TempleContextProvider(
+                socket_path=sock_path,
+                include_git_files=False,
+                include_screen_lines=True,
+                frontmost_checker=lambda: True,
+            )
+            local_snap = prov.capture()
+            remote_snap = prov.capture()
+            t.join(timeout=2)
+
+            self.assertEqual(seen_reqs[0]["command"], "sessions.context")
+            self.assertEqual(seen_reqs[0]["max_lines"], 25)
+            assert_all_snake_case_keys(self, seen_reqs[0])
+
+            self.assertIsNotNone(local_snap)
+            self.assertEqual(local_snap.screen_lines, ["$ pytest tests/", "16 passed in 0.04s"])
+            self.assertEqual(local_snap.transcript_path, str(tx_path))
+            self.assertNotIn("screen_lines", local_snap.to_persisted_dict())
+            prompt = local_snap.format_for_prompt()
+            self.assertIn("Visible terminal screen:", prompt)
+            self.assertIn("16 passed in 0.04s", prompt)
+            assert_all_snake_case_keys(self, local_snap.to_dict())
+
+            self.assertIsNotNone(remote_snap)
+            self.assertEqual(remote_snap.host, "build-box")
+            self.assertEqual(remote_snap.screen_lines, ["kubectl get pods", "api-7f8d Running"])
+            self.assertEqual(remote_snap.transcript_path, "")
+
+            # Default config keeps include_screen_lines=False (privacy opt-in)
+            self.assertFalse(load_config(tmp_path / "missing.toml").context.include_screen_lines)
+
+    def test_paste_confirmed_gates_edit_watcher_and_rejects_focus_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seed = tmp_path / "vocab.toml"
+            seed.write_text("[replace]\n")
+            tx = tmp_path / "sess.jsonl"
+            tx.write_text("")
+            store = Store(tmp_path / "clips")
+            mem = CorrectionMemory(tmp_path / "memory.db")
+
+            current_ctx = [
+                ContextSnapshot(session_id="tab-a", cli="claude", project="/tmp/abra", transcript_path=str(tx))
+            ]
+
+            class SwitchableCtx:
+                def capture(self):
+                    return current_ctx[0]
+
+            engine = Engine(
+                stt=FakeStt("check clot session"),
+                dictionary=Dictionary(seed, tmp_path / "user.toml"),
+                context_provider=SwitchableCtx(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            wav_path = tmp_path / "clip.wav"
+            sf.write(wav_path, np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
+
+            # 1) Deferred watch stays unarmed until paste_confirmed arrives, and uses pre-paste offset
+            # so even an immediate Enter before paste_confirmed lands is still captured.
+            resp = handle_request(
+                engine,
+                {"id": 1, "cmd": "transcribe", "wav": str(wav_path), "confirm_paste": True},
+            )
+            self.assertTrue(resp["ok"])
+            cid1 = resp["clip_id"]
+            self.assertEqual(len(engine.edit_watcher._watches), 0)
+
+            with tx.open("a") as f:
+                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "check Claude session"}}) + "\n")
+
+            ack = handle_request(engine, {"id": 2, "cmd": "paste_confirmed", "clip_id": cid1})
+            self.assertTrue(ack["ok"])
+            self.assertTrue(ack["armed"])
+            assert_all_snake_case_keys(self, ack)
+            engine.edit_watcher.poll_once()
+            row1 = store.db.execute("SELECT status, corrected FROM clips WHERE id=?", (cid1,)).fetchone()
+            self.assertEqual(row1, ("user_edit", "check Claude session"))
+
+            # 2) If user switches tabs before paste_confirmed, arming MUST be refused
+            resp2 = handle_request(
+                engine,
+                {"id": 3, "cmd": "transcribe", "wav": str(wav_path), "confirm_paste": True},
+            )
+            cid2 = resp2["clip_id"]
+            current_ctx[0] = ContextSnapshot(
+                session_id="tab-b", cli="claude", project="/tmp/other", transcript_path=str(tx)
+            )
+            ack2 = handle_request(engine, {"id": 4, "cmd": "paste_confirmed", "clip_id": cid2})
+            self.assertTrue(ack2["ok"])
+            self.assertFalse(ack2["armed"])
+
+            # 3) If Temple is no longer frontmost at paste time, arming MUST be refused
+            resp3 = handle_request(
+                engine,
+                {"id": 5, "cmd": "transcribe", "wav": str(wav_path), "confirm_paste": True},
+            )
+            cid3 = resp3["clip_id"]
+            current_ctx[0] = None
+            ack3 = handle_request(engine, {"id": 6, "cmd": "paste_confirmed", "clip_id": cid3})
+            self.assertFalse(ack3["armed"])
+
+            engine.edit_watcher.stop()
+            store.close()
+            mem.close()
+
+    def test_stream_session_pause_chunking_cap_and_error_fallback(self):
+        rng = np.random.default_rng(42)
+        speech_2s = (rng.standard_normal(int(2.2 * SAMPLE_RATE)) * 0.05).astype(np.float32)
+        pause_half = np.zeros(int(0.5 * SAMPLE_RATE), dtype=np.float32)
+        tail_1s = (rng.standard_normal(int(1.0 * SAMPLE_RATE)) * 0.05).astype(np.float32)
+
+        calls: list[int] = []
+
+        def fake_transcribe(seg: np.ndarray) -> str:
+            calls.append(len(seg))
+            return f"seg{len(calls)}"
+
+        # 1) Pause boundary splits into background segment + tail while keeping full raw audio
+        sess = StreamSession(fake_transcribe, min_segment_s=2.0, pause_s=0.4)
+        # Feed in irregular chunk sizes to verify cross-chunk RMS carry
+        combined = np.concatenate([speech_2s, pause_half, tail_1s])
+        for i in range(0, len(combined), 5333):
+            sess.feed(combined[i : i + 5333])
+        res = sess.finish()
+        self.assertEqual(res.segments_count, 2)
+        self.assertEqual(res.raw_text, "seg1 seg2")
+        self.assertEqual(len(res.audio), len(combined))
+
+        # 2) Continuous speech without pauses splits at max_segment_s cap
+        cap_calls: list[int] = []
+        sess_cap = StreamSession(
+            lambda seg: (cap_calls.append(len(seg)) or f"part{len(cap_calls)}"),
+            min_segment_s=1.0,
+            max_segment_s=2.0,
+        )
+        cont = (rng.standard_normal(int(3.2 * SAMPLE_RATE)) * 0.05).astype(np.float32)
+        for i in range(0, len(cont), 4000):
+            sess_cap.feed(cont[i : i + 4000])
+        res_cap = sess_cap.finish()
+        self.assertEqual(res_cap.segments_count, 2)
+        self.assertEqual(res_cap.raw_text, "part1 part2")
+
+        # 3) Background segment failure falls back to full-audio transcription (never drops text)
+        attempts = [0]
+
+        def flaky(seg: np.ndarray) -> str:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient MLX error")
+            return "recovered full utterance"
+
+        sess_err = StreamSession(flaky, min_segment_s=1.0, pause_s=0.3)
+        sess_err.feed(np.concatenate([speech_2s[: SAMPLE_RATE], pause_half, tail_1s[: SAMPLE_RATE]]))
+        res_err = sess_err.finish()
+        self.assertEqual(res_err.raw_text, "recovered full utterance")
+        self.assertEqual(res_err.segments_count, 1)
+
+        # 4) Short voiced ending (250ms) after 4s silence MUST NOT be discarded by tail-wide RMS
+        tail_calls: list[int] = []
+        sess_tail = StreamSession(
+            lambda seg: (tail_calls.append(len(seg)) or f"chunk{len(tail_calls)}"),
+            min_segment_s=2.0,
+            pause_s=0.4,
+        )
+        sess_tail.feed(speech_2s)
+        sess_tail.feed(pause_half)
+        long_silence = np.zeros(int(4.0 * SAMPLE_RATE), dtype=np.float32)
+        short_word = (rng.standard_normal(int(0.25 * SAMPLE_RATE)) * 0.05).astype(np.float32)
+        sess_tail.feed(np.concatenate([long_silence, short_word]))
+        res_tail = sess_tail.finish()
+        self.assertEqual(res_tail.segments_count, 2)
+        self.assertEqual(res_tail.raw_text, "chunk1 chunk2")
+
+        # 5) Remote HTTP STT backend rejects streaming (keeps batch-on-release behavior)
+        http_stt = FakeStt("remote")
+        http_stt.backend_name = "http"
+        http_engine = Engine(
+            stt=http_stt,
+            dictionary=Dictionary(Path("/dev/null"), Path("/dev/null")),
+            context_provider=NullContextProvider(),
+            memory=None,
+            repair=NoopRepairBackend(),
+            store=None,
+            keep_warm=False,
+        )
+        with self.assertRaises(ValueError):
+            handle_request(http_engine, {"id": 9, "cmd": "stream_start", "stream_id": "s_http"}, streams={})
+
+    def test_serve_streaming_protocol_and_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seed = tmp_path / "vocab.toml"
+            seed.write_text('[replace]\n"a bra" = "abra"\n')
+            store = Store(tmp_path / "clips")
+            engine = Engine(
+                stt=FakeStt("hello a bra"),
+                dictionary=Dictionary(seed, tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                memory=None,
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            streams: dict[str, StreamSession] = {}
+
+            r_start = handle_request(engine, {"id": 1, "cmd": "stream_start", "stream_id": "s1"}, streams=streams)
+            self.assertTrue(r_start["ok"])
+            self.assertEqual(r_start["stream_id"], "s1")
+            assert_all_snake_case_keys(self, r_start)
+
+            # Send f32 chunk + i16 chunk
+            f32_chunk = np.full(SAMPLE_RATE // 2, 0.04, dtype="<f4")
+            i16_chunk = np.full(SAMPLE_RATE // 2, 1200, dtype="<i2")
+            r_c1 = handle_request(
+                engine,
+                {"id": 2, "cmd": "stream_chunk", "stream_id": "s1", "format": "f32", "pcm_b64": base64.b64encode(f32_chunk.tobytes()).decode()},
+                streams=streams,
+            )
+            r_c2 = handle_request(
+                engine,
+                {"id": 3, "cmd": "stream_chunk", "stream_id": "s1", "format": "i16", "pcm_b64": base64.b64encode(i16_chunk.tobytes()).decode()},
+                streams=streams,
+            )
+            self.assertTrue(r_c1["ok"] and r_c2["ok"])
+            assert_all_snake_case_keys(self, r_c1)
+
+            # Misaligned bytes or unknown format must raise ValueError
+            with self.assertRaises(ValueError):
+                handle_request(
+                    engine,
+                    {"id": 4, "cmd": "stream_chunk", "stream_id": "s1", "format": "f32", "pcm_b64": base64.b64encode(b"\x00\x01").decode()},
+                    streams=streams,
+                )
+            with self.assertRaises(ValueError):
+                handle_request(
+                    engine,
+                    {"id": 5, "cmd": "stream_chunk", "stream_id": "s1", "format": "u8", "pcm_b64": base64.b64encode(b"\x00").decode()},
+                    streams=streams,
+                )
+
+            r_end = handle_request(
+                engine,
+                {"id": 6, "cmd": "stream_end", "stream_id": "s1", "confirm_paste": True},
+                streams=streams,
+            )
+            self.assertTrue(r_end["ok"])
+            self.assertEqual(r_end["text"], "hello abra")
+            self.assertAlmostEqual(r_end["duration_s"], 1.0, places=2)
+            self.assertEqual(r_end["streamed_segments"], 1)
+            self.assertEqual(streams, {})
+            assert_all_snake_case_keys(self, r_end)
+
+            # Abort cleans up active stream cleanly
+            handle_request(engine, {"id": 7, "cmd": "stream_start", "stream_id": "s2"}, streams=streams)
+            r_abort = handle_request(engine, {"id": 8, "cmd": "stream_abort", "stream_id": "s2"}, streams=streams)
+            self.assertTrue(r_abort["ok"] and r_abort["aborted"])
+            self.assertEqual(streams, {})
+            assert_all_snake_case_keys(self, r_abort)
+            store.close()
 
 
 if __name__ == "__main__":

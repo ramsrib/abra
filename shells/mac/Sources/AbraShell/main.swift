@@ -163,8 +163,42 @@ final class EngineClient {
         }
     }
 
-    func transcribe(wav: URL, started: Double, ended: Double) -> [String: Any]? {
-        request("transcribe", ["wav": wav.path, "started": started, "ended": ended])
+    func transcribe(wav: URL, started: Double, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
+        request("transcribe", [
+            "wav": wav.path,
+            "started": started,
+            "ended": ended,
+            "confirm_paste": confirmPaste,
+        ])
+    }
+
+    func pasteConfirmed(clipId: Int) -> [String: Any]? {
+        request("paste_confirmed", ["clip_id": clipId])
+    }
+
+    func streamStart(streamId: String, started: Double) -> [String: Any]? {
+        request("stream_start", ["stream_id": streamId, "started": started])
+    }
+
+    func streamChunk(streamId: String, samples: [Float]) -> [String: Any]? {
+        let b64 = samples.withUnsafeBytes { Data($0).base64EncodedString() }
+        return request("stream_chunk", [
+            "stream_id": streamId,
+            "pcm_b64": b64,
+            "format": "f32",
+        ])
+    }
+
+    func streamEnd(streamId: String, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
+        request("stream_end", [
+            "stream_id": streamId,
+            "ended": ended,
+            "confirm_paste": confirmPaste,
+        ])
+    }
+
+    func streamAbort(streamId: String) -> [String: Any]? {
+        request("stream_abort", ["stream_id": streamId])
     }
 
     private func readLine() -> String? {
@@ -415,7 +449,6 @@ final class AudioCapture {
     var onUnavailable: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "abra.audio")
-    private let files = DispatchQueue(label: "abra.audio.files")  // serial: keeps clip order
     private var engine: AVAudioEngine?          // queue-only
     private var configObserver: NSObjectProtocol?  // queue-only
     private var rebuildPending = false          // queue-only
@@ -425,6 +458,7 @@ final class AudioCapture {
                                           sampleRate: sampleRate, channels: 1,
                                           interleaved: false)!
     private var samples: [Float] = []
+    private var streamedCount = 0
     private var armed = false
     private let lock = NSLock()
 
@@ -454,36 +488,49 @@ final class AudioCapture {
     /// `started` runs on main once the mic is actually live (or failed to go live).
     func arm(started: @escaping (Bool) -> Void) {
         run("start") { [self] in
-            lock.lock(); samples = []; armed = true; lock.unlock()
+            lock.lock(); samples = []; streamedCount = 0; armed = true; lock.unlock()
             let ok = (try? engine?.start()) != nil  // nil engine or a throw
             if !ok { slog("audio: engine failed to start for capture") }
             DispatchQueue.main.async { started(ok) }  // lights the mic indicator
         }
     }
 
+    /// Return any 16kHz float32 samples captured since the previous drain.
+    func drainNewSamples() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        guard armed, samples.count > streamedCount else { return [] }
+        let chunk = Array(samples[streamedCount..<samples.count])
+        streamedCount = samples.count
+        return chunk
+    }
+
     /// Abort a capture without producing audio (hotkey used in a combo).
     func cancelCapture() {
         run("pause") { [self] in
             engine?.pause()
-            lock.lock(); armed = false; samples = []; lock.unlock()
+            lock.lock(); armed = false; samples = []; streamedCount = 0; lock.unlock()
         }
     }
 
-    /// Disarm and write captured audio to a temp wav; completion (on main)
-    /// gets nil if the clip was too short.
-    func disarmToWav(minSeconds: Double, completion: @escaping (URL?) -> Void) {
+    /// Disarm capture and hand back `(remainingUnstreamed, allSamples, tooShort)` on main.
+    func disarm(minSeconds: Double, completion: @escaping ([Float], [Float], Bool) -> Void) {
         run("pause") { [self] in
             engine?.pause()  // releases the mic; indicator goes dark
             lock.lock()
             armed = false
-            let captured = samples
+            let all = samples
+            let rem = streamedCount < samples.count ? Array(samples[streamedCount..<samples.count]) : []
+            samples = []
+            streamedCount = 0
             lock.unlock()
-            // File work is outside the watched call: slow disk isn't a HAL wedge.
-            files.async { [self] in
-                let url = writeWav(captured, minSeconds: minSeconds)
-                DispatchQueue.main.async { completion(url) }
-            }
+            let tooShort = Double(all.count) / AudioCapture.sampleRate < minSeconds
+            DispatchQueue.main.async { completion(rem, all, tooShort) }
         }
+    }
+
+    /// Write captured float32 samples to a temporary WAV file (fallback batch path).
+    func writeWavToTemp(_ captured: [Float], minSeconds: Double) -> URL? {
+        writeWav(captured, minSeconds: minSeconds)
     }
 
     // MARK: engine lifecycle (queue-only)
@@ -503,8 +550,8 @@ final class AudioCapture {
         }
         let outFormat = outFormat
         input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { [self] buf, _ in
-            lock.lock(); defer { lock.unlock() }
-            guard armed else { return }
+            lock.lock(); let isArmed = armed; lock.unlock()
+            guard isArmed else { return }
             let ratio = AudioCapture.sampleRate / inFormat.sampleRate
             let capacity = AVAudioFrameCount(Double(buf.frameLength) * ratio + 32)
             guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity)
@@ -515,10 +562,13 @@ final class AudioCapture {
                 if fed { status.pointee = .noDataNow; return nil }
                 fed = true; status.pointee = .haveData; return buf
             }
-            if let data = out.floatChannelData {
+            guard let data = out.floatChannelData, out.frameLength > 0 else { return }
+            lock.lock()
+            if armed {
                 samples.append(contentsOf: UnsafeBufferPointer(start: data[0],
                                                                count: Int(out.frameLength)))
             }
+            lock.unlock()
         }
         fresh.prepare()
 
@@ -806,7 +856,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchedAt = Date()
     private var recording = false  // hotkey held; guards stale audio callbacks
     private var captureId = 0
+    private var captureStarted: TimeInterval = 0
     private var captureFailed = false  // this press's mic never came up
+    private let streamingEnabled = ProcessInfo.processInfo.environment["ABRA_STREAMING"] != "0"
+    private var currentStreamId: String?  // main-only
+    private var streamTimer: DispatchSourceTimer?  // main-only
+    private var activeStreamId: String?  // work-queue-only
     private var tooltip: StatusTooltip!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -878,6 +933,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         engineClient.onRestarting = { [self] in
             engineReady = false
+            stopStreamTimer()
+            currentStreamId = nil
+            work.async { [self] in activeStreamId = nil }
             statusLine.title = "engine restarting…"
             statusLine.isHidden = false
             setIcon("hourglass", help: "abra: engine restarting…")
@@ -953,8 +1011,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkey.onPress = { [self] in
             guard engineReady else { return }
+            stopStreamTimer()
             captureId += 1
             let id = captureId
+            let startedAt = Date().timeIntervalSince1970
+            captureStarted = startedAt
+            currentStreamId = nil
             recording = true
             captureFailed = false
             startTonePlayed = false
@@ -968,6 +1030,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 guard recording else { return }  // released or cancelled already
+                if streamingEnabled {
+                    beginStream(id: id, started: startedAt)
+                }
                 // Delay the start tone slightly: if the hotkey turns out to be
                 // part of a combo (Fn+arrow etc.), the cancel arrives first and
                 // combos stay completely silent. The tone follows the mic going
@@ -984,7 +1049,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recording = false
             pendingStartTone?.cancel()
             pendingStartTone = nil
+            stopStreamTimer()
+            let sid = currentStreamId
+            currentStreamId = nil
             audio.cancelCapture()
+            if let sid {
+                work.async { [self] in
+                    if activeStreamId == sid {
+                        activeStreamId = nil
+                        _ = engineClient.streamAbort(streamId: sid)
+                    }
+                }
+            }
             setIcon("mic", help: "abra: ready")
         }
         hotkey.onRelease = { [self] in
@@ -996,13 +1072,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard armed else { return }
             pendingStartTone?.cancel()
             pendingStartTone = nil
+            stopStreamTimer()
             if startTonePlayed {
                 playTone("record-stop.wav")
             }
+            let started = captureStarted
             let ended = Date().timeIntervalSince1970
             let id = captureId
-            audio.disarmToWav(minSeconds: 0.4) { [self] wav in
-                guard let wav else {
+            let sid = currentStreamId
+            currentStreamId = nil
+            audio.disarm(minSeconds: 0.4) { [self] remaining, all, tooShort in
+                if tooShort {
+                    if let sid {
+                        work.async { [self] in
+                            if activeStreamId == sid {
+                                activeStreamId = nil
+                                _ = engineClient.streamAbort(streamId: sid)
+                            }
+                        }
+                    }
                     // Only the latest capture owns the icon, and a failed start
                     // already shows its own error.
                     if isCurrent(id), !captureFailed {
@@ -1011,10 +1099,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 guard engineReady else {
-                    try? FileManager.default.removeItem(at: wav)
                     return
                 }
-                transcribe(wav, ended: ended, id: id)
+                finishCapture(streamId: sid, remaining: remaining, all: all,
+                              started: started, ended: ended, id: id)
             }
         }
     }
@@ -1022,11 +1110,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The icon belongs to the newest capture, and to none while one is recording.
     private func isCurrent(_ id: Int) -> Bool { id == captureId && !recording }
 
-    private func transcribe(_ wav: URL, ended: TimeInterval, id: Int) {
+    private func beginStream(id: Int, started: TimeInterval) {
+        let sid = "s-\(id)-\(UUID().uuidString.prefix(8))"
+        currentStreamId = sid
+        work.async { [self] in
+            let resp = engineClient.streamStart(streamId: sid, started: started)
+            activeStreamId = (resp?["ok"] as? Bool == true) ? sid : nil
+        }
+        // Run the timer directly on the serial `work` queue so main never takes
+        // `audio.lock` and DispatchSource coalescing keeps at most one chunk in flight.
+        let timer = DispatchSource.makeTimerSource(queue: work)
+        timer.schedule(deadline: .now() + 0.45, repeating: 0.45, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.activeStreamId == sid else { return }
+            let chunk = self.audio.drainNewSamples()
+            guard !chunk.isEmpty else { return }
+            let resp = self.engineClient.streamChunk(streamId: sid, samples: chunk)
+            if resp?["ok"] as? Bool != true {
+                self.activeStreamId = nil
+                _ = self.engineClient.streamAbort(streamId: sid)
+            }
+        }
+        streamTimer = timer
+        timer.resume()
+    }
+
+    private func stopStreamTimer() {
+        streamTimer?.cancel()
+        streamTimer = nil
+    }
+
+    private func finishCapture(streamId: String?, remaining: [Float], all: [Float],
+                               started: TimeInterval, ended: TimeInterval, id: Int) {
         if isCurrent(id) { setIcon("waveform", help: "abra: transcribing…") }
         work.async { [self] in
-            let resp = engineClient.transcribe(wav: wav, started: ended, ended: ended)
-            try? FileManager.default.removeItem(at: wav)
+            var resp: [String: Any]?
+            if let sid = streamId, activeStreamId == sid {
+                if !remaining.isEmpty {
+                    let chunkResp = engineClient.streamChunk(streamId: sid, samples: remaining)
+                    if chunkResp?["ok"] as? Bool != true {
+                        activeStreamId = nil
+                        _ = engineClient.streamAbort(streamId: sid)
+                    }
+                }
+                if activeStreamId == sid {
+                    activeStreamId = nil
+                    let endResp = engineClient.streamEnd(streamId: sid, ended: ended, confirmPaste: true)
+                    if endResp?["ok"] as? Bool == true {
+                        resp = endResp
+                    } else {
+                        _ = engineClient.streamAbort(streamId: sid)
+                    }
+                }
+            }
+            if resp == nil {
+                if let wav = audio.writeWavToTemp(all, minSeconds: 0.4) {
+                    resp = engineClient.transcribe(wav: wav, started: started, ended: ended, confirmPaste: true)
+                    try? FileManager.default.removeItem(at: wav)
+                }
+            }
             DispatchQueue.main.async { [self] in
                 if let resp, resp["ok"] as? Bool == true {
                     // The engine answered, so any earlier warning is stale —
@@ -1040,6 +1182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let ms = (resp["stt_ms"] as? Double).map { String(Int($0)) } ?? "?"
                     if isCurrent(id) { setIcon("mic", help: "abra: ready (\(ms)ms) — \(text)") }
                     pasteAtCursor(text)
+                    if let clipId = resp["clip_id"] as? Int {
+                        work.async { [self] in
+                            _ = engineClient.pasteConfirmed(clipId: clipId)
+                        }
+                    }
                 } else {
                     fail(resp?["error"] as? String ?? "no response from engine")
                 }

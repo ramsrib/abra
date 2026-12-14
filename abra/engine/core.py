@@ -129,6 +129,7 @@ class Engine:
         self._lock = threading.Lock()          # MLX model is not reentrant
         self._last_inference = time.time()
         self._prev_clip_ended: float | None = None
+        self._pending_pastes: dict[int, tuple[str, ContextSnapshot | None, int | None]] = {}
 
         # Pre-warm the repair HTTPS TLS socket asynchronously so clip #1 skips handshake.
         prewarm_fn = getattr(self.repair, "prewarm", None)
@@ -174,6 +175,9 @@ class Engine:
         ended: float,
         *,
         will_paste: bool = True,
+        defer_watch: bool = False,
+        pre_transcribed_raw: str | None = None,
+        pre_stt_ms: float | None = None,
     ) -> ClipResult:
         idle_s = (
             round(started - self._prev_clip_ended, 1)
@@ -191,21 +195,25 @@ class Engine:
             ctx_thread = threading.Thread(target=_fetch_ctx, daemon=True, name="abra-ctx")
             ctx_thread.start()
 
-        t0 = time.perf_counter()
-        clear_fn = getattr(self.stt, "clear_cache", None)
-        try:
-            with self._lock:
-                raw = self.stt.transcribe(audio)
-                self._last_inference = time.time()
-        finally:
-            # Always schedule deferred MLX buffer cache release (even on error)
-            # under self._lock so MLX stays strictly non-reentrant.
-            if callable(clear_fn):
-                def _deferred_clear() -> None:
-                    with self._lock:
-                        clear_fn()
-                threading.Thread(target=_deferred_clear, daemon=True, name="abra-mlx-clear").start()
-        stt_ms = (time.perf_counter() - t0) * 1000
+        if pre_transcribed_raw is not None:
+            raw = pre_transcribed_raw
+            stt_ms = float(pre_stt_ms or 0.0)
+        else:
+            t0 = time.perf_counter()
+            clear_fn = getattr(self.stt, "clear_cache", None)
+            try:
+                with self._lock:
+                    raw = self.stt.transcribe(audio)
+                    self._last_inference = time.time()
+            finally:
+                # Always schedule deferred MLX buffer cache release (even on error)
+                # under self._lock so MLX stays strictly non-reentrant.
+                if callable(clear_fn):
+                    def _deferred_clear() -> None:
+                        with self._lock:
+                            clear_fn()
+                    threading.Thread(target=_deferred_clear, daemon=True, name="abra-mlx-clear").start()
+            stt_ms = (time.perf_counter() - t0) * 1000
 
         if ctx_thread is not None:
             ctx_thread.join(timeout=0.3)
@@ -268,22 +276,28 @@ class Engine:
                 temple_host=ctx.host if ctx else None,
                 temple_cli=ctx.cli if ctx else None,
                 temple_project=ctx.project if ctx else None,
-                context_dict=ctx.to_dict() if ctx else None,
+                context_dict=ctx.to_persisted_dict() if ctx else None,
                 repaired_text=repaired_text,
                 repair_ms=repair_ms if repair_model else None,
                 repair_model=repair_model or None,
             )
 
-        # Snapshot offset right before paste (after STT + repair) so anything
-        # submitted while inference ran isn't falsely attributed to this clip.
+        # Snapshot offset right before returning to the shell (pre-paste), so even
+        # an immediate Enter after Cmd-V falls strictly after `start_offset`.
         if will_paste and self.edit_watcher and clip_id is not None and final_text.strip():
             tx_offset = self.edit_watcher.snapshot_offset(ctx)
-            self.edit_watcher.watch(
-                clip_id=clip_id,
-                final_text=final_text,
-                context=ctx,
-                start_offset=tx_offset,
-            )
+            if defer_watch:
+                self._pending_pastes[clip_id] = (final_text, ctx, tx_offset)
+                # Keep bounded in case a shell never confirms
+                while len(self._pending_pastes) > 16:
+                    self._pending_pastes.pop(next(iter(self._pending_pastes)))
+            else:
+                self.edit_watcher.watch(
+                    clip_id=clip_id,
+                    final_text=final_text,
+                    context=ctx,
+                    start_offset=tx_offset,
+                )
 
         return ClipResult(
             raw_text=raw,
@@ -298,6 +312,32 @@ class Engine:
             repair_model=repair_model,
             repaired=bool(repaired_text and repaired_text != after_dict),
             context_project=ctx.project if ctx else "",
+        )
+
+    def confirm_paste(self, clip_id: int) -> bool:
+        """Arm the edit watcher using the pre-paste offset after verifying target focus."""
+        entry = self._pending_pastes.pop(clip_id, None)
+        if entry is None or self.edit_watcher is None:
+            return False
+        final_text, orig_ctx, pre_paste_offset = entry
+        if orig_ctx is None or not orig_ctx.session_id or pre_paste_offset is None:
+            return False
+        # Re-verify target context at paste time so focus changes during inference
+        # never attach a watch to a different Temple tab or host.
+        live_ctx = (
+            self._capture_context()
+            if not isinstance(self.context_provider, NullContextProvider)
+            else orig_ctx
+        )
+        if live_ctx is None:
+            return False
+        if live_ctx.session_id != orig_ctx.session_id or live_ctx.host != orig_ctx.host:
+            return False
+        return self.edit_watcher.watch(
+            clip_id=clip_id,
+            final_text=final_text,
+            context=orig_ctx,
+            start_offset=pre_paste_offset,
         )
 
     def status_dict(self) -> dict:

@@ -40,7 +40,7 @@ wins becomes an engine-internal choice.
 
 ## Layout
 
-- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends, lazy imports), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
+- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends, lazy imports), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` `sessions.context` / `sessions.ls` + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
 - `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
 - `shells/mac/` — the Swift shell (daily driver), talks to `abra-engine` over stdio.
@@ -73,9 +73,20 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
 
 - `{"event": "ready", "model": …}` emitted once at startup
 - `ping` → liveness + model id
-- `transcribe {wav, started?, ended?}` → `{text, raw_text, stt_ms, repair_ms, duration_s, clip_id}`
+- `transcribe {wav, started?, ended?, confirm_paste?}` → `{text, raw_text, stt_ms, repair_ms, duration_s, clip_id}`
   — `text` is post-dictionary + post-repair (paste this); `raw_text` is the STT output.
+  When `confirm_paste: true`, the engine defers arming Signal A until the shell sends
+  `paste_confirmed {clip_id}` right after paste (re-verifying frontmost focus and tab identity).
   The engine logs the clip to the corpus itself unless started with `--no-save`.
+- `paste_confirmed {clip_id}` → `{clip_id, armed}` — arms Signal A at the exact paste boundary.
+- `stream_start {stream_id?, started?}` / `stream_chunk {stream_id, format, pcm_b64}` /
+  `stream_end {stream_id, ended?, confirm_paste?}` / `stream_abort {stream_id}` —
+  optional pause-chunked local streaming over stdio (`f32` or `i16` 16 kHz mono PCM).
+  Completed speech segments after ≥400 ms pauses (or 10 s cap) transcribe on a background
+  worker thread while the user keeps speaking; `stream_end` transcribes only the final tail,
+  preserves the full raw audio for `clips.db` / Shadow Teacher / LoRA training, and runs one
+  coherent dictionary + repair pass over the joined text. Older shells or `ABRA_STREAMING=0`
+  fall back cleanly to `transcribe {wav}`.
 - `status` → `{stt_backend, stt_model, repair_provider, repair_model, context_enabled, memory_enabled, memory_count, edit_watcher_enabled, flagged_count, clip_status_counts}`
 - `dictionary` / `dictionary_add {from, to}` / `dictionary_remove {from}` →
   `{path, rules: [{from, to, builtin}]}` — all three answer with the full

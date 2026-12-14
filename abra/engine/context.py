@@ -63,10 +63,17 @@ class ContextSnapshot:
     title: str = ""
     recent_files: list[str] = field(default_factory=list)
     recent_turns: list[str] = field(default_factory=list)
+    screen_lines: list[str] = field(default_factory=list)
     transcript_path: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def to_persisted_dict(self) -> dict:
+        """Metadata-only snapshot safe to store in clips.db (omits raw screen_lines)."""
+        d = asdict(self)
+        d.pop("screen_lines", None)
+        return d
 
     def format_for_prompt(self, max_chars: int = 1200) -> str:
         parts: list[str] = []
@@ -82,11 +89,14 @@ class ContextSnapshot:
         if self.recent_files:
             parts.append("recent_files=" + ", ".join(self.recent_files[:12]))
         header = " | ".join(parts)
-        if not self.recent_turns:
-            return header[:max_chars]
-        turns_block = "\n".join(f"- {t}" for t in self.recent_turns[-3:])
-        full = f"{header}\nRecent session context:\n{turns_block}" if header else turns_block
-        return full[:max_chars]
+        blocks: list[str] = [header] if header else []
+        if self.screen_lines:
+            lines = "\n".join(self.screen_lines[-12:])
+            blocks.append(f"Visible terminal screen:\n{lines}")
+        elif self.recent_turns:
+            turns_block = "\n".join(f"- {t}" for t in self.recent_turns[-3:])
+            blocks.append(f"Recent session context:\n{turns_block}")
+        return "\n".join(blocks)[:max_chars]
 
 
 @runtime_checkable
@@ -312,22 +322,24 @@ class TempleContextProvider:
         *,
         include_git_files: bool = True,
         include_recent_turns: bool = True,
+        include_screen_lines: bool = False,
         frontmost_checker: Callable[[], bool] = is_temple_frontmost,
     ):
         self._socket_path = socket_path
         self._include_git_files = include_git_files
         self._include_recent_turns = include_recent_turns
+        self._include_screen_lines = include_screen_lines
         self._frontmost_checker = frontmost_checker
         self._git_cache: dict[str, tuple[float, list[str]]] = {}
 
-    def _query_focused_session(self) -> dict | None:
+    def _send_control(self, payload: dict) -> dict | None:
         if not self._socket_path.exists():
             return None
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(_SOCKET_TIMEOUT_S)
         try:
             sock.connect(str(self._socket_path))
-            req = json.dumps({"version": TEMPLE_PROTOCOL_VERSION, "command": "sessions.ls"}) + "\n"
+            req = json.dumps({"version": TEMPLE_PROTOCOL_VERSION, **payload}) + "\n"
             sock.sendall(req.encode("utf-8"))
             chunks: list[bytes] = []
             while True:
@@ -346,14 +358,34 @@ class TempleContextProvider:
         if not raw:
             return None
         try:
-            resp = json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError:
             return None
 
-        for sess in resp.get("sessions", []) or []:
-            if isinstance(sess, dict) and sess.get("focused"):
-                return sess
-        return None
+    def _query_focused_context(self) -> tuple[dict | None, list[str], str]:
+        """Try `sessions.context` first (returns verified transcript + optional
+        viewport lines when `include_screen_lines` is enabled); fall back to
+        `sessions.ls` when running against an older Temple build."""
+        max_lines = 25 if self._include_screen_lines else 0
+        resp = self._send_control({"command": "sessions.context", "max_lines": max_lines})
+        if isinstance(resp, dict) and isinstance(resp.get("context"), dict):
+            ctx = resp["context"]
+            sess = ctx.get("session") if isinstance(ctx.get("session"), dict) else None
+            lines = (
+                [str(x) for x in (ctx.get("screen_lines") or []) if str(x).strip()]
+                if self._include_screen_lines
+                else []
+            )
+            tx = str(ctx.get("transcript") or "")
+            if sess is not None:
+                return sess, lines, tx
+
+        resp = self._send_control({"command": "sessions.ls"})
+        if isinstance(resp, dict):
+            for sess in resp.get("sessions", []) or []:
+                if isinstance(sess, dict) and sess.get("focused"):
+                    return sess, [], ""
+        return None, [], ""
 
     def _recent_git_files(self, project_dir: str) -> list[str]:
         if not project_dir or not os.path.isdir(project_dir):
@@ -382,7 +414,7 @@ class TempleContextProvider:
     def capture(self) -> ContextSnapshot | None:
         if not self._frontmost_checker():
             return None
-        sess = self._query_focused_session()
+        sess, screen_lines, temple_tx = self._query_focused_context()
         if not sess:
             return None
 
@@ -398,11 +430,15 @@ class TempleContextProvider:
             else []
         )
 
-        transcript = resolve_transcript_path(
-            session_id=sid, cli=cli, project=project, host=host
-        )
+        transcript: Path | None = None
+        if temple_tx and not host and Path(temple_tx).exists():
+            transcript = Path(temple_tx)
+        else:
+            transcript = resolve_transcript_path(
+                session_id=sid, cli=cli, project=project, host=host
+            )
         recent_turns: list[str] = []
-        if self._include_recent_turns and transcript is not None:
+        if self._include_recent_turns and not screen_lines and transcript is not None:
             turns = read_transcript_turns(transcript, cli, max_turns=3, max_turn_chars=220)
             recent_turns = [f"{role}: {txt}" for role, txt in turns]
 
@@ -415,6 +451,7 @@ class TempleContextProvider:
             title=title,
             recent_files=recent_files,
             recent_turns=recent_turns,
+            screen_lines=screen_lines,
             transcript_path=str(transcript) if transcript else "",
         )
 
@@ -426,4 +463,5 @@ def create_context_provider(config: ContextConfig) -> ContextProvider:
         socket_path=config.temple_socket,
         include_git_files=config.include_git_files,
         include_recent_turns=config.include_recent_turns,
+        include_screen_lines=config.include_screen_lines,
     )
