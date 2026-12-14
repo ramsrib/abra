@@ -412,6 +412,8 @@ class TempleContextProvider:
         return uniq
 
     def capture(self) -> ContextSnapshot | None:
+        if not self._socket_path.exists():
+            return None
         if not self._frontmost_checker():
             return None
         sess, screen_lines, temple_tx = self._query_focused_context()

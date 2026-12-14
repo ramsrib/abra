@@ -302,6 +302,16 @@ class ContextAndEditWatcherTests(unittest.TestCase):
             )
             self.assertIsNone(prov_bg.capture())
 
+            # When Temple isn't installed (no control.sock), capture short-circuits without spawning lsappinfo
+            checker_called = [False]
+            prov_missing = TempleContextProvider(
+                socket_path=tmp_path / "nonexistent.sock",
+                include_git_files=False,
+                frontmost_checker=lambda: (checker_called.__setitem__(0, True) or True),
+            )
+            self.assertIsNone(prov_missing.capture())
+            self.assertFalse(checker_called[0])
+
     def test_edit_watcher_distinguishes_unedited_send_vs_real_edit(self):
         self.assertEqual(classify_submission("check clot session", "check clot session")[0], "unedited_send")
         kind, pairs = classify_submission("check clot session", "check Claude session")
