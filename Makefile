@@ -1,7 +1,7 @@
 # abra — common entry points. `make run` is the daily driver; targets stay
 # stable while the implementation behind them changes.
 
-.PHONY: help run print engine mac app stats kill release release-verify release-local
+.PHONY: help run print engine mac app dev dev-status dev-watch prod test review teacher stats kill release release-verify release-local
 
 # Auto-detect a Developer ID cert; fall back to ad-hoc signing.
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $$2; exit}')
@@ -20,6 +20,27 @@ print: # dictation without pasting — transcripts print to terminal only
 
 engine: # engine alone on the stdio JSON protocol (for shell development)
 	uv run abra-engine
+
+dev: # relaunch Abra.app using this checkout's engine and wait until warm
+	@./scripts/dev.sh
+
+dev-status: # one-shot telemetry snapshot (engine, config, recent clips, errors)
+	@uv run python scripts/dev-monitor.py --clips-dir clips --limit 6
+
+dev-watch: # live-stream new clips, repairs, and Signal A edits as you dictate
+	@uv run python scripts/dev-monitor.py --clips-dir clips --watch
+
+prod: # relaunch Abra.app back on the installed ~/.abra/engine
+	@./scripts/dev.sh --prod
+
+test: # run unit test suite (fast, offline, no MLX weights needed)
+	uv run python -m unittest discover -s tests -v
+
+review: # review flagged shadow-teacher diffs and update personal memory
+	uv run abra-review --clips-dir clips
+
+teacher: # run async shadow teacher on recent unreviewed clips
+	uv run abra-teacher --clips-dir clips --limit 10
 
 mac: # build + run the native Swift shell from the terminal (dev loop)
 	cd shells/mac && swift run

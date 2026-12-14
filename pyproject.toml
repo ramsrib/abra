@@ -4,6 +4,7 @@ version = "0.2.0"
 description = "abra — local push-to-talk dictation for macOS (engine + replaceable shells)"
 requires-python = ">=3.11"
 dependencies = [
+    "mlx-audio>=0.5.9",
     "parakeet-mlx",
     "mlx",
     "sounddevice",
@@ -16,6 +17,8 @@ dependencies = [
 [project.scripts]
 abra = "abra.shell.main:main"
 abra-engine = "abra.engine.serve:main"
+abra-review = "abra.cli.review:main"
+abra-teacher = "abra.engine.teacher:main"
 
 [build-system]
 requires = ["hatchling"]

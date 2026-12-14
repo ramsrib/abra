@@ -15,26 +15,41 @@ The STT bench therefore stops being an architecture gate: whichever backend
 wins becomes an engine-internal choice.
 
 ```
-┌─ shell (replaceable) ──────┐      ┌─ engine (permanent, Python) ────────────┐
-│ hotkey · mic · tones ·     │ ───▶ │ STT → dictionary → cleanup → formatting │
-│ paste · menu bar           │ ◀─── │ + clips.db, sessions, vocab, config     │
-└────────────────────────────┘      └─────────────────────────────────────────┘
-   abra/shell (Python, today)          abra/engine
-   shells/mac (Swift, parallel)
+┌─ shell (replaceable) ──────┐      ┌─ engine (permanent, Python) ──────────────────────┐
+│ hotkey · mic · tones ·     │ ───▶ │ Context ∥ STT → dictionary → Repair (optional)    │
+│ paste · menu bar           │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher      │
+└────────────────────────────┘      └───────────────────────────────────────────────────┘
+   abra/shell (Python)                 abra/engine
+   shells/mac (Swift, daily)           abra/cli (review)
 ```
+
+## Product thesis: local-owned STT + cloud self-improving loop (2026-12-14)
+
+**STT stays local; cloud is strictly optional and used for non-critical acceleration and teaching.**
+
+- **Local STT = the owned, evolving core.** Keeping transcription on-device (`cohere-transcribe-2.0-8bit` default, swappable to `parakeet-tdt-0.6b-v3` for low-RAM mode) keeps audio private, works offline, and — crucially — gives us full control of the weights so periodic personal LoRA fine-tunes adapt the local model itself to the user's accent and vocabulary.
+- **Cloud = optional booster & teacher.** Fast cloud repair (`groq:qwen/qwen3.8-27b` ~180–280ms with automatic `gemini:gemini-3.5-flash-lite` fallback) bridges today's accuracy gap; the async Shadow Teacher (`gemini-4-neon` on saved `.wav`s) catches mistakes without manual proofreading; and off-laptop GPU runs (local GPU box or cloud notebook) train personal LoRA adapters once ~250 verified clips accumulate.
+- **Everything optional & swappable.** Every heavy or networked component (`repair`, `context`, `memory`, `edit_watcher`, `keep_warm`) can be disabled independently in `~/.abra/config.toml` or all at once via `--minimal` / `minimal = true`. Switching STT between `cohere` and `parakeet` (lazy imports) never affects the rest of the pipeline.
+
+### Self-improving loop invariants
+
+1. **Never treat an unedited send as ground truth.** Signal A (`edit_watcher.py`) watches the focused Temple session transcript after paste: identical submissions are marked `unedited_send` (not `corrected`) so hitting Enter on a typo never poisons memory or fine-tuning. Only actual human edits write `corrected` (`user_edit`) and immediately update `~/.abra/memory.db`.
+2. **Async Shadow Teacher catches bad sends (Signal B).** `abra-teacher` re-listens to unreviewed `.wav` files off the live path: exact full-token agreement marks `teacher_agreed`; any substantive difference marks `flagged` for `abra-review` (1-key approve/edit into `memory.db` and verified ground truth; rejecting leaves `corrected = NULL`).
+3. **State-guarded DB updates.** Async teacher and review writes are guarded against `status` / `corrected IS NULL` so they can never overwrite a newer human correction.
+4. **Privacy & scoping.** Temple context is only captured when Temple is the frontmost macOS app (`lsappinfo`). Ambient provider API keys are strictly scoped to their vendor's official hostname (custom/local endpoints like Ollama never receive `OPENAI_API_KEY`). Corpus and memory directories/DBs use owner-only `0700`/`0600` permissions, and diagnostic logs never print raw correction text.
 
 ## Layout
 
-- `abra/engine/` — `stt.py` (backend wrapper), `dictionary.py` (vocab.toml
-  rules), `core.py` (Engine: pipeline + keep-warm + persistence),
-  `store.py` (SQLite), `serve.py` (stdio protocol for non-Python shells)
-- `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream,
-  afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
-- `shells/mac/` — the Swift shell (parallel track), talks to `abra-engine`
-  over stdio. See its README for the roadmap.
+- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends, lazy imports), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
+- `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`)
+- `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
+- `shells/mac/` — the Swift shell (daily driver), talks to `abra-engine` over stdio.
+- `scripts/` — `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
+- `tests/` — offline unit & regression test suite (`make test`).
 - `experiments/` — disposable bench harnesses and A/B tests only.
 - `clips/` — the corpus (wavs + clips.db). Local-only, gitignored.
 - `vocab.toml` — seed dictionary rules, committed, shipped with the engine.
+- `config.example.toml` — documented template for `~/.abra/config.toml`.
 
 ## User data lives outside the engine copy (2026-07-25)
 
@@ -58,10 +73,10 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
 
 - `{"event": "ready", "model": …}` emitted once at startup
 - `ping` → liveness + model id
-- `transcribe {wav, started?, ended?}` → `{text, raw_text, stt_ms, duration_s}`
-  — `text` is post-dictionary (paste this); `raw_text` is the STT output.
-  The engine logs the clip to the corpus itself unless started with
-  `--no-save`.
+- `transcribe {wav, started?, ended?}` → `{text, raw_text, stt_ms, repair_ms, duration_s, clip_id}`
+  — `text` is post-dictionary + post-repair (paste this); `raw_text` is the STT output.
+  The engine logs the clip to the corpus itself unless started with `--no-save`.
+- `status` → `{stt_backend, stt_model, repair_provider, repair_model, context_enabled, memory_enabled, memory_count, edit_watcher_enabled, flagged_count, clip_status_counts}`
 - `dictionary` / `dictionary_add {from, to}` / `dictionary_remove {from}` →
   `{path, rules: [{from, to, builtin}]}` — all three answer with the full
   post-change list, so a shell never has to model the merge itself. `builtin`

@@ -23,37 +23,17 @@ real package (`abra/engine` + `abra/shell`). What it established:
 | 2026-10-17 | Engine footprint 16GB after 15 days uptime, nearly all IOAccelerator (Metal) regions, mostly swapped. Repro: active memory flat at 1.21GB while `mx.get_cache_memory()` grew ~0.25GB per varying-length clip (8.5GB after 30) — MLX's buffer cache, whose default limit is min(1.5× recommended working set, 0.95× RAM), ~22.8GiB on this 24GB M2. `mx.clear_cache()` after each transcription holds it at 0 for ~45ms/clip; a 512MB cache limit cost ~200ms/clip instead. Shipped in 0.2.8. |
 | 2026-07-16→18 | Mishear collection became the personal-dictionary seed rules (vocab.toml) and its test set. |
 
-### STT engine bench
-**Question:** which local STT engine wins on latency × accuracy for *my* voice and vocabulary?
+### 02 · STT, Live Repair & Shadow Teacher bench ✅ graduated
+**Question:** why were accent/jargon mishears forcing constant edits, and what local STT + optional repair + shadow teacher stack wins on real clips?
 
-Contenders, roughly in bench order:
-
-*Drop-in today (experiment 01's `--model` flag takes any parakeet-mlx id):*
-- **parakeet-tdt-0.6b-v2** — current default, English-only, fastest on M-series
-- **parakeet-tdt-0.6b-v3** — multilingual successor (25 languages), ~same speed; try first
-- **parakeet-tdt-1.1b** — bigger sibling, better accuracy; does it stay under the "feels instant" bar?
-
-*Needs an mlx-whisper runner:*
-- **whisper-large-v3-turbo** — multilingual quality ceiling; also the Tamil/Hindi code-switching option
-- **distil-whisper-large-v3** — English-only speed distill; the most direct parakeet challenger
-
-*Different runners, each with a specific reason:*
-- **Apple SpeechAnalyzer** (macOS 26 on-device API) — Swift-only (bench via tiny Swift CLI), but
-  effectively zero RAM cost since the system manages the model — kills the resident-700MB concern
-- **whisper.cpp** — C implementation, Metal backend; matters if the real app is Swift (easy to embed)
-- **Kyutai STT** (`stt-2.6b-en`, MLX support) — streaming-first; the engine for the streaming experiment
-- **Moonshine** (tiny/base) — extremely small English models; relevant if abra ever goes always-on
-
-*Wildcard (really a Phase 3 candidate):*
-- **Voxtral-Mini** (Mistral 3B audio-LLM) — transcribes *and* cleans/formats in one pass;
-  could collapse STT + LLM cleanup into a single model
-
-Method: record 15–20 real dictation clips (messages, code comments, emails —
-include names, jargon, your employer/project vocabulary). Run every engine over the same
-clips. Score WER against hand-corrected transcripts + wall-clock latency.
-
-- **Output:** a table in the experiment README; the winner becomes the default engine.
-- **Note:** keep the clips — they're the regression suite for every later change.
+**Answer (2026-12-14, 30 real clips / 21 verified failure checkpoints — full tables in `experiments/02-stt-repair-bench/README.md`):**
+- **Parakeet (v3 & v2) was the primary acoustic bottleneck** (`0/21` v3, `3/21` v2 on the failure set) — it mangled speech into phonetically unrelated words (*"What do we really need"* → *"Would be really nude"*, *"the platform"* → *"D platform"*, *"we own Temple"* → *"we want temple"*) that text-only repair could not recover.
+- **Local STT winner on M2 Air (24 GB):** **`mlx-community/cohere-transcribe-2.0-8bit`** (`clean` mode) — **573 ms p50**, flat **2.46 GB RAM (2.61 GB peak)**, zero truncations, native PEFT LoRA support. Parakeet (`~1.2 GB`) stays as the swappable low-RAM fallback.
+- **Killed STT contenders:** `parakeet-v2` (14.3%), `distil-whisper-large-v3` (14.3%), `Qwen3-ASR-1.7B-8bit` (33.3%), `granite-speech-5.0-2b` (**6.95 GB peak RAM** on M2 Air — too heavy for laptops), `openai/gpt-4o-transcribe` (silently truncated two 13–14s clips).
+- **Killed local LLMs for live repair:** On M2 Air, `Qwen3-1.7B-4bit` (`1015 ms`, 1.55 GB, `4.8%`) hallucinated prompt examples and `Qwen2.5-3B-Instruct-4bit` (`1449 ms`, 2.21 GB, `28.6%`) dropped sentences. Even `Qwen3-8B-4bit` on an M6 Mac Mini (`1263 ms`) only hit `52.4%`.
+- **Winning Live Repair stack (keep-alive HTTPS):** **`groq:qwen/qwen3.8-27b`** (`~183–279 ms` p50, `reasoning_effort="none"`) with automatic transparent fallback to **`gemini:gemini-3.5-flash-lite`** (`~599 ms`, `thinkingLevel="minimal"`). Note: Gemini 4 models (`hydrogen`/`carbon`/`argon`) reject `minimal` thinking (`low` only → 1.8–3.1s), making them too slow for live repair.
+- **Winning Async Shadow Teacher:** **`gemini-4-neon`** (direct audio, **20/21 = 95.2%** without even seeing Temple context; `gemini-3.8-flash` = 19/21 at lower cost).
+- **Graduated into:** `abra/engine/{config,stt,context,memory,repair,edit_watcher,teacher}.py` + `abra/cli/review.py`.
 
 ## Phase 2 — make it pleasant
 
@@ -119,12 +99,13 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
 - LLM-pass injection: "the user's vocabulary includes: …"
 - **Measure:** proper-noun accuracy on the Phase 1 clip suite before/after.
 
-### Streaming transcription
-**Question:** does showing words as you speak beat fast-batch on feel?
+### Local pause-chunked streaming transcription (next latency leap)
+**Question:** can we cut post-release STT latency on 10–30s clips from ~900–1500ms down to ~150–250ms while keeping STT 100% local?
 
-- parakeet-mlx supports streaming; whisper needs chunked hacks
-- Streaming complicates the cleanup pass (text keeps changing) — maybe stream raw, then swap in cleaned text on release
-- Batch-on-release may honestly be good enough; treat this as a UX experiment, not a latency one.
+- **Approach:** Keep `cohere-transcribe-2.0-8bit` local (so personal LoRA fine-tuning still applies!), and stream audio chunks from the shell to `abra-engine` while Fn is held (`stream_start` / `stream_chunk` / `stream_end` on the stdio protocol).
+- **Pause-boundary chunking (Silero VAD or energy-based pause detector):** Whenever a ~300–450ms speech pause occurs (or max 10–12s window), transcribe the completed segment immediately on the engine worker thread while the user keeps speaking.
+- **On Fn release:** Only transcribe the short final tail (~1–3s → ~150–250ms), join the pre-transcribed segments, and run ONE fast Groq repair pass (~200ms) over the full stitched text (preserving full-utterance coherence + self-corrections).
+- **Measure:** Post-release p50/p95 latency on 10–30s clips vs batch-on-release, and check whether chunk boundaries introduce boundary word-drop errors.
 
 ## Phase 4 — become a real app
 

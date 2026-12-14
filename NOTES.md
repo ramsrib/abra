@@ -16,17 +16,10 @@ The third notebook, complementing the other two:
 - [ ] **Self-relaunch after upgrade** — a running instance survives
   `brew upgrade`/`make release` bundle swaps and keeps executing old code
   ("zombie instance"). Detect the bundle change on disk and prompt to relaunch.
-- [ ] **Dictionary rules that write themselves** — the window is manual
-  today. The corpus already holds `raw_text` and the `corrected` column, so a
-  mishear you fix once is recoverable: diff raw vs corrected, propose the
-  phrase pair, let the user accept. Needs a correction path first — either
-  "Fix Last Dictation…" in the menu (prefilled with what abra just heard) or
-  mining `clips.db` in the background. Rules land in the same
-  `~/.abra/vocab.local.toml`; auto-proposed ones probably want a marker
-  (separate `[auto]` table?) so they're distinguishable from hand-written.
-- [ ] **STT bench (experiment 02)** — blocked on ~30 hand-corrected clips in
-  `clips/clips.db` (`corrected` column; workflow in the clips section of the
-  old experiment notes / `make stats`).
+- [x] **STT bench + live repair + self-improving loop (experiment 02, 2026-12-14)** — graduated `cohere-transcribe-2.0-8bit` (swappable with `parakeet`), keep-alive Groq/Gemini repair, Temple `control.sock` context, `~/.abra/memory.db`, Signal A `edit_watcher`, Signal B `abra-teacher`, and `abra-review`.
+- [ ] **Milestone 3: Temple `sessions.context` integration** — add a read-only `sessions.context` endpoint to Temple's `ControlService.swift` (returning the last ~25 visible Ghostty terminal lines) so remote SSH tabs and plain shells get live context too, plus a shell-confirmed paste hook for `AbraShell`.
+- [ ] **Milestone 4: Personal LoRA fine-tuning pipeline** — once ~250 verified `(wav, corrected)` clips accumulate from Signals A + B, add `scripts/finetune_lora.py` targeting `cohere-transcribe-2.0` on a GPU host with a strict held-out 20% WER promotion gate.
+- [ ] **Local pause-chunked streaming STT** — stream chunks over stdio while Fn is held and transcribe completed pause segments in the background so 15–30s clips finish within ~200ms of key release while keeping STT 100% local.
 - [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use, and to
   16GB after 15 days (2026-10-17). Not a leak: active memory flat at 1.2GB,
   the MLX buffer cache grew ~0.25GB per clip. 0.2.8 clears it after every
@@ -124,5 +117,11 @@ The third notebook, complementing the other two:
   `#{HOMEBREW_PREFIX}/bin/...` absolute paths in the cask.
 - **The cask pins the engine to the release tag** — breaking `main` never
   affects users; things reach brew users only via `make release`.
+- **Dev live loop (no install/re-sign needed):**
+  - `make dev` — relaunches `/Applications/Abra.app` pointed at this checkout (`ABRA_ENGINE_DIR=$PWD`), waits for warmup, and prints status.
+  - `make dev-status` / `make dev-watch` — one-shot or live-streaming telemetry (engine RSS, latency, raw → final diffs, Signal A status transitions).
+  - `make prod` — switches `/Applications/Abra.app` back to `~/.abra/engine`.
+  - `make test` — offline unit + regression suite (<0.1s, no MLX weights needed).
+  - `make teacher` / `make review` — run async Shadow Teacher and approve flagged diffs into `~/.abra/memory.db`.
 - **Corpus queries**: `make stats`, or sqlite3 against `clips/clips.db`
   (`clips` + `sessions` tables).

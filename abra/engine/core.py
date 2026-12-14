@@ -1,8 +1,16 @@
-"""The abra engine: STT → dictionary → (future: LLM cleanup, formatting),
-plus persistence and model keep-warm. Shells feed it audio and get text back;
-everything in here survives shell rewrites.
+"""The abra engine: Context → STT → Dictionary → Repair → Store → EditWatcher.
+
+Every component behind the pipeline is pluggable and optional:
+- STT backend can switch cleanly between `cohere-transcribe-2.0-8bit` (default),
+  `parakeet-tdt-0.6b-v3` (low-RAM fallback), or a remote HTTP endpoint without
+  affecting any other module.
+- Repair LLM, Temple context, personal memory, and edit watching can each be
+  disabled independently (or all at once via `AbraConfig.as_minimal()`).
 """
 
+from __future__ import annotations
+
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -10,9 +18,14 @@ from pathlib import Path
 
 import numpy as np
 
+from .config import AbraConfig, DEFAULT_STT_MODEL, SttConfig, load_config
+from .context import ContextProvider, ContextSnapshot, NullContextProvider, create_context_provider
 from .dictionary import Dictionary
+from .edit_watcher import EditWatcher
+from .memory import CorrectionMemory, create_memory
+from .repair import NoopRepairBackend, RepairBackend, create_repair
 from .store import Store
-from .stt import SAMPLE_RATE, Stt
+from .stt import SAMPLE_RATE, SttBackend, create_stt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CLIPS_DIR = REPO_ROOT / "clips"
@@ -25,62 +38,285 @@ KEEP_WARM_AFTER_S = 60
 KEEP_WARM_CHECK_S = 15
 
 
+def _log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
 @dataclass
 class ClipResult:
     raw_text: str
-    text: str           # after dictionary; what the shell should paste
+    text: str                         # final text the shell should paste
     stt_ms: float
     duration_s: float
     peak: float
     idle_s: float | None
     saved_path: Path | None
+    clip_id: int | None = None
+    repair_ms: float = 0.0
+    repair_model: str = ""
+    repaired: bool = False
+    context_project: str = ""
+
+
+_UNSET = object()
 
 
 class Engine:
-    def __init__(self, model_id: str, save_dir: Path | None = DEFAULT_CLIPS_DIR,
-                 seed_vocab: Path = SEED_VOCAB, keep_warm: bool = True):
-        self.model_id = model_id
-        self.stt = Stt(model_id)
-        self.dictionary = Dictionary(seed_vocab)
-        self.store = Store(save_dir) if save_dir else None
-        self.session_id = (self.store.log_session(model_id, self.stt.load_ms,
-                                                  self.stt.warmup_ms)
-                           if self.store else None)
-        self._lock = threading.Lock()          # model is not reentrant
+    def __init__(
+        self,
+        model_id: str | None = None,
+        save_dir: Path | None = DEFAULT_CLIPS_DIR,
+        seed_vocab: Path = SEED_VOCAB,
+        keep_warm: bool | None = None,
+        *,
+        config: AbraConfig | None = None,
+        stt: SttBackend | None = None,
+        dictionary: Dictionary | None = None,
+        context_provider: ContextProvider | None = None,
+        memory: CorrectionMemory | None = None,
+        repair: RepairBackend | None = None,
+        store: Store | None | object = _UNSET,
+        edit_watcher: EditWatcher | None = None,
+    ):
+        cfg = config or load_config()
+        if model_id is not None:
+            cfg = AbraConfig(
+                stt=SttConfig(
+                    backend="auto",
+                    model=model_id,
+                    transcript_mode=cfg.stt.transcript_mode,
+                    language=cfg.stt.language,
+                    url=cfg.stt.url,
+                    keep_warm=cfg.stt.keep_warm,
+                ),
+                repair=cfg.repair,
+                context=cfg.context,
+                memory=cfg.memory,
+                learning=cfg.learning,
+            )
+        self.config = cfg
+        self.stt = stt if stt is not None else create_stt(cfg.stt)
+        self.model_id = self.stt.model_id
+        self.dictionary = dictionary if dictionary is not None else Dictionary(seed_vocab)
+        self.context_provider = (
+            context_provider if context_provider is not None else create_context_provider(cfg.context)
+        )
+        self.memory = memory if memory is not None else create_memory(cfg.memory)
+        self.repair = repair if repair is not None else create_repair(cfg.repair)
+        self.store = (
+            (Store(save_dir) if save_dir else None)
+            if store is _UNSET
+            else store
+        )
+        self.edit_watcher = (
+            edit_watcher
+            if edit_watcher is not None
+            else (
+                EditWatcher(
+                    self.store,
+                    self.memory,
+                    timeout_s=cfg.learning.edit_watch_timeout_s,
+                )
+                if cfg.learning.edit_watcher and self.store is not None
+                else None
+            )
+        )
+
+        self.session_id = (
+            self.store.log_session(self.model_id, self.stt.load_ms, self.stt.warmup_ms)
+            if self.store else None
+        )
+        self._lock = threading.Lock()          # MLX model is not reentrant
         self._last_inference = time.time()
         self._prev_clip_ended: float | None = None
-        if keep_warm:
-            threading.Thread(target=self._keep_warm_loop, daemon=True,
-                             name="abra-keepwarm").start()
 
-    def process_clip(self, audio: np.ndarray, started: float,
-                     ended: float) -> ClipResult:
-        idle_s = (round(started - self._prev_clip_ended, 1)
-                  if self._prev_clip_ended else None)
+        # Pre-warm the repair HTTPS TLS socket asynchronously so clip #1 skips handshake.
+        prewarm_fn = getattr(self.repair, "prewarm", None)
+        if callable(prewarm_fn):
+            threading.Thread(
+                target=prewarm_fn, daemon=True, name="abra-repair-prewarm"
+            ).start()
+
+        do_keep_warm = cfg.stt.keep_warm if keep_warm is None else keep_warm
+        if do_keep_warm and getattr(self.stt, "backend_name", "") != "http":
+            threading.Thread(
+                target=self._keep_warm_loop, daemon=True, name="abra-keepwarm"
+            ).start()
+
+    @classmethod
+    def from_config(
+        cls,
+        config: AbraConfig,
+        *,
+        save_dir: Path | None = DEFAULT_CLIPS_DIR,
+        seed_vocab: Path = SEED_VOCAB,
+    ) -> Engine:
+        return cls(config=config, save_dir=save_dir, seed_vocab=seed_vocab)
+
+    def _vocab_terms(self) -> list[str]:
+        terms: list[str] = []
+        for r in self.dictionary.rules():
+            if r.replacement:
+                terms.append(r.replacement)
+        return terms
+
+    def _capture_context(self) -> ContextSnapshot | None:
+        try:
+            return self.context_provider.capture()
+        except Exception as e:
+            _log(f"context: ignored error — {e}")
+            return None
+
+    def process_clip(
+        self,
+        audio: np.ndarray,
+        started: float,
+        ended: float,
+        *,
+        will_paste: bool = True,
+    ) -> ClipResult:
+        idle_s = (
+            round(started - self._prev_clip_ended, 1)
+            if self._prev_clip_ended else None
+        )
         self._prev_clip_ended = ended
 
+        # Overlap Temple context lookup (~20ms) with STT inference (~300-600ms)
+        # so context adds 0ms to the live critical path.
+        ctx_box: list[ContextSnapshot | None] = [None]
+        ctx_thread: threading.Thread | None = None
+        if not isinstance(self.context_provider, NullContextProvider):
+            def _fetch_ctx() -> None:
+                ctx_box[0] = self._capture_context()
+            ctx_thread = threading.Thread(target=_fetch_ctx, daemon=True, name="abra-ctx")
+            ctx_thread.start()
+
         t0 = time.perf_counter()
-        with self._lock:
-            raw = self.stt.transcribe(audio)
-            self._last_inference = time.time()
+        clear_fn = getattr(self.stt, "clear_cache", None)
+        try:
+            with self._lock:
+                raw = self.stt.transcribe(audio)
+                self._last_inference = time.time()
+        finally:
+            # Always schedule deferred MLX buffer cache release (even on error)
+            # under self._lock so MLX stays strictly non-reentrant.
+            if callable(clear_fn):
+                def _deferred_clear() -> None:
+                    with self._lock:
+                        clear_fn()
+                threading.Thread(target=_deferred_clear, daemon=True, name="abra-mlx-clear").start()
         stt_ms = (time.perf_counter() - t0) * 1000
 
-        text = self.dictionary.apply(raw)
+        if ctx_thread is not None:
+            ctx_thread.join(timeout=0.3)
+        ctx = ctx_box[0]
+
+        after_dict = self.dictionary.apply(raw)
+        final_text = after_dict
+        repaired_text: str | None = None
+        repair_ms = 0.0
+        repair_model = ""
+
+        if after_dict.strip() and not isinstance(self.repair, NoopRepairBackend):
+            corrections = (
+                self.memory.relevant(
+                    after_dict,
+                    project=ctx.project if ctx else "",
+                    limit=self.config.memory.max_hints,
+                )
+                if self.memory is not None
+                else []
+            )
+            rt0 = time.perf_counter()
+            try:
+                candidate = self.repair.repair(
+                    after_dict,
+                    context=ctx,
+                    corrections=corrections,
+                    vocab_terms=self._vocab_terms(),
+                    max_context_chars=self.config.context.max_context_chars,
+                )
+                repair_ms = (time.perf_counter() - rt0) * 1000
+                if candidate and candidate.strip():
+                    final_text = candidate.strip()
+                    repaired_text = final_text
+                    repair_model = getattr(
+                        self.repair,
+                        "last_used_model",
+                        f"{self.repair.provider_name}:{self.repair.model}",
+                    )
+            except Exception as e:
+                repair_ms = (time.perf_counter() - rt0) * 1000
+                _log(f"repair: fallback to dictionary ({type(e).__name__}: {e})")
+
         peak = float(np.abs(audio).max()) if len(audio) else 0.0
 
-        saved = None
+        clip_id: int | None = None
+        saved: Path | None = None
         if self.store is not None:
-            saved = self.store.save_clip(
-                audio, raw_text=raw, final_text=text,
-                started=started, ended=ended, idle_s=idle_s,
-                stt_ms=stt_ms, model_id=self.model_id,
-                session_id=self.session_id)
+            clip_id, saved = self.store.save_clip(
+                audio,
+                raw_text=raw,
+                final_text=final_text,
+                started=started,
+                ended=ended,
+                idle_s=idle_s,
+                stt_ms=stt_ms,
+                model_id=self.model_id,
+                session_id=self.session_id,
+                temple_session_id=ctx.session_id if ctx else None,
+                temple_host=ctx.host if ctx else None,
+                temple_cli=ctx.cli if ctx else None,
+                temple_project=ctx.project if ctx else None,
+                context_dict=ctx.to_dict() if ctx else None,
+                repaired_text=repaired_text,
+                repair_ms=repair_ms if repair_model else None,
+                repair_model=repair_model or None,
+            )
 
-        return ClipResult(raw_text=raw, text=text, stt_ms=stt_ms,
-                          duration_s=len(audio) / SAMPLE_RATE, peak=peak,
-                          idle_s=idle_s, saved_path=saved)
+        # Snapshot offset right before paste (after STT + repair) so anything
+        # submitted while inference ran isn't falsely attributed to this clip.
+        if will_paste and self.edit_watcher and clip_id is not None and final_text.strip():
+            tx_offset = self.edit_watcher.snapshot_offset(ctx)
+            self.edit_watcher.watch(
+                clip_id=clip_id,
+                final_text=final_text,
+                context=ctx,
+                start_offset=tx_offset,
+            )
 
-    def _keep_warm_loop(self):
+        return ClipResult(
+            raw_text=raw,
+            text=final_text,
+            stt_ms=stt_ms,
+            duration_s=len(audio) / SAMPLE_RATE,
+            peak=peak,
+            idle_s=idle_s,
+            saved_path=saved,
+            clip_id=clip_id,
+            repair_ms=repair_ms,
+            repair_model=repair_model,
+            repaired=bool(repaired_text and repaired_text != after_dict),
+            context_project=ctx.project if ctx else "",
+        )
+
+    def status_dict(self) -> dict:
+        """Machine-readable engine status (all snake_case keys)."""
+        counts = self.store.count_by_status() if self.store else {}
+        return {
+            "stt_backend": getattr(self.stt, "backend_name", "unknown"),
+            "stt_model": self.model_id,
+            "repair_provider": self.repair.provider_name,
+            "repair_model": self.repair.model,
+            "context_enabled": not isinstance(self.context_provider, NullContextProvider),
+            "memory_enabled": self.memory is not None,
+            "memory_count": self.memory.count() if self.memory is not None else 0,
+            "edit_watcher_enabled": self.edit_watcher is not None,
+            "flagged_count": counts.get("flagged", 0),
+            "clip_status_counts": counts,
+        }
+
+    def _keep_warm_loop(self) -> None:
         silence = np.zeros(SAMPLE_RATE // 2, dtype=np.float32)
         while True:
             time.sleep(KEEP_WARM_CHECK_S)
@@ -89,6 +325,9 @@ class Engine:
             if self._lock.acquire(blocking=False):  # never delay a real clip
                 try:
                     self.stt.transcribe(silence)
+                    clear_fn = getattr(self.stt, "clear_cache", None)
+                    if callable(clear_fn):
+                        clear_fn()
                     self._last_inference = time.time()
                 finally:
                     self._lock.release()

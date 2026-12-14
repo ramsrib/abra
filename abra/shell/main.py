@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,7 @@ import sounddevice as sd
 import soundfile as sf
 from pynput import keyboard
 
+from abra.engine.config import LEGACY_PARAKEET_MODEL, load_config
 from abra.engine.core import DEFAULT_CLIPS_DIR, Engine
 from abra.engine.stt import SAMPLE_RATE
 
@@ -94,8 +96,6 @@ def ensure_tone_files() -> tuple[Path, Path]:
 
 
 def play_tone(path: Path):
-    # Out-of-process playback: keeps CoreAudio output streams out of this
-    # process entirely (see module docstring).
     subprocess.Popen(["afplay", str(path)],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -108,7 +108,6 @@ def paste_at_cursor(text: str):
     with kb.pressed(keyboard.Key.cmd):
         kb.press("v")
         kb.release("v")
-    # Give the frontmost app time to read the pasteboard before restoring.
     time.sleep(0.35)
     subprocess.run(["pbcopy"], input=old)
 
@@ -123,20 +122,35 @@ def already_running() -> int | None:
 
 def engine_loop(args, clips: queue.Queue):
     """Worker thread: owns the engine; main thread stays signal-responsive."""
-    engine = Engine(args.model,
-                    save_dir=None if args.no_save else Path(args.save_clips))
+    cfg = load_config(Path(args.config) if args.config else None)
+    if args.minimal:
+        cfg = cfg.as_minimal(use_parakeet=args.parakeet)
+    elif args.parakeet:
+        cfg = replace(cfg, stt=replace(cfg.stt, backend="parakeet", model=LEGACY_PARAKEET_MODEL, url=""))
+    if args.model:
+        cfg = replace(cfg, stt=replace(cfg.stt, backend="auto", model=args.model, url=""))
+    if args.no_repair:
+        cfg = replace(cfg, repair=replace(cfg.repair, enabled=False, provider="none"))
+
+    engine = Engine.from_config(
+        cfg,
+        save_dir=None if args.no_save else Path(args.save_clips),
+    )
+    st = engine.status_dict()
+    repair_desc = f"{st['repair_provider']}:{st['repair_model']}" if st["repair_model"] else "off"
+    print(f"ready: stt={st['stt_backend']}:{st['stt_model']} | repair={repair_desc} | memory={st['memory_count']} rules")
     print(f"hold [{args.key}] to talk, release to type. Ctrl+C to quit.")
 
     while True:
         audio, started, ended = clips.get()
         print("○ transcribing…", end="\r", flush=True)
-        r = engine.process_clip(audio, started, ended)
+        r = engine.process_clip(audio, started, ended, will_paste=not args.no_paste)
 
-        slow = (f"  ⏱ slow (idle {r.idle_s:.0f}s before)" if r.stt_ms > 600 and r.idle_s
-                else "  ⏱ slow" if r.stt_ms > 600 else "")
-        fixed = "" if r.text == r.raw_text else "  ✎ dictionary"
-        print(f"[{r.duration_s:.1f}s clip · peak {r.peak:.3f}"
-              f" → {r.stt_ms:.0f}ms stt]{slow}{fixed} {r.text}")
+        timing = f"{r.stt_ms:.0f}ms stt"
+        if r.repair_ms > 0:
+            timing += f" + {r.repair_ms:.0f}ms repair"
+        tag = "  ✦ repaired" if r.repaired else ("  ✎ dictionary" if r.text != r.raw_text else "")
+        print(f"[{r.duration_s:.1f}s clip · peak {r.peak:.3f} → {timing}]{tag} {r.text}")
         if r.peak < 0.01:
             print("  ⚠ mic captured near-silence — check System Settings →"
                   " Privacy & Security → Microphone for your terminal app,"
@@ -151,10 +165,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", choices=HOTKEYS, default="alt_r",
                         help="push-to-talk key (default: right Option)")
-    parser.add_argument("--model",
-                        default=os.environ.get("ABRA_MODEL",
-                                               "mlx-community/parakeet-tdt-0.6b-v3"),
-                        help="parakeet-mlx model id (env: ABRA_MODEL)")
+    parser.add_argument("--config", default=None,
+                        help="path to config.toml (default: ~/.abra/config.toml)")
+    parser.add_argument("--model", default=None,
+                        help="override STT model id (env: ABRA_MODEL)")
+    parser.add_argument("--parakeet", action="store_true",
+                        help="use low-RAM parakeet-tdt-0.6b-v3 backend")
+    parser.add_argument("--minimal", action="store_true",
+                        help="bare-minimum local mode (no repair/context/memory/edit watcher)")
+    parser.add_argument("--no-repair", action="store_true",
+                        help="disable the live repair LLM pass")
     parser.add_argument("--no-paste", action="store_true",
                         help="print transcript instead of pasting")
     parser.add_argument("--save-clips", default=str(DEFAULT_CLIPS_DIR),
@@ -176,7 +196,7 @@ def main():
     device = sd.query_devices(kind="input")
     print(f"input device: {device['name']}")
 
-    recorder = Recorder()  # opens the session-long mic stream
+    recorder = Recorder()
     start_tone, stop_tone = ensure_tone_files()
     clips: queue.Queue = queue.Queue()
     holding = False
@@ -186,8 +206,6 @@ def main():
     worker.start()
 
     def never_die(fn):
-        """A raised exception kills pynput's listener thread silently and the
-        hotkey goes deaf. Log it and keep listening instead."""
         @functools.wraps(fn)
         def wrapped(key):
             nonlocal holding
@@ -228,8 +246,6 @@ def main():
     listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.start()
 
-    # Main thread does nothing but wait for Ctrl+C. No blocking C calls here:
-    # this is what guarantees the interrupt always lands.
     try:
         while True:
             time.sleep(0.5)
@@ -238,9 +254,6 @@ def main():
                 os._exit(1)
     except KeyboardInterrupt:
         print("\nbye")
-        # Do NOT stop audio streams here: FinishStoppingStream can deadlock
-        # in CoreAudio (that's the hang this design exists to prevent).
-        # The OS reclaims everything on exit.
         os._exit(0)
 
 

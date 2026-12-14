@@ -1,0 +1,59 @@
+# Copy to ~/.abra/config.toml to customize abra.
+# Every feature below is optional — set `minimal = true` (or pass `--minimal`)
+# to disable repair, context, memory, and edit watching for lowest resource use.
+
+minimal = false
+
+[stt]
+# backend: "auto" | "cohere" | "parakeet" | "http"
+backend = "auto"
+# Default (~573ms, 2.46 GB RAM on M2 Air, native filler cleanup):
+model = "mlx-community/cohere-transcribe-2.0-8bit"
+# Low-RAM fallback (~424ms, ~1.2 GB RAM):
+# model = "mlx-community/parakeet-tdt-0.6b-v3"
+transcript_mode = "clean"
+language = "en"
+keep_warm = true
+# Optional remote HTTP STT server (e.g. a dedicated Apple Silicon host on LAN/tailnet):
+# url = "http://stt-host.local:8765"
+
+[repair]
+enabled = true
+# provider: "groq" | "gemini" | "anthropic" | "openai_compat" | "none"
+# Fastest live default: groq (~180ms) with automatic gemini fallback (~590ms)
+provider = "groq"
+model = "qwen/qwen3.8-27b"
+fallback_provider = "gemini"
+fallback_model = "gemini-3.5-flash-lite"
+# Or use Gemini alone:
+# provider = "gemini"
+# model = "gemini-3.5-flash-lite"
+# Or Anthropic:
+# provider = "anthropic"
+# model = "claude-haiku-4-5-20251001"
+# Or OpenAI / Mistral / local Ollama:
+# provider = "openai_compat"
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen2.5:3b"
+timeout_ms = 1500
+# API keys are read from GROQ_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY
+# (or ABRA_<PROVIDER>_API_KEY), or set inline here:
+# api_key = ""
+# fallback_api_key = ""
+
+[context]
+enabled = true
+include_git_files = true
+include_recent_turns = true
+max_context_chars = 1200
+
+[memory]
+enabled = true
+max_hints = 12
+
+[learning]
+edit_watcher = true
+edit_watch_timeout_s = 120
+teacher_provider = "gemini"
+teacher_model = "gemini-4-neon"
+teacher_timeout_s = 60
