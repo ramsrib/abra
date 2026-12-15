@@ -314,16 +314,16 @@ struct ReviewPane: View {
             removeKeyMonitor()
             store.audioPlayer.stop()
         }
-        .onChange(of: store.reviewItems) { _ in
+        .onChange(of: store.reviewItems) {
             ensureSelectionValid()
         }
-        .onChange(of: searchText) { _ in
+        .onChange(of: searchText) {
             ensureSelectionValid()
         }
-        .onChange(of: selectedProject) { _ in
+        .onChange(of: selectedProject) {
             ensureSelectionValid()
         }
-        .onChange(of: selection) { _ in
+        .onChange(of: selection) {
             store.audioPlayer.stop()
             bulkExcludedIds.removeAll()
             showComparison = false

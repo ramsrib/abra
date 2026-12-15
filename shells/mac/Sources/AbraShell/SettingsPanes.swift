@@ -332,7 +332,7 @@ struct SpeechSettingsPane: View {
                         Text("OpenAI-compatible / Ollama").tag("openai_compat")
                     }
                     .pickerStyle(.menu)
-                    .onChange(of: draft.repairProvider) { newVal in
+                    .onChange(of: draft.repairProvider) { _, newVal in
                         draft.applyProviderDefaults(newProvider: newVal)
                     }
 
@@ -349,7 +349,7 @@ struct SpeechSettingsPane: View {
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 240)
-                                .onChange(of: draft.repairBaseUrl) { _ in
+                                .onChange(of: draft.repairBaseUrl) {
                                     draft.repairApiKeyInput = ""
                                 }
                         }
@@ -364,7 +364,7 @@ struct SpeechSettingsPane: View {
                         Text("Anthropic").tag("anthropic")
                     }
                     .pickerStyle(.menu)
-                    .onChange(of: draft.fallbackProvider) { newVal in
+                    .onChange(of: draft.fallbackProvider) { _, newVal in
                         draft.applyFallbackDefaults(newProvider: newVal)
                     }
 

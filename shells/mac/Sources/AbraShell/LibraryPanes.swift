@@ -105,8 +105,8 @@ struct HistoryPane: View {
             searchDebounce?.cancel()
             store.audioPlayer.stop()
         }
-        .onChange(of: store.recentClips) { _ in ensureSelection() }
-        .onChange(of: searchText) { newQuery in
+        .onChange(of: store.recentClips) { ensureSelection() }
+        .onChange(of: searchText) { _, newQuery in
             searchDebounce?.cancel()
             let q = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let work = DispatchWorkItem {
@@ -116,7 +116,7 @@ struct HistoryPane: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
             ensureSelection()
         }
-        .onChange(of: selectedId) { _ in
+        .onChange(of: selectedId) {
             store.audioPlayer.stop()
             if editingClipId != selectedId {
                 editingClipId = nil
