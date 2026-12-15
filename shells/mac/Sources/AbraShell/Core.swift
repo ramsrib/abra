@@ -457,8 +457,8 @@ enum Pane: String, CaseIterable, Identifiable {
         case .dictionary: return "Dictionary"
         case .memory: return "Memory"
         case .general: return "General"
-        case .speech: return "Speech & Repair"
-        case .learning: return "Learning"
+        case .speech: return "Models"
+        case .learning: return "Personalization"
         }
     }
 

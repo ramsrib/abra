@@ -320,7 +320,7 @@ struct ReviewPane: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Approved transcripts update correction memory and become verified training data for your local LoRA adapter.")
+            Text("Approved transcripts update correction memory and become verified training data for voice adaptation.")
         }
     }
 
@@ -640,7 +640,7 @@ struct ReviewPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(items.count) selected")
                     .font(.title3.weight(.semibold))
-                Text("Teaches ~\(estCorrections) word changes · approved clips become verified training data for your local LoRA adapter.")
+                Text("Teaches ~\(estCorrections) word changes · approved clips become verified training data for voice adaptation.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 if items.count > 100 {
@@ -738,7 +738,7 @@ struct ReviewPane: View {
                 .foregroundStyle(Color(nsColor: .systemGreen))
             Text("All caught up")
                 .font(.title3.weight(.semibold))
-            Text("\(store.status.verifiedClipCount) verified clips · Approved clips teach memory and train your local LoRA adapter.")
+            Text("\(store.status.verifiedClipCount) verified clips · Approved clips teach memory and improve voice adaptation.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

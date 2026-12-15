@@ -199,7 +199,7 @@ struct HistoryPane: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             MultiLineEditor(text: $editDraft, minHeight: 96)
-                            Text("Saving updates correction memory immediately and marks this clip verified for local LoRA.")
+                            Text("Saving updates correction memory immediately and marks this clip verified for voice adaptation.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

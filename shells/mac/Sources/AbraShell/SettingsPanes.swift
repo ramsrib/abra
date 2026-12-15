@@ -297,7 +297,7 @@ struct SpeechSettingsPane: View {
                 } label: {
                     Text("Acoustic model")
                     Text(draft.sttBackend == "cohere"
-                         ? "Best accuracy, clean formatting, ~2.5 GB RAM. Supports personal LoRA."
+                         ? "Best accuracy, clean formatting, ~2.5 GB RAM. Supports voice adaptation."
                          : "Lowest footprint (~1.2 GB RAM) for older or busy Macs.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -318,7 +318,7 @@ struct SpeechSettingsPane: View {
 
             Section {
                 Toggle(isOn: $draft.repairEnabled) {
-                    Text("Enable live repair")
+                    Text("Enable AI cleanup")
                     Text("Fixes proper nouns, technical terms, and punctuation right after local transcription.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -348,7 +348,7 @@ struct SpeechSettingsPane: View {
                     }
                 }
             } header: {
-                Text("Live repair")
+                Text("AI post-processing")
             } footer: {
                 if draft.minimal {
                     sectionFooter("Off while Minimal mode is enabled.")
@@ -503,8 +503,8 @@ struct LearningSettingsPane: View {
                 } label: {
                     Label(
                         store.config.activeAdapterExists
-                            ? "Active: \(store.config.activeAdapterName)"
-                            : "No personal adapter promoted yet",
+                            ? "Active voice model: \(store.config.activeAdapterName)"
+                            : "No custom voice model trained yet",
                         systemImage: "cpu"
                     )
                     if let rollbackNote {
@@ -522,16 +522,16 @@ struct LearningSettingsPane: View {
 
                 if store.config.activeAdapterExists {
                     Toggle(isOn: $draft.useActiveAdapter) {
-                        Text("Load adapter on startup")
-                        Text("Loads ~/.abra/adapters/active into Cohere Transcribe 2.0.")
+                        Text("Use custom voice model")
+                        Text("Loads your fine-tuned weights (~/.abra/adapters/active) into Cohere Transcribe 2.0.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }
             } header: {
-                Text("Personal adapter")
+                Text("Voice adaptation")
             } footer: {
-                sectionFooter("Train with abra-finetune (or make finetune) on verified clips to adapt Cohere Transcribe 2.0 on-device.")
+                sectionFooter("Fine-tunes Cohere Transcribe 2.0 on your verified clips using local MLX LoRA (abra-finetune or make finetune).")
             }
         }
     }

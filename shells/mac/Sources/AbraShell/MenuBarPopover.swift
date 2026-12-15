@@ -247,7 +247,7 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 if !store.status.sttAdapter.isEmpty {
-                    solidBadge("LoRA", bg: Color.purple)
+                    solidBadge("Adapted", bg: Color.purple)
                 }
                 Spacer()
                 if store.streamingEnabled && store.status.sttBackend != "http" {
