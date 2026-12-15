@@ -71,6 +71,12 @@ jobs:
           ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}   # persisted, so release.sh can push
           path: homebrew-tap
 
+      - name: Test engine
+        run: |
+          command -v uv >/dev/null || brew install uv
+          uv sync --frozen
+          make test
+
       - name: Version
         if: ${{ !inputs.verify }}
         env:

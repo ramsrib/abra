@@ -95,6 +95,51 @@ def _flagged_payload(row: ClipRow) -> dict:
     }
 
 
+def apply_review_decision_with_revision(
+    store: Store,
+    memory: CorrectionMemory | None,
+    row: ClipRow,
+    *,
+    decision: str,
+    custom_text: str | None = None,
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """Apply `approve` | `reject` | `edit` to a flagged clip and update memory.
+
+    Returns `(reviewed_at, learned_pairs)` where `reviewed_at` is `None` if the
+    clip lost a concurrent status race or had empty edit text.
+    """
+    proj_hint = Path(row.temple_project).name if row.temple_project else ""
+    if decision == "approve":
+        corrected = (row.teacher_text or "").strip()
+        rev = store.resolve_flagged(row.id, corrected_text=corrected, decision="teacher_approved")
+        if not rev:
+            return None, []
+        pairs: list[tuple[str, str]] = []
+        if memory and corrected:
+            pairs = memory.record_diff(
+                row.final_text, corrected, context_hint=proj_hint, source="teacher_approved"
+            )
+        return rev, pairs
+    if decision == "edit":
+        corrected = (custom_text or "").strip()
+        if not corrected:
+            return None, []
+        rev = store.resolve_flagged(row.id, corrected_text=corrected, decision="user_edit")
+        if not rev:
+            return None, []
+        pairs = (
+            memory.record_diff(row.final_text, corrected, context_hint=proj_hint, source="user_edit")
+            if memory
+            else []
+        )
+        return rev, pairs
+    if decision == "reject":
+        # Never copy disputed pasted text into the verified `corrected` column.
+        rev = store.resolve_flagged(row.id, corrected_text=None, decision="rejected")
+        return rev, []
+    raise ValueError(f"unknown review decision: {decision!r}")
+
+
 def apply_review_decision(
     store: Store,
     memory: CorrectionMemory | None,
@@ -104,32 +149,10 @@ def apply_review_decision(
     custom_text: str | None = None,
 ) -> list[tuple[str, str]]:
     """Apply `approve` | `reject` | `edit` to a flagged clip and update memory."""
-    proj_hint = Path(row.temple_project).name if row.temple_project else ""
-    if decision == "approve":
-        corrected = (row.teacher_text or "").strip()
-        if not store.resolve_flagged(row.id, corrected_text=corrected, decision="teacher_approved"):
-            return []
-        if memory and corrected:
-            return memory.record_diff(
-                row.final_text, corrected, context_hint=proj_hint, source="teacher_approved"
-            )
-        return []
-    if decision == "edit":
-        corrected = (custom_text or "").strip()
-        if not corrected:
-            return []
-        if not store.resolve_flagged(row.id, corrected_text=corrected, decision="user_edit"):
-            return []
-        if memory:
-            return memory.record_diff(
-                row.final_text, corrected, context_hint=proj_hint, source="user_edit"
-            )
-        return []
-    if decision == "reject":
-        # Never copy disputed pasted text into the verified `corrected` column.
-        store.resolve_flagged(row.id, corrected_text=None, decision="rejected")
-        return []
-    raise ValueError(f"unknown review decision: {decision!r}")
+    _, pairs = apply_review_decision_with_revision(
+        store, memory, row, decision=decision, custom_text=custom_text
+    )
+    return pairs
 
 
 def main() -> None:

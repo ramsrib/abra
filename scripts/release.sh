@@ -23,6 +23,11 @@ echo "== releasing abra $VERSION"
 grep -q '"Developer ID Application' <<<"$(security find-identity -v -p codesigning)" \
     || { echo "!! no Developer ID Application identity in the keychain"; exit 1; }
 
+TAP="${TAP:-$HOME/Projects/active/homebrew-tap}"
+if [[ ${VERIFY:-} != 1 ]]; then
+    [[ -f "$TAP/Casks/abra.rb" ]] || { echo "!! tap cask missing: $TAP/Casks/abra.rb"; exit 1; }
+fi
+
 make app
 
 mkdir -p dist

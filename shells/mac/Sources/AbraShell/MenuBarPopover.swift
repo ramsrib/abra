@@ -84,7 +84,7 @@ struct MenuBarPopoverView: View {
                 PopoverActionRow(
                     icon: copiedLast ? "checkmark" : "doc.on.doc",
                     title: copiedLast ? "Copied to Clipboard" : "Copy Last Dictation",
-                    disabled: store.recentClips.isEmpty
+                    disabled: (store.latestClip ?? store.recentClips.first) == nil
                 ) {
                     copyLastClip()
                 } trailing: {
@@ -244,7 +244,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func copyLastClip() {
-        guard let last = store.recentClips.first else { return }
+        guard let last = store.latestClip ?? store.recentClips.first else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(last.displayText, forType: .string)

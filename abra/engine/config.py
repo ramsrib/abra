@@ -54,8 +54,8 @@ class SttConfig:
 
 @dataclass(frozen=True)
 class RepairConfig:
-    enabled: bool = True
-    provider: str = "gemini"            # groq | gemini | anthropic | openai_compat | none
+    enabled: bool = False
+    provider: str = "none"              # groq | gemini | anthropic | openai_compat | none
     model: str = DEFAULT_REPAIR_MODEL
     api_key: str = ""                   # optional; else resolved from scoped env
     base_url: str = ""                  # for openai_compat (OpenAI/Groq/Ollama/MLX)
@@ -207,15 +207,29 @@ def load_config(path: Path | None = None) -> AbraConfig:
 
     rep_enabled = _truthy(os.environ.get("ABRA_REPAIR_ENABLED"))
     if rep_enabled is None:
-        rep_enabled = bool(r.get("enabled", True))
-    rep_provider = str(os.environ.get("ABRA_REPAIR_PROVIDER", r.get("provider", "gemini")))
+        rep_enabled = bool(r.get("enabled", False))
+    saved_provider = str(r.get("provider", "none"))
+    saved_base_url = str(r.get("base_url", ""))
+    env_provider = os.environ.get("ABRA_REPAIR_PROVIDER")
+    env_base_url = os.environ.get("ABRA_REPAIR_BASE_URL")
+    rep_provider = str(env_provider if env_provider is not None else saved_provider)
+    rep_base_url = str(env_base_url if env_base_url is not None else saved_base_url)
+
+    # Bind a saved inline API key to its saved provider and endpoint origin so an
+    # env override to a different provider/URL can never leak the vendor key.
+    origin_changed = (
+        (env_provider is not None and rep_provider.strip().lower() != saved_provider.strip().lower())
+        or (env_base_url is not None and rep_base_url.strip() != saved_base_url.strip())
+    )
+    saved_api_key = "" if origin_changed else str(r.get("api_key", ""))
+
     default_rep_model = DEFAULT_GROQ_REPAIR_MODEL if rep_provider == "groq" else DEFAULT_REPAIR_MODEL
     repair = RepairConfig(
         enabled=rep_enabled,
         provider=rep_provider,
         model=str(os.environ.get("ABRA_REPAIR_MODEL", r.get("model", default_rep_model))),
-        api_key=str(r.get("api_key", "")),
-        base_url=str(os.environ.get("ABRA_REPAIR_BASE_URL", r.get("base_url", ""))),
+        api_key=saved_api_key,
+        base_url=rep_base_url,
         timeout_ms=int(r.get("timeout_ms", 1500)),
         fallback_provider=str(r.get("fallback_provider", "")),
         fallback_model=str(r.get("fallback_model", "")),

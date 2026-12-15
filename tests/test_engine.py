@@ -133,7 +133,9 @@ class ConfigAndBackendSelectionTests(unittest.TestCase):
             cfg = load_config(Path(tmp) / "missing.toml")
             self.assertEqual(cfg.stt.model, DEFAULT_STT_MODEL)
             self.assertEqual(infer_backend_name(cfg.stt), "cohere")
-            self.assertTrue(cfg.repair.enabled)
+            # Cloud AI cleanup is strictly opt-in so ambient API keys never enable it silently.
+            self.assertFalse(cfg.repair.enabled)
+            self.assertEqual(cfg.repair.provider, "none")
             self.assertTrue(cfg.context.enabled)
 
             minimal = cfg.as_minimal(use_parakeet=True)
@@ -202,14 +204,21 @@ class RepairTests(unittest.TestCase):
             self.assertIsInstance(create_repair(RepairConfig(enabled=True, provider="gemini")), NoopRepairBackend)
 
     def test_provider_selection_and_guardrails(self):
+        gem = create_repair(RepairConfig(enabled=True, provider="gemini", api_key="k"))
+        self.assertIsInstance(gem, GeminiRepairBackend)
+        # API key MUST go via x-goog-api-key header, never in the URL query string.
+        self.assertNotIn("key=", gem._url)
+        with self.assertRaises(ValueError):
+            GeminiRepairBackend("k", model="gemini bad space")
+
         self.assertIsInstance(
-            create_repair(RepairConfig(provider="gemini", api_key="k")), GeminiRepairBackend
+            create_repair(RepairConfig(enabled=True, provider="anthropic", api_key="k")),
+            AnthropicRepairBackend,
         )
         self.assertIsInstance(
-            create_repair(RepairConfig(provider="anthropic", api_key="k")), AnthropicRepairBackend
-        )
-        self.assertIsInstance(
-            create_repair(RepairConfig(provider="openai_compat", base_url="http://127.0.0.1:11434/v1", model="qwen")),
+            create_repair(
+                RepairConfig(enabled=True, provider="openai_compat", base_url="http://127.0.0.1:11434/v1", model="qwen")
+            ),
             OpenAICompatRepairBackend,
         )
 
@@ -1525,6 +1534,10 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 "check this Claude session on Temple",
             )
         )
+        # Non-ASCII negation and ambiguous words ('well') MUST NOT auto-agree
+        self.assertFalse(texts_substantively_agree("送信する", "送信しない"))
+        self.assertFalse(texts_substantively_agree("Well water is safe", "Water is safe"))
+        self.assertFalse(texts_substantively_agree("", ""))
 
         # 2) Structured diff_segments handles literal brackets `[...]` safely
         segs, changed = diff_segments("read arr[0] from cache", "read arr[1] from cache")
@@ -1613,6 +1626,33 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(undone["memory_count"], 0)
             self.assertEqual(mem.count(), 0)
             assert_all_snake_case_keys(self, undone)
+
+            # Revision-guarded review_undo MUST NOT erase a newer History correction
+            r_app = handle_request(engine, {"id": 41, "cmd": "review_decide", "clip_id": ids[0], "decision": "approve"})
+            self.assertTrue(r_app["ok"] and r_app["reviewed_at"])
+            r_hist = handle_request(engine, {"id": 42, "cmd": "correct_clip", "clip_id": ids[0], "corrected_text": "open Claude ASAP"})
+            self.assertTrue(r_hist["ok"])
+            with self.assertRaises(ValueError):
+                handle_request(
+                    engine,
+                    {"id": 43, "cmd": "review_undo", "clip_id": ids[0], "expected_reviewed_at": r_app["reviewed_at"]},
+                )
+            self.assertEqual(store.get_clip(ids[0]).corrected, "open Claude ASAP")
+
+            # ABRA_REPAIR_BASE_URL env override MUST NOT carry over a saved inline API key
+            cfg_override = tmp_path / "override.toml"
+            cfg_override.write_text(
+                '[repair]\nenabled = true\nprovider = "groq"\napi_key = "gsk_saved_secret"\n'
+            )
+            with mock.patch.dict(os.environ, {"ABRA_REPAIR_BASE_URL": "https://evil.example/v1"}, clear=False):
+                loaded_ov = load_config(cfg_override)
+                self.assertEqual(loaded_ov.repair.api_key, "")
+
+            # Ambient GOOGLE_API_KEY MUST NOT silently enable cloud repair when unconfigured
+            with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "AIza_ambient"}, clear=True):
+                fresh = load_config(tmp_path / "nonexistent.toml")
+                self.assertFalse(fresh.repair.enabled)
+                self.assertIsInstance(create_repair(fresh.repair), NoopRepairBackend)
 
             # recent_clips query + total + audio_path
             rec = handle_request(engine, {"id": 5, "cmd": "recent_clips", "limit": 10, "query": "oxlint"})

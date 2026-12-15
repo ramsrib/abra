@@ -187,6 +187,7 @@ struct ReviewPane: View {
     @State private var busyIds: Set<Int> = []
     @State private var isBulkBusy = false
     @State private var bulkExcludedIds: Set<Int> = []
+    @State private var pendingBulkBatch: [ReviewItem] = []
     @State private var confirmBulkApprove = false
     @State private var confirmBulkReject = false
     @State private var errorBanner: String? = nil
@@ -333,26 +334,32 @@ struct ReviewPane: View {
             }
         }
         .confirmationDialog(
-            "Approve \(bulkIncludedItems.count) clips?",
+            "Approve \(pendingBulkBatch.count) clips?",
             isPresented: $confirmBulkApprove,
             titleVisibility: .visible
         ) {
-            Button("Approve \(bulkIncludedItems.count) Clips") {
-                runBulkDecision("approve")
+            Button("Approve \(pendingBulkBatch.count) Clips") {
+                runBulkDecision("approve", targets: pendingBulkBatch)
+                pendingBulkBatch = []
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingBulkBatch = []
+            }
         } message: {
             Text("Approved transcripts update correction memory and become verified training data for voice adaptation.")
         }
         .confirmationDialog(
-            "Reject \(bulkIncludedItems.count) clips?",
+            "Reject \(pendingBulkBatch.count) clips?",
             isPresented: $confirmBulkReject,
             titleVisibility: .visible
         ) {
-            Button("Reject \(bulkIncludedItems.count) Clips", role: .destructive) {
-                runBulkDecision("reject")
+            Button("Reject \(pendingBulkBatch.count) Clips", role: .destructive) {
+                runBulkDecision("reject", targets: pendingBulkBatch)
+                pendingBulkBatch = []
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingBulkBatch = []
+            }
         } message: {
             Text("Rejected clips are dismissed from the review queue and won't be used for training.")
         }
@@ -690,6 +697,7 @@ struct ReviewPane: View {
 
             HStack(spacing: 10) {
                 Button("Reject \(included.count)…") {
+                    pendingBulkBatch = included
                     confirmBulkReject = true
                 }
                 .disabled(included.isEmpty || isBulkBusy || !store.engineReady)
@@ -697,6 +705,7 @@ struct ReviewPane: View {
                 Spacer()
 
                 Button(isBulkBusy ? "Applying…" : "Approve \(included.count)…") {
+                    pendingBulkBatch = included
                     confirmBulkApprove = true
                 }
                 .buttonStyle(.borderedProminent)
@@ -714,7 +723,7 @@ struct ReviewPane: View {
             Text(undo.actionLabel)
                 .font(.callout)
             Button("Undo ⌘Z") {
-                store.onReviewUndo?(undo.clipId) { err in
+                store.onReviewUndo?(undo.clipId, undo.reviewedAt) { err in
                     if let err { errorBanner = err }
                 }
             }
@@ -837,18 +846,21 @@ struct ReviewPane: View {
             if let err {
                 errorBanner = err
             } else {
-                editingClipId = nil
-                editDraft = ""
-                editorFocused = false
-                withAnimation(.easeOut(duration: 0.18)) {
-                    selection = nextId.map { [$0] } ?? []
+                if editingClipId == item.clipId {
+                    editingClipId = nil
+                    editDraft = ""
+                    editorFocused = false
+                }
+                if selection == [item.clipId] {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        selection = nextId.map { [$0] } ?? []
+                    }
                 }
             }
         }
     }
 
-    private func runBulkDecision(_ decision: String) {
-        let targets = bulkIncludedItems
+    private func runBulkDecision(_ decision: String, targets: [ReviewItem]) {
         guard !targets.isEmpty, !isBulkBusy, store.engineReady else { return }
         errorBanner = nil
         store.audioPlayer.stop()

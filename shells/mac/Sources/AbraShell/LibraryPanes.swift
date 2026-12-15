@@ -158,7 +158,7 @@ struct HistoryPane: View {
                 .tag(clip.clipId)
             }
 
-            if store.recentNextCursor != nil && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if store.recentNextCursor != nil {
                 HStack {
                     Text("Showing \(store.recentClips.count) of \(max(store.recentTotal, store.recentClips.count))")
                         .font(.callout.monospacedDigit())

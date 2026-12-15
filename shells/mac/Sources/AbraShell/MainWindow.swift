@@ -319,7 +319,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
             return
         }
         if store.selectedPane == .review, let undo = store.lastReviewUndo {
-            store.onReviewUndo?(undo.clipId) { _ in }
+            store.onReviewUndo?(undo.clipId, undo.reviewedAt) { _ in }
             return
         }
         NSApp.sendAction(Selector(("undo:")), to: nil, from: sender)

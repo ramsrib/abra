@@ -50,18 +50,25 @@ recording and no sound.
 Updates: `brew upgrade abra` — the app and engine move together, pinned to each
 release.
 
-Requires an Apple Silicon Mac on macOS 13+.
+Requires an Apple Silicon Mac on macOS 14+.
 
 ### Configuration (optional)
 
-Configure everything from **abra ▸ Settings… (`⌘,`)**, or copy
-`config.example.toml` to `~/.abra/config.toml`:
+Configure everything from **abra ▸ Settings… (`⌘,`)**, or copy the template
+with owner-only permissions:
 
+```bash
+install -m 600 config.example.toml ~/.abra/config.toml
+```
+
+- **100% on-device by default:** AI cleanup is off until you explicitly enable
+  it in Settings or `~/.abra/config.toml`.
 - **Switch speech model or low-memory mode:** choose **Parakeet TDT v3** or
   **Minimal mode** in Settings (or pass `--parakeet` / `--minimal`).
-- **Enable AI cleanup:** configure `[repair]` with `groq` (with optional
-  `gemini` backup), `gemini`, `anthropic`, or a local `openai_compat` endpoint
-  such as Ollama. Without an API key configured, abra runs 100% on-device.
+- **Enable AI cleanup (opt-in):** configure `[repair]` with `enabled = true`
+  and `groq` (with optional `gemini` backup), `gemini`, `anthropic`, or a local
+  `openai_compat` endpoint such as Ollama. When enabled with a cloud provider,
+  transcript text and enabled session context are sent to that provider.
 - **Enable voice adaptation:** once trained via `abra-finetune`, enable
   **Use custom voice model** in Settings (or set
   `adapter = "~/.abra/adapters/active"` under `[stt]`).
@@ -115,6 +122,10 @@ make finetune                  # train on Apple Silicon & promote only if WER im
 
 Every dictation stores its wav + metadata (timings, model, audio levels,
 transcript) in `clips/` with owner-only permissions — local, gitignored, yours.
+Audio never leaves your Mac during dictation. Optional cloud features are
+explicitly opt-in: enabling a cloud AI cleanup provider sends transcript text
+and enabled session context to that provider, and running `abra-teacher` sends
+saved `.wav` clips to your configured teacher model (default Gemini) for audit.
 Unedited sends are never treated as training ground truth; only verified edits
 or approved Shadow Teacher clips enter `~/.abra/memory.db` and `abra-finetune`.
 Delete `clips/` or `~/.abra/` anytime.

@@ -16,6 +16,7 @@ import argparse
 import base64
 import difflib
 import json
+import re
 import sys
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -30,8 +31,10 @@ from .store import ClipRow, Store, resolve_clips_dir
 
 USER_AGENT = "abra-teacher/0.3 (macOS)"
 
+_UNI_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", flags=re.UNICODE)
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _PURE_FILLERS = frozenset({"um", "uh", "uhh", "umm"})
-_TRIVIAL_INS_DEL = frozenset({"the", "a", "an", "um", "uh", "uhh", "umm", "like", "yeah", "well"})
+_TRIVIAL_INS_DEL = frozenset({"the", "a", "an", "um", "uh", "uhh", "umm"})
 _CONTRACTIONS: dict[str, tuple[str, ...]] = {
     "there's": ("there", "is"),
     "here's": ("here", "is"),
@@ -65,7 +68,7 @@ _CONTRACTIONS: dict[str, tuple[str, ...]] = {
 
 def _canonical_tokens(text: str) -> list[str]:
     out: list[str] = []
-    for w in normalize_words(text):
+    for w in _UNI_WORD_RE.findall(text.lower()):
         if w in _PURE_FILLERS:
             continue
         if w in _CONTRACTIONS:
@@ -76,19 +79,20 @@ def _canonical_tokens(text: str) -> list[str]:
 
 
 def texts_substantively_agree(pasted: str, teacher: str) -> bool:
-    """True when pasted and teacher match after normalizing pure fillers,
+    """True when pasted and teacher match after normalizing pure vocal fillers,
     non-negating contractions ('there's' == 'there is'), and at most 2
-    trivial unstressed article/filler insertions or deletions ('the'/'a'/'an').
+    trivial unstressed article/vocal-filler insertions or deletions ('the'/'a'/'an').
 
-    Never ignores substitutions, negations ('not'/'no'/'never'), or dropped
-    content words.
+    Uses Unicode-aware tokenization, requires non-empty tokens, and never ignores
+    substitutions, negations ('not'/'no'/'never'), ambiguous words ('well'/'like'),
+    or dropped content words.
     """
     a = _canonical_tokens(pasted)
     b = _canonical_tokens(teacher)
-    if a == b:
-        return True
     if not a or not b:
         return False
+    if a == b:
+        return True
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     trivial_count = 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -122,8 +126,11 @@ class GeminiAudioTeacher:
     """Direct multimodal audio teacher via Gemini REST API (pure stdlib)."""
 
     def __init__(self, api_key: str, model: str = DEFAULT_TEACHER_MODEL, timeout_s: int = 60):
+        clean_model = model.strip()
+        if not _MODEL_ID_RE.fullmatch(clean_model):
+            raise ValueError(f"invalid Gemini teacher model id: {model!r}")
         self._api_key = api_key
-        self.model = model
+        self.model = clean_model
         self._timeout_s = timeout_s
 
     def transcribe_audio(
@@ -159,12 +166,16 @@ class GeminiAudioTeacher:
         }
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self._api_key}"
+            f"{self.model}:generateContent"
         )
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+                "x-goog-api-key": self._api_key,
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:

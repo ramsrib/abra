@@ -203,6 +203,8 @@ class StreamSession:
                     self._q.get_nowait()
                 except queue.Empty:
                     break
+            # Restore exit sentinel so the worker thread terminates once inference finishes.
+            self._q.put(None)
             raise TimeoutError("stream background STT timed out before finalization")
 
         # If a background segment failed, fall back to transcribing full audio once

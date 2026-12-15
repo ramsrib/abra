@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sys
 import threading
 from typing import Protocol, runtime_checkable
@@ -271,17 +272,20 @@ class GeminiRepairBackend:
     provider_name = "gemini"
 
     def __init__(self, api_key: str, model: str = DEFAULT_REPAIR_MODEL, timeout_ms: int = 1500):
+        clean_model = model.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", clean_model):
+            raise ValueError(f"invalid Gemini repair model id: {model!r}")
         self._api_key = api_key
-        self.model = model
+        self.model = clean_model
         self._timeout_s = max(timeout_ms / 1000.0, 0.2)
         self._thinking_level = (
             "minimal"
-            if any(k in model for k in ("3.5-flash", "3.6-flash"))
+            if any(k in clean_model for k in ("3.5-flash", "3.6-flash"))
             else "low"
         )
         self._url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self._api_key}"
+            f"{self.model}:generateContent"
         )
 
     def prewarm(self) -> None:
@@ -312,7 +316,12 @@ class GeminiRepairBackend:
                 "thinkingConfig": {"thinkingLevel": self._thinking_level},
             },
         }
-        res = _post_json(self._url, {}, payload, timeout_s=self._timeout_s)
+        res = _post_json(
+            self._url,
+            {"x-goog-api-key": self._api_key},
+            payload,
+            timeout_s=self._timeout_s,
+        )
         cands = res.get("candidates") or []
         if not cands:
             return raw_text

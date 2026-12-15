@@ -122,13 +122,16 @@ class CorrectionMemory:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Only tighten directory permissions on Abra's own ~/.abra home, never arbitrary user dirs.
         if db_path.parent.name == ".abra":
             try:
                 os.chmod(db_path.parent, 0o700)
             except OSError:
                 pass
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")

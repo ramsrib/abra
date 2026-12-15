@@ -112,7 +112,7 @@ def handle_request(
                 "learned": [],
                 "memory_count": engine.memory.count() if engine.memory is not None else 0,
             }
-        before = row.final_text or row.raw_text
+        before = row.final_text or row.transcript
         prior_corrected = (row.corrected or "").strip()
         engine.store.override_user_edit(cid, corrected_text)
         learned: list[dict] = []
@@ -196,7 +196,7 @@ def handle_request(
             "items": items,
         }
     if cmd == "review_decide":
-        from ..cli.review import apply_review_decision
+        from ..cli.review import apply_review_decision_with_revision
         if engine.store is None:
             raise ValueError("clip store is disabled")
         cid = int(req["clip_id"])
@@ -207,25 +207,28 @@ def handle_request(
             raise ValueError(f"clip #{cid} not found")
         if row.status != "flagged":
             raise ValueError(f"clip #{cid} is not flagged (status={row.status})")
-        pairs = apply_review_decision(
+        rev, pairs = apply_review_decision_with_revision(
             engine.store,
             engine.memory,
             row,
             decision=decision,
             custom_text=str(custom) if custom is not None else None,
         )
+        if not rev:
+            raise ValueError(f"clip #{cid} could not be updated")
         remaining = engine.store.count_flagged()
         return {
             "id": rid,
             "ok": True,
             "clip_id": cid,
             "decision": decision,
+            "reviewed_at": rev,
             "learned": [{"heard": h, "corrected": c} for h, c in pairs],
             "remaining_flagged": remaining,
             "memory_count": engine.memory.count() if engine.memory is not None else 0,
         }
     if cmd == "review_decide_batch":
-        from ..cli.review import apply_review_decision
+        from ..cli.review import apply_review_decision_with_revision
         if engine.store is None:
             raise ValueError("clip store is disabled")
         raw_decisions = req.get("decisions")
@@ -238,7 +241,11 @@ def handle_request(
             if not isinstance(entry, dict) or "clip_id" not in entry:
                 results.append({"clip_id": None, "ok": False, "error": "invalid decision entry"})
                 continue
-            cid = int(entry["clip_id"])
+            try:
+                cid = int(entry["clip_id"])
+            except (TypeError, ValueError):
+                results.append({"clip_id": None, "ok": False, "error": "invalid clip_id"})
+                continue
             decision = str(entry.get("decision") or "").strip().lower()
             if decision not in ("approve", "reject"):
                 results.append({
@@ -258,11 +265,21 @@ def handle_request(
                     "error": f"clip #{cid} is not flagged (status={row.status})",
                 })
                 continue
-            pairs = apply_review_decision(engine.store, engine.memory, row, decision=decision)
+            rev, pairs = apply_review_decision_with_revision(
+                engine.store, engine.memory, row, decision=decision
+            )
+            if not rev:
+                results.append({
+                    "clip_id": cid,
+                    "ok": False,
+                    "error": f"clip #{cid} was already updated",
+                })
+                continue
             results.append({
                 "clip_id": cid,
                 "ok": True,
                 "decision": decision,
+                "reviewed_at": rev,
                 "learned": [{"heard": h, "corrected": c} for h, c in pairs],
             })
         remaining = engine.store.count_flagged()
@@ -278,11 +295,12 @@ def handle_request(
         if engine.store is None:
             raise ValueError("clip store is disabled")
         cid = int(req["clip_id"])
-        prior = engine.store.reopen_review(cid)
+        expected_rev = str(req.get("expected_reviewed_at") or "").strip() or None
+        prior = engine.store.reopen_review(cid, expected_reviewed_at=expected_rev)
         if prior is None:
             raise ValueError(f"clip #{cid} cannot be reopened")
         if engine.memory is not None and prior.corrected:
-            before = prior.final_text or prior.raw_text
+            before = prior.final_text or prior.transcript
             hint = Path(prior.temple_project).name if prior.temple_project else ""
             for h, c in extract_diff_pairs(before, prior.corrected):
                 engine.memory.unrecord(h, c, context_hint=hint)

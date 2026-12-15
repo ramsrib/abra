@@ -31,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var captureFailed = false
     private var currentStreamId: String?
     private var streamTimer: DispatchSourceTimer?
+    private var historyQuery: String = ""
+    private var historyQueryGen: Int = 0
     nonisolated(unsafe) private var activeStreamId: String?  // work-queue-only
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -170,9 +172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         store.onLoadMoreHistory = { [self] in
             guard store.engineReady, let cursor = store.recentNextCursor else { return }
+            let query = historyQuery
+            let gen = historyQueryGen
             work.async { [self] in
-                let rec = engineClient.request("recent_clips", ["limit": 100, "before_id": cursor])
+                var params: [String: Any] = ["limit": 100, "before_id": cursor]
+                if !query.isEmpty { params["query"] = query }
+                let rec = engineClient.request("recent_clips", params)
                 DispatchQueue.main.async { [self] in
+                    guard gen == historyQueryGen else { return }
                     if let rec, rec["ok"] as? Bool == true {
                         let more = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
                         let existing = Set(store.recentClips.map(\.clipId))
@@ -184,12 +191,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         store.onSearchHistory = { [self] query in
+            historyQuery = query
+            historyQueryGen += 1
+            let gen = historyQueryGen
             guard store.engineReady else { return }
             work.async { [self] in
                 var params: [String: Any] = ["limit": 100]
                 if !query.isEmpty { params["query"] = query }
                 let rec = engineClient.request("recent_clips", params)
                 DispatchQueue.main.async { [self] in
+                    guard gen == historyQueryGen else { return }
                     if let rec, rec["ok"] as? Bool == true {
                         store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
                         store.recentTotal = rec["total"] as? Int ?? store.recentClips.count
@@ -303,7 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     case "edit": verb = "Saved edit"
                     default: verb = "Rejected"
                     }
-                    store.setReviewUndo(ReviewSessionUndo(clipId: clipId, actionLabel: verb))
+                    let rev = resp["reviewed_at"] as? String ?? ""
+                    store.setReviewUndo(ReviewSessionUndo(clipId: clipId, reviewedAt: rev, actionLabel: verb))
                     refreshQuick()
                     done(nil)
                 }
@@ -314,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let resp = engineClient.request("review_decide_batch", ["decisions": decisions])
                 DispatchQueue.main.async { [self] in
                     guard let resp, resp["ok"] as? Bool == true else {
+                        refreshLibrary()
                         done(resp?["error"] as? String ?? "Batch decision failed", [], [])
                         return
                     }
@@ -338,9 +351,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
-        store.onReviewUndo = { [self] clipId, done in
+        store.onReviewUndo = { [self] clipId, reviewedAt, done in
             work.async { [self] in
-                let resp = engineClient.request("review_undo", ["clip_id": clipId])
+                var params: [String: Any] = ["clip_id": clipId]
+                if !reviewedAt.isEmpty { params["expected_reviewed_at"] = reviewedAt }
+                let resp = engineClient.request("review_undo", params)
                 DispatchQueue.main.async { [self] in
                     guard let resp, resp["ok"] as? Bool == true else {
                         done(resp?["error"] as? String ?? "Could not undo review decision")
@@ -369,6 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         return
                     }
                     if let cfg = resp["config"] as? [String: Any] {
+                        store.configLoaded = true
                         store.config = EngineConfigInfo(cfg)
                     }
                     done(nil)
@@ -404,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func refreshQuick() {
         guard store.engineReady else { return }
+        let gen = historyQueryGen
         work.async { [self] in
             let st = engineClient.request("status")
             let rec = engineClient.request("recent_clips", ["limit": 5])
@@ -413,15 +430,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 if let rec, rec["ok"] as? Bool == true {
                     let latest = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
-                    if store.recentClips.count <= 5 {
-                        store.recentClips = latest
-                    } else if let first = latest.first, store.recentClips.first?.clipId != first.clipId {
-                        let existing = Set(store.recentClips.map(\.clipId))
-                        let fresh = latest.filter { !existing.contains($0.clipId) }
-                        store.recentClips.insert(contentsOf: fresh, at: 0)
+                    if let first = latest.first {
+                        store.latestClip = first
                     }
-                    if let total = rec["total"] as? Int {
-                        store.recentTotal = total
+                    // Only merge into History list when no search filter is active.
+                    if historyQuery.isEmpty && gen == historyQueryGen {
+                        if store.recentClips.count <= 5 {
+                            store.recentClips = latest
+                        } else if let first = latest.first, store.recentClips.first?.clipId != first.clipId {
+                            let existing = Set(store.recentClips.map(\.clipId))
+                            let fresh = latest.filter { !existing.contains($0.clipId) }
+                            store.recentClips.insert(contentsOf: fresh, at: 0)
+                        }
+                        if let total = rec["total"] as? Int {
+                            store.recentTotal = total
+                        }
                     }
                 }
             }
@@ -430,14 +453,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func refreshLibrary() {
         guard store.engineReady else { return }
+        let query = historyQuery
+        let gen = historyQueryGen
         work.async { [self] in
-            let rec = engineClient.request("recent_clips", ["limit": 100])
+            var recParams: [String: Any] = ["limit": 100]
+            if !query.isEmpty { recParams["query"] = query }
+            let rec = engineClient.request("recent_clips", recParams)
             let dict = engineClient.request("dictionary")
             let mem = engineClient.request("memory_list")
             let rev = engineClient.request("review_list", ["limit": 1000])
             DispatchQueue.main.async { [self] in
-                if let rec, rec["ok"] as? Bool == true {
+                if let rec, rec["ok"] as? Bool == true, gen == historyQueryGen {
                     store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                    if query.isEmpty, let first = store.recentClips.first {
+                        store.latestClip = first
+                    }
                     store.recentTotal = rec["total"] as? Int ?? store.recentClips.count
                     store.recentNextCursor = rec["next_cursor"] as? Int
                 }
@@ -467,6 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async { [self] in
                 if let cfg, cfg["ok"] as? Bool == true,
                    let inner = cfg["config"] as? [String: Any] {
+                    store.configLoaded = true
                     store.config = EngineConfigInfo(inner)
                 }
             }

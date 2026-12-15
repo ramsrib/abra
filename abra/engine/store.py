@@ -148,9 +148,12 @@ class ClipRow:
 class Store:
     def __init__(self, save_dir: Path):
         self.save_dir = save_dir
-        save_dir.mkdir(parents=True, exist_ok=True)
+        save_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = threading.Lock()
         db_path = save_dir / "clips.db"
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
         self.db = sqlite3.connect(db_path, check_same_thread=False, timeout=15.0)
         self.db.execute("PRAGMA journal_mode=WAL")
         self._migrate()
@@ -324,10 +327,15 @@ class Store:
         *,
         corrected_text: str | None,
         decision: str,
-    ) -> bool:
-        """Resolve a flagged row ONLY if it is still flagged (prevents stale overwrites)."""
+    ) -> str | None:
+        """Resolve a flagged row ONLY if it is still flagged (prevents stale overwrites).
+
+        Returns the `reviewed_at` revision token when applied (truthy), or `None`
+        if the clip was already decided elsewhere.
+        """
         if decision not in ("teacher_approved", "rejected", "user_edit"):
             raise ValueError(f"invalid decision: {decision!r}")
+        rev = f"{iso(time.time())}:{time.monotonic_ns()}"
         with self._lock:
             cur = self.db.execute(
                 """
@@ -338,42 +346,56 @@ class Store:
                     reviewed_at = ?
                 WHERE id = ? AND status = 'flagged'
                 """,
-                (corrected_text, corrected_text, decision, decision, iso(time.time()), clip_id),
+                (corrected_text, corrected_text, decision, decision, rev, clip_id),
             )
             self.db.commit()
-            return cur.rowcount == 1
+            return rev if cur.rowcount == 1 else None
 
-    def reopen_review(self, clip_id: int) -> ClipRow | None:
-        """Undo a review decision, returning the pre-undo ClipRow if reopened."""
+    def reopen_review(
+        self,
+        clip_id: int,
+        *,
+        expected_reviewed_at: str | None = None,
+    ) -> ClipRow | None:
+        """Undo a review decision atomically, returning the pre-undo ClipRow if reopened.
+
+        When `expected_reviewed_at` is given, only reopens if that exact decision
+        revision is still current — preventing an old Undo toast from erasing a
+        newer History correction.
+        """
         with self._lock:
+            where = (
+                "id = ? AND status IN ('teacher_approved', 'user_edit', 'rejected')"
+                " AND teacher_text IS NOT NULL"
+            )
+            params: list[object] = [clip_id]
+            if expected_reviewed_at:
+                where += " AND reviewed_at = ?"
+                params.append(expected_reviewed_at)
             row_t = self.db.execute(
-                """
+                f"""
                 SELECT id, file, started_at, COALESCE(duration_s, 0.0), model,
                        COALESCE(transcript, ''), COALESCE(final_text, transcript, ''),
                        corrected, temple_project, context_json,
                        teacher_text, teacher_model, COALESCE(status, 'pending')
                 FROM clips
-                WHERE id = ?
-                  AND status IN ('teacher_approved', 'user_edit', 'rejected')
-                  AND teacher_text IS NOT NULL
+                WHERE {where}
                 """,
-                (clip_id,),
+                tuple(params),
             ).fetchone()
             if row_t is None:
                 return None
             prior = ClipRow(*row_t)
             cur = self.db.execute(
-                """
+                f"""
                 UPDATE clips
                 SET status = 'flagged',
                     corrected = NULL,
                     correction_source = NULL,
                     reviewed_at = NULL
-                WHERE id = ?
-                  AND status IN ('teacher_approved', 'user_edit', 'rejected')
-                  AND teacher_text IS NOT NULL
+                WHERE {where}
                 """,
-                (clip_id,),
+                tuple(params),
             )
             self.db.commit()
             return prior if cur.rowcount == 1 else None
@@ -430,7 +452,8 @@ class Store:
         query: str = "",
     ) -> list[dict]:
         """Return recent non-empty clips as snake_case dicts for UI display."""
-        limit = max(1, min(int(limit), 500))
+        # Allow 501 so callers requesting max page size 500 with +1 lookahead keep next_cursor.
+        limit = max(1, min(int(limit), 501))
         clauses = ["trim(COALESCE(final_text, transcript, '')) != ''"]
         params: list[object] = []
         if before_id is not None:
@@ -534,7 +557,8 @@ class Store:
         query: str = "",
     ) -> list[ClipRow]:
         where, params = self._flagged_where(before_id=before_id, project=project, query=query)
-        return self._select_rows(where, params, limit=max(1, min(int(limit), 1000)), offset=offset)
+        # Allow 1001 so callers requesting max page size 1000 with +1 lookahead keep next_cursor.
+        return self._select_rows(where, params, limit=max(1, min(int(limit), 1001)), offset=offset)
 
     def count_flagged(self, *, project: str = "", query: str = "") -> int:
         where, params = self._flagged_where(project=project, query=query)

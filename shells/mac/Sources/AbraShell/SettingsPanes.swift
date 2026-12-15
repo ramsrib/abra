@@ -33,18 +33,21 @@ final class SettingsDraft: ObservableObject {
     @Published var phase: SettingsSavePhase = .idle
 
     private weak var store: AbraStore?
+    private var baselineLoaded: Bool = false
     private var cancellable: AnyCancellable?
     private var dismissTask: DispatchWorkItem?
 
     init(store: AbraStore) {
         self.store = store
+        self.baselineLoaded = store.configLoaded
         syncFromStore()
         self.cancellable = store.$config
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self else { return }
-                if !self.isDirty && self.phase != .saving {
+                guard let self, let store = self.store else { return }
+                if !self.baselineLoaded || (!self.isDirty && self.phase != .saving) {
+                    self.baselineLoaded = store.configLoaded
                     self.syncFromStore()
                 }
             }
@@ -89,6 +92,8 @@ final class SettingsDraft: ObservableObject {
     }
 
     func applyProviderDefaults(newProvider: String) {
+        repairApiKeyInput = ""
+        editingApiKey = false
         guard let c = store?.config else { return }
         guard newProvider != normalizedProvider(c.repairProvider) else { return }
         if newProvider == "groq" && (repairModel.isEmpty || repairModel.hasPrefix("gemini") || repairModel.hasPrefix("claude")) {
@@ -344,6 +349,9 @@ struct SpeechSettingsPane: View {
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 240)
+                                .onChange(of: draft.repairBaseUrl) { _ in
+                                    draft.repairApiKeyInput = ""
+                                }
                         }
                     }
 
@@ -600,6 +608,7 @@ private struct SettingsFormShell<Content: View>: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .disabled(draft.phase == .saving)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showBar {

@@ -139,6 +139,7 @@ struct ProjectCount: Identifiable, Equatable {
 
 struct ReviewSessionUndo: Equatable {
     let clipId: Int
+    let reviewedAt: String
     let actionLabel: String
 }
 
@@ -619,7 +620,7 @@ final class ClipAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.player === player else { return }
             self.stopTimer()
             self.isPlaying = false
             self.currentTime = 0
@@ -637,6 +638,8 @@ final class AbraStore: ObservableObject {
     @Published var needsEngineRestart = false
     @Published var status = EngineStatusInfo()
     @Published var config = EngineConfigInfo()
+    @Published var configLoaded = false
+    @Published var latestClip: RecentClipItem? = nil
     @Published var recentClips: [RecentClipItem] = []
     @Published var recentTotal: Int = 0
     @Published var recentNextCursor: Int? = nil
@@ -713,7 +716,7 @@ final class AbraStore: ObservableObject {
     var onDeleteMemory: ((Int, @escaping (String?) -> Void) -> Void)?
     var onReviewDecide: ((Int, String, String?, @escaping (String?) -> Void) -> Void)?
     var onReviewDecideBatch: (([[String: Any]], @escaping (String?, Set<Int>, Set<Int>) -> Void) -> Void)?
-    var onReviewUndo: ((Int, @escaping (String?) -> Void) -> Void)?
+    var onReviewUndo: ((Int, String, @escaping (String?) -> Void) -> Void)?
     var onSaveConfig: (([String: Any], Bool, @escaping (String?) -> Void) -> Void)?
     var onRollbackAdapter: ((@escaping (String?) -> Void) -> Void)?
     var onRestartEngine: (() -> Void)?
