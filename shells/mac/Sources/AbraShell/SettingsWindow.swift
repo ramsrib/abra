@@ -81,19 +81,20 @@ struct SettingsView: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch tab {
-                    case .general:
-                        generalPane
-                    case .speech:
-                        speechPane
-                    case .learning:
-                        learningPane
-                    }
+            VStack(alignment: .leading, spacing: 14) {
+                switch tab {
+                case .general:
+                    generalPane
+                case .speech:
+                    speechPane
+                case .learning:
+                    learningPane
                 }
-                .padding(20)
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             Divider()
 
@@ -139,7 +140,7 @@ struct SettingsView: View {
             .padding(.vertical, 11)
             .background(Color.primary.opacity(0.02))
         }
-        .frame(minWidth: 560, idealWidth: 590, minHeight: 470, idealHeight: 510)
+        .frame(minWidth: 620, idealWidth: 640, minHeight: 580, idealHeight: 610)
         .onAppear { syncFromStore() }
         .onChange(of: store.config) { _ in
             if !dirty { syncFromStore() }
@@ -274,7 +275,7 @@ struct SettingsView: View {
                         settingsRow(title: "Model", subtitle: nil) {
                             TextField("Model ID", text: $repairModel)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 230)
+                                .frame(width: 260)
                                 .onChange(of: repairModel) { _ in dirty = true }
                         }
 
@@ -283,7 +284,7 @@ struct SettingsView: View {
                             settingsRow(title: "Base URL", subtitle: "Local Ollama, vLLM, or custom OpenAI-compatible server.") {
                                 TextField("http://127.0.0.1:11434/v1", text: $repairBaseUrl)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(width: 230)
+                                    .frame(width: 260)
                                     .onChange(of: repairBaseUrl) { _ in
                                         repairBaseUrlEdited = true
                                         dirty = true
@@ -304,7 +305,7 @@ struct SettingsView: View {
                                 text: $repairApiKeyInput
                             )
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 230)
+                            .frame(width: 260)
                             .onChange(of: repairApiKeyInput) { _ in dirty = true }
                         }
 
@@ -331,7 +332,7 @@ struct SettingsView: View {
                                 }
                                 TextField("Fallback model", text: $fallbackModel)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(width: 128)
+                                    .frame(width: 176)
                                     .disabled(fallbackProvider.isEmpty)
                                     .onChange(of: fallbackModel) { _ in dirty = true }
                             }
@@ -461,7 +462,7 @@ struct SettingsView: View {
             control()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8.5)
     }
 
     private func settingsToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
@@ -580,13 +581,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show() {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 590, height: 510),
-                styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 610),
+                styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             w.title = "abra Settings"
-            w.minSize = NSSize(width: 560, height: 470)
+            w.minSize = NSSize(width: 620, height: 580)
             w.isReleasedWhenClosed = false
             w.delegate = self
             w.center()
