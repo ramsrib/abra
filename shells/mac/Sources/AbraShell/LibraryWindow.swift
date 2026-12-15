@@ -417,6 +417,8 @@ struct LibraryView: View {
                                 Image(systemName: "trash")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
+                                    .padding(5)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("Remove rule")
@@ -506,6 +508,8 @@ struct LibraryView: View {
                                 Image(systemName: "trash")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
+                                    .padding(5)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("Forget this correction")

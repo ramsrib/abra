@@ -21,6 +21,36 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
+private struct SettingsTabButton: View {
+    let item: SettingsTab
+    let active: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 16, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.72))
+                Text(item.rawValue)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(Color.primary.opacity(active ? 1.0 : 0.72))
+            }
+            .frame(width: 120, height: 50)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(active
+                          ? Color.accentColor.opacity(0.14)
+                          : (hovered ? Color.primary.opacity(0.07) : Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .onHover { over in hovered = over }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var store: AbraStore
     @State private var tab: SettingsTab = .general
@@ -53,25 +83,9 @@ struct SettingsView: View {
             // Native macOS Preferences icon tab bar
             HStack(spacing: 8) {
                 ForEach(SettingsTab.allCases) { item in
-                    let active = tab == item
-                    Button {
+                    SettingsTabButton(item: item, active: tab == item) {
                         tab = item
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 16, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? Color.accentColor : .secondary)
-                            Text(item.rawValue)
-                                .font(.system(size: 11, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? .primary : .secondary)
-                        }
-                        .frame(width: 112, height: 48)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(active ? Color.accentColor.opacity(0.12) : Color.clear)
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
