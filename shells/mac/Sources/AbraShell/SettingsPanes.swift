@@ -1,5 +1,6 @@
-// SettingsPanes.swift — Modern 2026 macOS Settings using native Form(.grouped),
-// shared SettingsDraft state across panes, and a floating Save & Restart capsule bar.
+// SettingsPanes.swift — Consolidated 2026 macOS Settings using native Form(.grouped),
+// plain product copy, clear on-device vs. cloud disclosure, and a non-overlapping
+// bottom inset save bar matching Review & History.
 
 import AppKit
 import Combine
@@ -56,12 +57,19 @@ final class SettingsDraft: ObservableObject {
         return "cohere"
     }
 
+    private func normalizedProvider(_ raw: String) -> String {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p.isEmpty || p == "none" { return "groq" }
+        return p
+    }
+
     func syncFromStore() {
         guard let c = store?.config else { return }
         minimal = c.minimal
         sttBackend = initialBackendSelection(for: c)
-        repairEnabled = c.repairEnabled
-        repairProvider = c.repairProvider.isEmpty ? "none" : c.repairProvider
+        let effectiveEnabled = c.repairEnabled && !c.repairProvider.isEmpty && c.repairProvider != "none"
+        repairEnabled = effectiveEnabled
+        repairProvider = normalizedProvider(c.repairProvider)
         repairModel = c.repairModel
         repairBaseUrl = c.repairBaseUrl
         repairApiKeyInput = ""
@@ -82,8 +90,7 @@ final class SettingsDraft: ObservableObject {
 
     func applyProviderDefaults(newProvider: String) {
         guard let c = store?.config else { return }
-        let orig = c.repairProvider.isEmpty ? "none" : c.repairProvider
-        guard newProvider != orig else { return }
+        guard newProvider != normalizedProvider(c.repairProvider) else { return }
         if newProvider == "groq" && (repairModel.isEmpty || repairModel.hasPrefix("gemini") || repairModel.hasPrefix("claude")) {
             repairModel = "qwen/qwen3.8-27b"
         } else if newProvider == "gemini" && !repairModel.hasPrefix("gemini") {
@@ -116,16 +123,29 @@ final class SettingsDraft: ObservableObject {
         if useActiveAdapter != hadAdapter {
             updates["stt_adapter"] = useActiveAdapter ? "~/.abra/adapters/active" : ""
         }
-        if repairEnabled != c.repairEnabled { updates["repair_enabled"] = repairEnabled }
-        let origProvider = c.repairProvider.isEmpty ? "none" : c.repairProvider
-        if repairProvider != origProvider { updates["repair_provider"] = repairProvider }
-        if repairModel != c.repairModel { updates["repair_model"] = repairModel }
-        if repairBaseUrl != c.repairBaseUrl { updates["repair_base_url"] = repairBaseUrl }
-        if fallbackProvider != c.repairFallbackProvider {
-            updates["repair_fallback_provider"] = fallbackProvider
+        let origEnabled = c.repairEnabled && !c.repairProvider.isEmpty && c.repairProvider != "none"
+        if repairEnabled != origEnabled {
+            updates["repair_enabled"] = repairEnabled
+            if repairEnabled {
+                updates["repair_provider"] = repairProvider
+            }
         }
-        if fallbackModel != c.repairFallbackModel {
-            updates["repair_fallback_model"] = fallbackModel
+        if repairEnabled {
+            if repairProvider != normalizedProvider(c.repairProvider) {
+                updates["repair_provider"] = repairProvider
+            }
+            if repairModel != c.repairModel { updates["repair_model"] = repairModel }
+            if repairBaseUrl != c.repairBaseUrl { updates["repair_base_url"] = repairBaseUrl }
+            if fallbackProvider != c.repairFallbackProvider {
+                updates["repair_fallback_provider"] = fallbackProvider
+            }
+            if fallbackModel != c.repairFallbackModel {
+                updates["repair_fallback_model"] = fallbackModel
+            }
+            let keyTrimmed = repairApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !keyTrimmed.isEmpty {
+                updates["repair_api_key"] = keyTrimmed
+            }
         }
         if contextEnabled != c.contextEnabled { updates["context_enabled"] = contextEnabled }
         if includeScreenLines != c.includeScreenLines {
@@ -134,10 +154,6 @@ final class SettingsDraft: ObservableObject {
         if memoryEnabled != c.memoryEnabled { updates["memory_enabled"] = memoryEnabled }
         if editWatcherEnabled != c.editWatcherEnabled {
             updates["edit_watcher_enabled"] = editWatcherEnabled
-        }
-        let keyTrimmed = repairApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !keyTrimmed.isEmpty {
-            updates["repair_api_key"] = keyTrimmed
         }
         return updates
     }
@@ -191,7 +207,7 @@ final class SettingsDraft: ObservableObject {
     }
 }
 
-// MARK: - General Settings Pane
+// MARK: - General Settings Pane (3 compact sections)
 
 struct GeneralSettingsPane: View {
     @ObservedObject var store: AbraStore
@@ -199,8 +215,8 @@ struct GeneralSettingsPane: View {
 
     var body: some View {
         SettingsFormShell(draft: draft) {
-            Section {
-                LabeledContent("Push-to-talk key") {
+            Section("Dictation") {
+                LabeledContent {
                     Picker("Push-to-talk key", selection: $store.hotkey) {
                         ForEach(Hotkey.allCases) { choice in
                             Text(choice.shortLabel).tag(choice)
@@ -209,59 +225,38 @@ struct GeneralSettingsPane: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 240)
-                }
-
-                Toggle(isOn: $store.hudEnabled) {
-                    Text("Show recording HUD")
-                    Text("Compact waveform capsule while listening and transcribing.")
+                } label: {
+                    Text("Push-to-talk key")
+                    Text("Hold to speak, release to paste. Fn+arrow combos still pass through.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
 
-                Toggle(isOn: $store.soundsEnabled) {
-                    Text("Start and stop sound cues")
-                    Text("Subtle audio chimes when recording begins and ends.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Dictation")
-            } footer: {
-                sectionFooter("Hold to speak, release to paste. Combos like Fn+arrows still pass through.")
+                Toggle("Show recording indicator", isOn: $store.hudEnabled)
+                Toggle("Play recording sounds", isOn: $store.soundsEnabled)
             }
 
             Section("System") {
-                Toggle(isOn: Binding(
+                Toggle("Open at login", isOn: Binding(
                     get: { store.launchAtLogin },
                     set: { store.onToggleLoginItem?($0) }
-                )) {
-                    Text("Launch abra at login")
-                    Text("Start automatically in the menu bar when you sign in.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
+                ))
 
-            Section {
                 Toggle(isOn: $draft.minimal) {
                     Text("Minimal mode")
-                    Text("Runs 100% locally with lowest memory and CPU usage.")
+                    Text("Uses on-device transcription only. Turns off AI cleanup, learning, and terminal context.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Performance")
-            } footer: {
-                sectionFooter("Turns off live repair, session context, correction memory, and edit watchers. Applies after engine restart.")
             }
 
-            Section("Files") {
-                LabeledContent("Configuration") {
+            Section("Advanced") {
+                LabeledContent("Configuration file") {
                     HStack(spacing: 10) {
                         Text(displayConfigPath)
                             .font(.callout.monospaced())
                             .foregroundStyle(.secondary)
-                        Button("Reveal in Finder") {
+                        Button("Show in Finder") {
                             let expanded = (store.config.configPath as NSString).expandingTildeInPath
                             let url = URL(fileURLWithPath: expanded)
                             if FileManager.default.fileExists(atPath: expanded) {
@@ -282,7 +277,7 @@ struct GeneralSettingsPane: View {
     }
 }
 
-// MARK: - Speech & Repair Settings Pane
+// MARK: - Models Settings Pane (2 cohesive sections)
 
 struct SpeechSettingsPane: View {
     @ObservedObject var store: AbraStore
@@ -292,34 +287,34 @@ struct SpeechSettingsPane: View {
         SettingsFormShell(draft: draft) {
             Section {
                 Picker(selection: $draft.sttBackend) {
-                    Text("Cohere Transcribe 2.0 (8-bit)").tag("cohere")
-                    Text("Parakeet TDT v3 (Low memory)").tag("parakeet")
+                    Text("Cohere Transcribe 2.0").tag("cohere")
+                    Text("Parakeet TDT v3").tag("parakeet")
                 } label: {
-                    Text("Acoustic model")
+                    Text("Speech model")
                     Text(draft.sttBackend == "cohere"
-                         ? "Best accuracy, clean formatting, ~2.5 GB RAM. Supports voice adaptation."
-                         : "Lowest footprint (~1.2 GB RAM) for older or busy Macs.")
+                         ? "Best accuracy, ~2.5 GB memory. Supports voice adaptation."
+                         : "Lighter footprint (~1.2 GB memory) for older or busy Macs.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 .pickerStyle(.menu)
 
                 Toggle(isOn: $store.streamingEnabled) {
-                    Text("Pause-chunked streaming")
-                    Text("Transcribes finished segments while you keep speaking for faster long dictations.")
+                    Text("Transcribe while speaking")
+                    Text("Faster on long dictations.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Transcription")
+                Text("On-device transcription")
             } footer: {
-                sectionFooter("Runs on-device with Apple Silicon MLX. Switching models applies after engine restart.")
+                sectionFooter("Audio is transcribed locally on Apple Silicon and never leaves your Mac for speech recognition.")
             }
 
             Section {
                 Toggle(isOn: $draft.repairEnabled) {
-                    Text("Enable AI cleanup")
-                    Text("Fixes proper nouns, technical terms, and punctuation right after local transcription.")
+                    Text("Clean up transcripts")
+                    Text("Fixes proper nouns, technical terms, and punctuation after transcription.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -330,37 +325,31 @@ struct SpeechSettingsPane: View {
                         Text("Gemini").tag("gemini")
                         Text("Anthropic").tag("anthropic")
                         Text("OpenAI-compatible / Ollama").tag("openai_compat")
-                        Text("None (local only)").tag("none")
                     }
                     .pickerStyle(.menu)
                     .onChange(of: draft.repairProvider) { newVal in
                         draft.applyProviderDefaults(newProvider: newVal)
                     }
 
-                    if draft.repairProvider != "none" {
-                        TextField("Model", text: $draft.repairModel, prompt: Text("qwen/qwen3.8-27b"))
-
-                        if draft.repairProvider == "openai_compat" {
-                            TextField("Base URL", text: $draft.repairBaseUrl, prompt: Text("http://127.0.0.1:11434/v1"))
-                        }
-
-                        apiKeyRow
+                    LabeledContent("Model") {
+                        TextField("", text: $draft.repairModel, prompt: Text("qwen/qwen3.8-27b"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
                     }
-                }
-            } header: {
-                Text("AI post-processing")
-            } footer: {
-                if draft.minimal {
-                    sectionFooter("Off while Minimal mode is enabled.")
-                } else {
-                    sectionFooter("Groq is fastest (~200 ms). Applies after engine restart.")
-                }
-            }
-            .disabled(draft.minimal)
 
-            if draft.repairEnabled && draft.repairProvider != "none" {
-                Section {
-                    Picker("Fallback provider", selection: $draft.fallbackProvider) {
+                    if draft.repairProvider == "openai_compat" {
+                        LabeledContent("Base URL") {
+                            TextField("", text: $draft.repairBaseUrl, prompt: Text("http://127.0.0.1:11434/v1"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 240)
+                        }
+                    }
+
+                    apiKeyRow
+
+                    Picker("Backup provider", selection: $draft.fallbackProvider) {
                         Text("None").tag("")
                         Text("Gemini").tag("gemini")
                         Text("Groq").tag("groq")
@@ -372,15 +361,49 @@ struct SpeechSettingsPane: View {
                     }
 
                     if !draft.fallbackProvider.isEmpty {
-                        TextField("Fallback model", text: $draft.fallbackModel, prompt: Text("gemini-3.5-flash-lite"))
+                        LabeledContent("Backup model") {
+                            TextField("", text: $draft.fallbackModel, prompt: Text("gemini-3.5-flash-lite"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 240)
+                        }
                     }
-                } header: {
-                    Text("Fallback")
-                } footer: {
-                    sectionFooter("Used automatically if the primary provider rate-limits or times out.")
                 }
-                .disabled(draft.minimal)
+            } header: {
+                Text("AI cleanup")
+            } footer: {
+                sectionFooter(cleanupPrivacySummary)
             }
+            .disabled(draft.minimal)
+        }
+    }
+
+    private var cleanupPrivacySummary: String {
+        if draft.minimal {
+            return "Off while Minimal mode is enabled."
+        }
+        if !draft.repairEnabled {
+            return "Off. Transcripts stay 100% on this Mac."
+        }
+        let primaryName = displayProviderName(draft.repairProvider)
+        let isLocalCustom = draft.repairProvider == "openai_compat"
+            && (draft.repairBaseUrl.contains("127.0.0.1") || draft.repairBaseUrl.contains("localhost"))
+        var line = isLocalCustom
+            ? "Sends transcript text and enabled context to your local endpoint."
+            : "Sends transcript text and enabled context to \(primaryName)."
+        if !draft.fallbackProvider.isEmpty {
+            line += " \(displayProviderName(draft.fallbackProvider)) is used if unavailable."
+        }
+        return line
+    }
+
+    private func displayProviderName(_ raw: String) -> String {
+        switch raw {
+        case "groq": return "Groq"
+        case "gemini": return "Gemini"
+        case "anthropic": return "Anthropic"
+        case "openai_compat": return "your configured endpoint"
+        default: return raw.capitalized
         }
     }
 
@@ -389,7 +412,7 @@ struct SpeechSettingsPane: View {
         if store.config.hasRepairApiKey && !draft.editingApiKey {
             LabeledContent("API key") {
                 HStack(spacing: 10) {
-                    Label("Saved in config.toml", systemImage: "checkmark.circle.fill")
+                    Label("API key configured", systemImage: "checkmark.circle.fill")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Button("Replace…") {
@@ -401,8 +424,10 @@ struct SpeechSettingsPane: View {
         } else {
             LabeledContent("API key") {
                 HStack(spacing: 8) {
-                    SecureField("Paste API key", text: $draft.repairApiKeyInput)
-                        .multilineTextAlignment(.trailing)
+                    SecureField("", text: $draft.repairApiKeyInput, prompt: Text("Paste API key"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
                     if store.config.hasRepairApiKey {
                         Button("Cancel") {
                             draft.repairApiKeyInput = ""
@@ -416,36 +441,50 @@ struct SpeechSettingsPane: View {
     }
 }
 
-// MARK: - Learning Settings Pane
+// MARK: - Personalization Settings Pane (3 cohesive sections)
 
 struct LearningSettingsPane: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
     @State private var rollbackNote: String?
+    @State private var showTrainHelp = false
 
     var body: some View {
         SettingsFormShell(draft: draft) {
             Section {
                 Toggle(isOn: $draft.memoryEnabled) {
-                    Text("Correction memory")
-                    Text("Stores learned phrases in ~/.abra/memory.db and injects relevant hints into live repair.")
+                    Text("Remember corrections")
+                    Text("Uses your previous corrections to improve future dictations.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
 
-                LabeledContent("Learned corrections") {
-                    HStack(spacing: 10) {
+                Toggle(isOn: $draft.editWatcherEnabled) {
+                    Text("Learn from my edits")
+                    Text("Learns from changes you make to dictated text before sending. Only edited pastes are learned.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    store.selectedPane = .memory
+                } label: {
+                    HStack {
+                        Text("Learned corrections")
+                            .foregroundStyle(.primary)
+                        Spacer()
                         Text("\(store.status.memoryCount)")
                             .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button("View in Memory →") {
-                            store.selectedPane = .memory
-                        }
-                        .controlSize(.small)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             } header: {
-                Text("Correction memory")
+                Text("Learning")
             } footer: {
                 if draft.minimal {
                     sectionFooter("Off while Minimal mode is enabled.")
@@ -454,44 +493,30 @@ struct LearningSettingsPane: View {
             .disabled(draft.minimal)
 
             Section {
-                Toggle(isOn: $draft.editWatcherEnabled) {
-                    Text("Automatic edit watcher")
-                    Text("Learns when you edit a pasted prompt before sending. Unedited sends are never treated as ground truth.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Edit watcher")
-            }
-            .disabled(draft.minimal)
-
-            Section {
                 Toggle(isOn: $draft.contextEnabled) {
-                    Text("Temple terminal context")
-                    Text("Reads focused project and git files only when Temple is frontmost. Zero cost if not installed.")
+                    Text("Use Temple project context")
+                    Text("Reads the focused project name and recent git files when Temple is frontmost.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
 
                 Toggle(isOn: $draft.includeScreenLines) {
-                    Text("Include visible terminal screen lines")
-                    Text("Sends recent viewport lines to live repair for stronger technical accuracy. Never persisted to disk.")
+                    Text("Include visible terminal text")
+                    Text("Sends recent terminal lines to AI cleanup for stronger technical accuracy. Never saved to disk.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 .disabled(!draft.contextEnabled)
             } header: {
                 Text("Terminal context")
-            } footer: {
-                sectionFooter("Applies after engine restart.")
             }
             .disabled(draft.minimal)
 
-            Section {
+            Section("Voice adaptation") {
                 LabeledContent {
                     HStack(spacing: 8) {
                         if store.config.activeAdapterExists && store.config.previousAdapterExists {
-                            Button("Rollback") {
+                            Button("Restore previous model") {
                                 store.onRollbackAdapter? { msg in
                                     rollbackNote = msg
                                     store.needsEngineRestart = true
@@ -499,39 +524,53 @@ struct LearningSettingsPane: View {
                             }
                             .controlSize(.small)
                         }
+                        Button {
+                            showTrainHelp = true
+                        } label: {
+                            Image(systemName: "questionmark.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("How to train a custom voice model")
+                        .popover(isPresented: $showTrainHelp, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("On-device voice adaptation")
+                                    .font(.headline)
+                                Text(verbatim: "Run `abra-finetune` (or `make finetune`) in a terminal to fine-tune Cohere Transcribe 2.0 locally on your verified clips using Apple Silicon MLX LoRA.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(14)
+                            .frame(width: 310)
+                        }
                     }
                 } label: {
-                    Label(
+                    Text(
                         store.config.activeAdapterExists
                             ? "Active voice model: \(store.config.activeAdapterName)"
-                            : "No custom voice model trained yet",
-                        systemImage: "cpu"
+                            : "No custom voice model trained yet"
                     )
                     if let rollbackNote {
                         Text(rollbackNote)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                    } else {
+                        let n = store.status.verifiedClipCount
+                        Text(n >= 20 ? "\(n) verified clips · ready to train" : "\(n) verified clips")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
-                }
-
-                LabeledContent("Verified clips") {
-                    Text("\(store.status.verifiedClipCount)")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
 
                 if store.config.activeAdapterExists {
                     Toggle(isOn: $draft.useActiveAdapter) {
                         Text("Use custom voice model")
-                        Text("Loads your fine-tuned weights (~/.abra/adapters/active) into Cohere Transcribe 2.0.")
+                        Text("Applies your fine-tuned voice model when loading Cohere Transcribe 2.0.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }
-            } header: {
-                Text("Voice adaptation")
-            } footer: {
-                sectionFooter("Fine-tunes Cohere Transcribe 2.0 on your verified clips using local MLX LoRA (abra-finetune or make finetune).")
             }
         }
     }
@@ -545,7 +584,7 @@ private func sectionFooter(_ text: String) -> some View {
         .padding(.top, 2)
 }
 
-// MARK: - Shared Settings Form Shell + Floating Capsule Bar
+// MARK: - Shared Settings Form Shell + Non-Overlapping Inset Save Bar
 
 private struct SettingsFormShell<Content: View>: View {
     @ObservedObject var draft: SettingsDraft
@@ -562,79 +601,67 @@ private struct SettingsFormShell<Content: View>: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: showBar ? 72 : 0)
-        }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if showBar {
-                FloatingSaveBar(draft: draft)
-                    .padding(.bottom, 16)
+                SettingsSaveBar(draft: draft)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showBar)
+        .animation(.easeOut(duration: 0.2), value: showBar)
     }
 }
 
-private struct FloatingSaveBar: View {
+private struct SettingsSaveBar: View {
     @ObservedObject var draft: SettingsDraft
 
     var body: some View {
-        HStack(spacing: 12) {
-            switch draft.phase {
-            case .saving:
-                ProgressView()
-                    .controlSize(.small)
-                Text("Saving & restarting engine…")
-                    .font(.callout)
-                Spacer(minLength: 12)
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                switch draft.phase {
+                case .saving:
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Saving & restarting…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
 
-            case .saved:
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.primary)
-                Text("Saved — engine restarting")
-                    .font(.callout)
-                Spacer(minLength: 12)
+                case .saved:
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                    Text("Saved")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
 
-            case .error(let msg):
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.primary)
-                Text(msg)
-                    .font(.callout)
-                    .lineLimit(1)
-                Spacer(minLength: 12)
-                Button("Revert") { draft.revert() }
-                Button("Retry") { draft.save() }
-                    .buttonStyle(.borderedProminent)
+                case .error(let msg):
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.primary)
+                    Text(msg)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 12)
+                    Button("Revert") { draft.revert() }
+                    Button("Retry") { draft.save() }
+                        .buttonStyle(.borderedProminent)
 
-            case .idle:
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(.secondary)
-                Text("\(draft.changeCount) unsaved \(draft.changeCount == 1 ? "change" : "changes") · engine will restart")
-                    .font(.callout)
-                    .monospacedDigit()
-                Spacer(minLength: 16)
-                Button("Revert") { draft.revert() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Save & Restart") { draft.save() }
-                    .keyboardShortcut("s", modifiers: .command)
-                    .buttonStyle(.borderedProminent)
-            }
-        }
-        .controlSize(.regular)
-        .padding(.horizontal, 14)
-        .frame(height: 44)
-        .frame(maxWidth: 540)
-        .background {
-            Capsule()
-                .fill(.regularMaterial)
-                .overlay {
-                    if case .error = draft.phase {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                    }
+                case .idle:
+                    Text("\(draft.changeCount) unsaved \(draft.changeCount == 1 ? "change" : "changes")")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Revert") { draft.revert() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Save & Restart") { draft.save() }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .buttonStyle(.borderedProminent)
                 }
+            }
+            .controlSize(.regular)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .background(.bar)
         }
-        .overlay(Capsule().strokeBorder(.separator, lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
     }
 }

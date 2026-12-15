@@ -38,6 +38,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     private let store: AbraStore
     let draft: SettingsDraft
     private var window: NSWindow?
+    private var toolbar: NSToolbar?
     private var cancellables: Set<AnyCancellable> = []
     private var menuInstalled = false
     var onVisibilityChanged: (() -> Void)?
@@ -61,7 +62,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
             window = w
             bindTitleUpdates()
         }
-        updateWindowTitle()
+        updateWindowChrome()
         window?.makeKeyAndOrderFront(nil)
         onVisibilityChanged?()
     }
@@ -81,7 +82,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         let detailVC = NSHostingController(rootView: DetailRootView(store: store, draft: draft))
         detailVC.sizingOptions = []
         let detailItem = NSSplitViewItem(viewController: detailVC)
-        detailItem.minimumThickness = 560
+        detailItem.minimumThickness = 600
         detailItem.titlebarSeparatorStyle = .automatic
 
         split.addSplitViewItem(sideItem)
@@ -100,12 +101,13 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         w.titleVisibility = .visible
         w.toolbarStyle = .unified
 
-        let toolbar = NSToolbar(identifier: Self.toolbarId)
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        w.toolbar = toolbar
+        let tb = NSToolbar(identifier: Self.toolbarId)
+        tb.delegate = self
+        tb.displayMode = .iconOnly
+        w.toolbar = tb
+        self.toolbar = tb
 
-        w.minSize = NSSize(width: 780, height: 520)
+        w.minSize = NSSize(width: 820, height: 540)
         w.setFrameAutosaveName("abra.main.window")
         w.tabbingMode = .disallowed
         w.isReleasedWhenClosed = false
@@ -120,33 +122,44 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.store.audioPlayer.stop()
-                self?.updateWindowTitle()
+                self?.updateWindowChrome()
             }
             .store(in: &cancellables)
 
         store.$status
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.updateWindowTitle() }
+            .sink { [weak self] _ in self?.updateWindowChrome() }
             .store(in: &cancellables)
 
         store.$reviewTotal
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.updateWindowTitle() }
+            .sink { [weak self] _ in self?.updateWindowChrome() }
+            .store(in: &cancellables)
+
+        store.$reviewedThisSession
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateWindowChrome() }
             .store(in: &cancellables)
 
         store.$recentTotal
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.updateWindowTitle() }
+            .sink { [weak self] _ in self?.updateWindowChrome() }
             .store(in: &cancellables)
     }
 
-    private func updateWindowTitle() {
+    private func updateWindowChrome() {
         guard let w = window else { return }
         w.title = store.selectedPane.title
         switch store.selectedPane {
         case .review:
             let n = max(store.status.flaggedCount, store.reviewTotal)
-            w.subtitle = n > 0 ? "\(n) to review" : "All caught up"
+            if n == 0 {
+                w.subtitle = "All caught up"
+            } else if store.reviewedThisSession > 0 {
+                w.subtitle = "\(n) to review · \(store.reviewedThisSession) done"
+            } else {
+                w.subtitle = "\(n) to review"
+            }
         case .history:
             let n = max(store.recentTotal, store.recentClips.count)
             w.subtitle = n > 0 ? "\(n) clips" : ""
@@ -157,12 +170,26 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         default:
             w.subtitle = ""
         }
+        syncRefreshToolbarItem()
+    }
+
+    private func syncRefreshToolbarItem() {
+        guard let tb = toolbar else { return }
+        let wantRefresh = !store.selectedPane.isSettings
+        let idx = tb.items.firstIndex { $0.itemIdentifier == Self.refreshItemId }
+        if wantRefresh && idx == nil {
+            tb.insertItem(withItemIdentifier: Self.refreshItemId, at: tb.items.count)
+        } else if !wantRefresh, let idx {
+            tb.removeItem(at: idx)
+        }
     }
 
     // MARK: NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemId]
+        store.selectedPane.isSettings
+            ? [.sidebarTrackingSeparator, .flexibleSpace]
+            : [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemId]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -214,7 +241,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
-        // Edit menu (standard responder chain so ⌘C/⌘V/⌘X/⌘A/⌘Z work in TextField/SecureField/TextEditor)
+        // Edit menu
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         let undoItem = NSMenuItem(title: "Undo", action: #selector(undoAction(_:)), keyEquivalent: "z")
@@ -287,7 +314,6 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     }
 
     @objc private func undoAction(_ sender: Any?) {
-        // When typing in an editor, route ⌘Z to normal text undo first
         if window?.firstResponder is NSTextView {
             NSApp.sendAction(Selector(("undo:")), to: nil, from: sender)
             return

@@ -183,6 +183,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+        store.onSearchHistory = { [self] query in
+            guard store.engineReady else { return }
+            work.async { [self] in
+                var params: [String: Any] = ["limit": 100]
+                if !query.isEmpty { params["query"] = query }
+                let rec = engineClient.request("recent_clips", params)
+                DispatchQueue.main.async { [self] in
+                    if let rec, rec["ok"] as? Bool == true {
+                        store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                        store.recentTotal = rec["total"] as? Int ?? store.recentClips.count
+                        store.recentNextCursor = rec["next_cursor"] as? Int
+                    }
+                }
+            }
+        }
         store.onToggleLoginItem = { [self] enable in
             do {
                 if enable {
@@ -299,12 +314,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let resp = engineClient.request("review_decide_batch", ["decisions": decisions])
                 DispatchQueue.main.async { [self] in
                     guard let resp, resp["ok"] as? Bool == true else {
-                        done(resp?["error"] as? String ?? "Batch decision failed", 0)
+                        done(resp?["error"] as? String ?? "Batch decision failed", [], [])
                         return
                     }
                     let results = resp["results"] as? [[String: Any]] ?? []
                     let succeededIds = Set(results.compactMap { r -> Int? in
                         (r["ok"] as? Bool == true) ? (r["clip_id"] as? Int) : nil
+                    })
+                    let failedIds = Set(results.compactMap { r -> Int? in
+                        (r["ok"] as? Bool == false) ? (r["clip_id"] as? Int) : nil
                     })
                     store.reviewItems.removeAll { succeededIds.contains($0.clipId) }
                     let remaining = resp["remaining_flagged"] as? Int ?? store.reviewItems.count
@@ -316,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     store.reviewedThisSession += succeededIds.count
                     store.setReviewUndo(nil)
                     refreshLibrary()
-                    done(nil, succeededIds.count)
+                    done(nil, succeededIds, failedIds)
                 }
             }
         }
@@ -707,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         }
                     } else {
                         setIcon("mic", help: "abra: ready (\(totalMs)ms) — \(text)")
-                        hud.showDone(summary: "\(totalMs)ms")
+                        hud.showDone(summary: "Done")
                         pasteAtCursor(text)
                         if let clipId = resp["clip_id"] as? Int {
                             work.async { [self] in

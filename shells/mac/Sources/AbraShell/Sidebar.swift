@@ -1,6 +1,6 @@
 // Sidebar.swift — Native macOS sidebar navigation for the unified abra window.
-// Deliberately never paints a custom background so macOS vibrancy (and Tahoe
-// floating glass) renders natively.
+// Deliberately never paints a custom background so macOS vibrancy renders natively.
+// Uses explicit semantic icon foregrounds for high Light & Dark contrast.
 
 import AppKit
 import SwiftUI
@@ -28,7 +28,6 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .listItemTint(.monochrome)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             EngineStatusFooter(store: store)
         }
@@ -36,13 +35,20 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func sidebarRow(_ pane: Pane, badge: Int = 0, dirty: Bool = false) -> some View {
-        HStack(spacing: 6) {
-            Label(pane.title, systemImage: pane.icon)
+        let selected = store.selectedPane == pane
+        HStack(spacing: 8) {
+            Image(systemName: pane.icon)
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.72))
+                .frame(width: 18, alignment: .center)
+            Text(pane.title)
+                .foregroundStyle(.primary)
             if dirty {
                 Spacer(minLength: 4)
                 Circle()
-                    .fill(Color.primary.opacity(0.55))
+                    .fill(Color.primary.opacity(0.65))
                     .frame(width: 6, height: 6)
+                    .accessibilityLabel("Unsaved changes")
             }
         }
         .badge(badge)
@@ -69,34 +75,35 @@ private struct EngineStatusFooter: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             } else {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                    Text(statusText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                HStack(spacing: 6) {
+                    if store.errorMessage != nil {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Text("Engine error")
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    } else if !store.engineReady {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(store.engineStateLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("abra")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer(minLength: 4)
                     Text(store.isDevBuild ? "\(store.appVersion) dev" : store.appVersion)
                         .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 36)
             }
         }
-    }
-
-    private var dotColor: Color {
-        if store.errorMessage != nil { return Color.primary.opacity(0.9) }
-        if !store.engineReady { return Color.primary.opacity(0.35) }
-        return Color.primary.opacity(0.65)
-    }
-
-    private var statusText: String {
-        if store.errorMessage != nil { return "Engine error" }
-        if !store.engineReady { return store.engineStateLabel }
-        return "Engine ready"
     }
 }

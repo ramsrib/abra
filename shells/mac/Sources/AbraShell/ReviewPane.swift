@@ -1,7 +1,6 @@
 // ReviewPane.swift — Scalable Shadow Teacher triage queue (works cleanly at
-// 2 items and at 500+): dense 56pt list + focused inspector with inline WAV
-// audio playback, keyboard triage (J/K, A, R, E, Space, ⌘Z Undo), and safe
-// multi-select bulk preview.
+// 2 items and at 500+): dense list + focused inspector with inline WAV audio
+// playback, keyboard triage (J/K, A, R, E, Space, ⌘Z Undo), and safe bulk preview.
 
 import AppKit
 import SwiftUI
@@ -60,7 +59,7 @@ struct SearchFieldRepresentable: NSViewRepresentable {
 
 struct MultiLineEditor: View {
     @Binding var text: String
-    var minHeight: CGFloat = 88
+    var minHeight: CGFloat = 96
 
     var body: some View {
         TextEditor(text: $text)
@@ -68,7 +67,7 @@ struct MultiLineEditor: View {
             .scrollContentBackground(.hidden)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .frame(minHeight: minHeight, maxHeight: 200)
+            .frame(minHeight: minHeight, maxHeight: 220)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -101,23 +100,24 @@ struct ClipAudioPlayerBar: View {
                 player.toggle(path: audioPath)
             } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-                    .frame(width: 28, height: 28)
-                    .background(Color.primary, in: Circle())
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.primary.opacity(0.09), in: Circle())
+                    .overlay(Circle().strokeBorder(.separator, lineWidth: 0.75))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .help(isPlaying ? "Pause (Space)" : "Play clip audio (Space)")
+            .help(isPlaying ? "Pause (Space)" : "Play recording (Space)")
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Color.primary.opacity(0.12))
-                        .frame(height: 5)
+                        .frame(height: 4)
                     Capsule()
-                        .fill(Color.primary.opacity(0.75))
-                        .frame(width: max(5, geo.size.width * fraction), height: 5)
+                        .fill(Color.primary.opacity(0.60))
+                        .frame(width: max(4, geo.size.width * fraction), height: 4)
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -134,10 +134,10 @@ struct ClipAudioPlayerBar: View {
             Text("\(formatClock(current)) / \(formatClock(duration))")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 68, alignment: .trailing)
+                .frame(minWidth: 66, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -156,7 +156,7 @@ struct KeycapBadge: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 4.5)
             .padding(.vertical, 1)
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.tertiary, lineWidth: 0.75))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.secondary.opacity(0.45), lineWidth: 0.75))
     }
 }
 
@@ -165,8 +165,8 @@ struct KeycapBadge: View {
 enum ReviewSortMode: String, CaseIterable, Identifiable {
     case newest = "Newest"
     case oldest = "Oldest"
-    case smallestDiff = "Smallest change first"
-    case longestClip = "Longest clip"
+    case smallestDiff = "Fewest changes"
+    case longestClip = "Longest"
 
     var id: String { rawValue }
 }
@@ -182,9 +182,13 @@ struct ReviewPane: View {
     @State private var selection: Set<Int> = []
     @State private var editingClipId: Int? = nil
     @State private var editDraft: String = ""
+    @State private var showComparison = false
+    @State private var showTeacherHelp = false
     @State private var busyIds: Set<Int> = []
+    @State private var isBulkBusy = false
     @State private var bulkExcludedIds: Set<Int> = []
     @State private var confirmBulkApprove = false
+    @State private var confirmBulkReject = false
     @State private var errorBanner: String? = nil
     @State private var keyMonitor: Any? = nil
     @FocusState private var editorFocused: Bool
@@ -222,74 +226,85 @@ struct ReviewPane: View {
     }
 
     private var selectedItems: [ReviewItem] {
-        let byId = Dictionary(uniqueKeysWithValues: filteredItems.map { ($0.clipId, $0) })
-        return filteredItems.compactMap { selection.contains($0.clipId) ? byId[$0.clipId] : nil }
+        filteredItems.filter { selection.contains($0.clipId) }
     }
 
     private var singleSelected: ReviewItem? {
         selectedItems.count == 1 ? selectedItems[0] : nil
     }
 
+    // Single source of truth for bulk preview, counts, confirmation, and submission.
+    private var bulkPreviewItems: [ReviewItem] {
+        Array(selectedItems.prefix(100))
+    }
+
+    private var bulkIncludedItems: [ReviewItem] {
+        bulkPreviewItems.filter { !bulkExcludedIds.contains($0.clipId) }
+    }
+
     private var totalRemaining: Int {
         max(store.status.flaggedCount, store.reviewTotal, store.reviewItems.count)
     }
 
-    private var sessionProgress: Double {
-        let denom = store.reviewedThisSession + totalRemaining
-        guard denom > 0 else { return 0 }
-        return Double(store.reviewedThisSession) / Double(denom)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            stickyHeader
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                filterBar
 
-            if !store.engineReady {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(store.engineStateLabel)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                if !store.engineReady {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(store.engineStateLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.quaternary.opacity(0.45))
+                    Divider()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.quaternary.opacity(0.45))
-                Divider()
+
+                if let err = errorBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.primary)
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("Dismiss") { errorBanner = nil }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.06))
+                    Divider()
+                }
+
+                if store.reviewItems.isEmpty {
+                    emptyAllCaughtUp
+                } else if filteredItems.isEmpty {
+                    emptyNoMatches
+                } else {
+                    HSplitView {
+                        queueListColumn
+                            .frame(minWidth: 270, idealWidth: 320, maxWidth: 400)
+                        inspectorColumn
+                            .frame(minWidth: 330, maxWidth: .infinity)
+                    }
+                    .opacity(store.engineReady ? 1 : 0.55)
+                }
             }
 
-            if let err = errorBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.primary)
-                    Text(err)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Button("Dismiss") { errorBanner = nil }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06))
-                Divider()
-            }
-
-            if store.reviewItems.isEmpty {
-                emptyAllCaughtUp
-            } else if filteredItems.isEmpty {
-                emptyNoMatches
-            } else {
-                HSplitView {
-                    queueListColumn
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
-                    inspectorColumn
-                        .frame(minWidth: 360, maxWidth: .infinity)
-                }
-                .opacity(store.engineReady ? 1 : 0.55)
+            if let undo = store.lastReviewUndo {
+                undoToast(undo)
+                    .padding(.bottom, store.reviewItems.isEmpty ? 20 : 66)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeOut(duration: 0.18), value: store.lastReviewUndo)
         .onAppear {
             ensureSelectionValid()
             installKeyMonitor()
@@ -301,9 +316,16 @@ struct ReviewPane: View {
         .onChange(of: store.reviewItems) { _ in
             ensureSelectionValid()
         }
+        .onChange(of: searchText) { _ in
+            ensureSelectionValid()
+        }
+        .onChange(of: selectedProject) { _ in
+            ensureSelectionValid()
+        }
         .onChange(of: selection) { _ in
             store.audioPlayer.stop()
             bulkExcludedIds.removeAll()
+            showComparison = false
             if let editing = editingClipId, !selection.contains(editing) {
                 editingClipId = nil
                 editDraft = ""
@@ -311,40 +333,53 @@ struct ReviewPane: View {
             }
         }
         .confirmationDialog(
-            "Approve \(bulkApproveCandidates.count) clips?",
+            "Approve \(bulkIncludedItems.count) clips?",
             isPresented: $confirmBulkApprove,
             titleVisibility: .visible
         ) {
-            Button("Approve \(bulkApproveCandidates.count) Clips", role: .none) {
+            Button("Approve \(bulkIncludedItems.count) Clips") {
                 runBulkDecision("approve")
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Approved transcripts update correction memory and become verified training data for voice adaptation.")
         }
+        .confirmationDialog(
+            "Reject \(bulkIncludedItems.count) clips?",
+            isPresented: $confirmBulkReject,
+            titleVisibility: .visible
+        ) {
+            Button("Reject \(bulkIncludedItems.count) Clips", role: .destructive) {
+                runBulkDecision("reject")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Rejected clips are dismissed from the review queue and won't be used for training.")
+        }
     }
 
-    // MARK: Sticky Filter & Session Header
+    // MARK: Compact Filter Bar
 
-    private var stickyHeader: some View {
+    private var filterBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 SearchFieldRepresentable(
                     text: $searchText,
-                    placeholder: "Search diffs",
+                    placeholder: "Search",
                     focusNonce: store.selectedPane == .review ? store.focusSearchNonce : 0
                 )
-                .frame(maxWidth: 230)
+                .frame(maxWidth: 240)
 
                 Picker("Project", selection: $selectedProject) {
-                    Text("All projects (\(totalRemaining))").tag("")
+                    Text("All projects").tag("")
                     ForEach(store.reviewProjects.filter { !$0.name.isEmpty }) { p in
                         Text("\(p.name) (\(p.count))").tag(p.name)
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(maxWidth: 165)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
 
                 Picker("Sort", selection: $sortMode) {
                     ForEach(ReviewSortMode.allCases) { m in
@@ -353,31 +388,15 @@ struct ReviewPane: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(maxWidth: 165)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
 
                 Spacer(minLength: 8)
-
-                Text("\(store.reviewedThisSession) reviewed · \(totalRemaining) left")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
 
-            // 2pt progress hairline across the pane
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.primary.opacity(0.08))
-                    if sessionProgress > 0 {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.65))
-                            .frame(width: geo.size.width * sessionProgress)
-                            .animation(.easeOut(duration: 0.2), value: sessionProgress)
-                    }
-                }
-            }
-            .frame(height: 2)
+            Divider()
         }
     }
 
@@ -426,9 +445,7 @@ struct ReviewPane: View {
                 }
                 Text("·")
                 Text(String(format: "%.1fs", item.durationS))
-                Spacer(minLength: 4)
-                Text("\(item.changedWords) \(item.changedWords == 1 ? "word" : "words")")
-                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
             }
             .font(.callout.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -441,42 +458,34 @@ struct ReviewPane: View {
 
     @ViewBuilder
     private var inspectorColumn: some View {
-        ZStack(alignment: .bottom) {
-            if selectedItems.count > 1 {
-                bulkInspector(selectedItems)
-            } else if let item = singleSelected {
-                singleInspector(item)
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.tertiary)
-                    Text("Select a clip to review")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
-                    Text("Use ↑ / ↓ or J / K to move through the queue.")
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if selectedItems.count > 1 {
+            bulkInspector
+        } else if let item = singleSelected {
+            singleInspector(item)
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "text.badge.checkmark")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.secondary)
+                Text("Select a clip to review")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
             }
-
-            if let undo = store.lastReviewUndo {
-                undoToast(undo)
-                    .padding(.bottom, 64)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .animation(.easeOut(duration: 0.18), value: store.lastReviewUndo)
     }
 
     private func singleInspector(_ item: ReviewItem) -> some View {
         let isEditing = editingClipId == item.clipId
         let isBusy = busyIds.contains(item.clipId) || !store.engineReady
+        let debugTooltip = [
+            "Clip #\(item.clipId)",
+            item.teacherModel.isEmpty ? nil : "Model: \(item.teacherModel)",
+        ].compactMap { $0 }.joined(separator: " · ")
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // Metadata row
+                // Clean metadata line (clip ID and model live in tooltip)
                 HStack(spacing: 6) {
                     if !item.relativeAge.isEmpty {
                         Text("\(item.relativeAge) ago")
@@ -485,17 +494,13 @@ struct ReviewPane: View {
                         if !item.relativeAge.isEmpty { Text("·") }
                         Text(item.project)
                     }
-                    Text("·")
-                    Text("Clip #\(item.clipId)")
                     Spacer()
-                    if !item.teacherModel.isEmpty {
-                        Text(item.teacherModel)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
+                    Text(String(format: "%.1fs", item.durationS))
+                        .font(.callout.monospacedDigit())
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .help(debugTooltip)
 
                 // Inline audio player (only when WAV file is on disk)
                 if !item.audioPath.isEmpty {
@@ -506,47 +511,52 @@ struct ReviewPane: View {
                     )
                 }
 
-                // Focused inline diff card
-                Text(item.diffAttributed)
-                    .font(.system(size: 15))
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
-
-                // Before / After reference rows
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("You pasted")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text(item.finalText)
-                            .font(.body)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Teacher heard")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text(item.teacherText)
-                            .font(.body)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
                 if isEditing {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Edit transcript")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        MultiLineEditor(text: $editDraft, minHeight: 92)
+                        MultiLineEditor(text: $editDraft, minHeight: 112)
                             .focused($editorFocused)
                     }
+                } else {
+                    // Focused inline diff card (single source of truth)
+                    Text(item.diffAttributed)
+                        .font(.system(size: 15))
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+
+                    DisclosureGroup("Show pasted & suggested", isExpanded: $showComparison) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Pasted")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Text(item.finalText)
+                                    .font(.body)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Suggested")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Text(item.teacherText)
+                                    .font(.body)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.top, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(20)
@@ -568,7 +578,7 @@ struct ReviewPane: View {
                             submitSingle(item, decision: "edit", custom: editDraft)
                         } label: {
                             HStack(spacing: 6) {
-                                Text("Save Edit")
+                                Text("Save")
                                 KeycapBadge(label: "⌘↩")
                             }
                         }
@@ -603,14 +613,7 @@ struct ReviewPane: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Text("Approve")
-                                Text("A")
-                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                    .padding(.horizontal, 4.5)
-                                    .padding(.vertical, 1)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 4)
-                                            .strokeBorder(.primary.opacity(0.35), lineWidth: 0.75)
-                                    )
+                                KeycapBadge(label: "A")
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -627,24 +630,21 @@ struct ReviewPane: View {
 
     // MARK: Multi-Select Bulk Preview Inspector
 
-    private var bulkApproveCandidates: [ReviewItem] {
-        Array(selectedItems.filter { !bulkExcludedIds.contains($0.clipId) }.prefix(100))
-    }
-
-    private func bulkInspector(_ items: [ReviewItem]) -> some View {
-        let capped = Array(items.prefix(100))
-        let included = capped.filter { !bulkExcludedIds.contains($0.clipId) }
+    private var bulkInspector: some View {
+        let preview = bulkPreviewItems
+        let included = bulkIncludedItems
         let estCorrections = included.reduce(0) { $0 + max(1, $1.changedWords) }
 
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(items.count) selected")
+                Text("\(included.count) of \(preview.count) selected")
                     .font(.title3.weight(.semibold))
+                    .monospacedDigit()
                 Text("Teaches ~\(estCorrections) word changes · approved clips become verified training data for voice adaptation.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                if items.count > 100 {
-                    Text("Batch actions apply to the first 100 selected clips at a time.")
+                if selectedItems.count > 100 {
+                    Text("Showing the first 100 of \(selectedItems.count) selected clips.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -655,7 +655,7 @@ struct ReviewPane: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(capped) { item in
+                    ForEach(preview) { item in
                         let isIncluded = !bulkExcludedIds.contains(item.clipId)
                         HStack(alignment: .top, spacing: 10) {
                             Toggle("", isOn: Binding(
@@ -672,8 +672,8 @@ struct ReviewPane: View {
                                 Text(item.snippetAttributed)
                                     .font(.body)
                                     .lineLimit(2)
-                                Text("\(item.project.isEmpty ? "Clip #\(item.clipId)" : item.project) · \(item.changedWords)w")
-                                    .font(.caption.monospacedDigit())
+                                Text(item.project.isEmpty ? item.relativeAge : "\(item.project) · \(item.relativeAge)")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
@@ -689,18 +689,18 @@ struct ReviewPane: View {
             Divider()
 
             HStack(spacing: 10) {
-                Button("Reject \(included.count)") {
-                    runBulkDecision("reject")
+                Button("Reject \(included.count)…") {
+                    confirmBulkReject = true
                 }
-                .disabled(included.isEmpty || !store.engineReady)
+                .disabled(included.isEmpty || isBulkBusy || !store.engineReady)
 
                 Spacer()
 
-                Button("Approve \(included.count)…") {
+                Button(isBulkBusy ? "Applying…" : "Approve \(included.count)…") {
                     confirmBulkApprove = true
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(included.isEmpty || !store.engineReady)
+                .disabled(included.isEmpty || isBulkBusy || !store.engineReady)
             }
             .controlSize(.large)
             .padding(.horizontal, 20)
@@ -725,7 +725,7 @@ struct ReviewPane: View {
         .padding(.vertical, 8)
         .background(.regularMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(.separator, lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
     }
 
     // MARK: Empty States
@@ -733,7 +733,7 @@ struct ReviewPane: View {
     private var emptyAllCaughtUp: some View {
         VStack(spacing: 10) {
             Image(systemName: "checkmark.seal")
-                .font(.system(size: 40))
+                .font(.system(size: 38))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(.secondary)
             Text("All caught up")
@@ -742,10 +742,24 @@ struct ReviewPane: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-            Text(verbatim: "Run abra-teacher (or make teacher) anytime to audit recent unreviewed clips.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+                .frame(maxWidth: 400)
+            Button("How review items appear") {
+                showTeacherHelp = true
+            }
+            .buttonStyle(.link)
+            .font(.callout)
+            .popover(isPresented: $showTeacherHelp, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Shadow review")
+                        .font(.headline)
+                    Text(verbatim: "Run `abra-teacher` (or `make teacher`) from a terminal to audit recent dictations. Only substantive word differences show up here.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .frame(width: 300)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
@@ -754,8 +768,8 @@ struct ReviewPane: View {
     private var emptyNoMatches: some View {
         VStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 32))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 30))
+                .foregroundStyle(.secondary)
             Text("No matches")
                 .font(.title3.weight(.semibold))
             Button("Clear filters") {
@@ -788,7 +802,6 @@ struct ReviewPane: View {
         guard let firstIdx = currentList.firstIndex(where: { idsToRemove.contains($0.clipId) }) else {
             return currentList.first(where: { !idsToRemove.contains($0.clipId) })?.clipId
         }
-        // Prefer the next item below; otherwise fall back to the one above
         for i in (firstIdx + 1)..<currentList.count {
             if !idsToRemove.contains(currentList[i].clipId) { return currentList[i].clipId }
         }
@@ -811,7 +824,7 @@ struct ReviewPane: View {
     }
 
     private func submitSingle(_ item: ReviewItem, decision: String, custom: String?) {
-        guard !busyIds.contains(item.clipId), store.engineReady else { return }
+        guard !busyIds.contains(item.clipId), !isBulkBusy, store.engineReady else { return }
         let trimmedCustom = custom?.trimmingCharacters(in: .whitespacesAndNewlines)
         if decision == "edit", (trimmedCustom ?? "").isEmpty { return }
         errorBanner = nil
@@ -835,18 +848,24 @@ struct ReviewPane: View {
     }
 
     private func runBulkDecision(_ decision: String) {
-        let targets = bulkApproveCandidates
-        guard !targets.isEmpty, store.engineReady else { return }
+        let targets = bulkIncludedItems
+        guard !targets.isEmpty, !isBulkBusy, store.engineReady else { return }
         errorBanner = nil
         store.audioPlayer.stop()
-        let ids = Set(targets.map(\.clipId))
-        let nextId = nextSelectionId(removing: ids)
+        let targetIds = Set(targets.map(\.clipId))
+        let nextId = nextSelectionId(removing: targetIds)
         let payload: [[String: Any]] = targets.map { ["clip_id": $0.clipId, "decision": decision] }
-        busyIds.formUnion(ids)
-        store.onReviewDecideBatch?(payload) { err, _ in
-            busyIds.subtract(ids)
+        isBulkBusy = true
+        busyIds.formUnion(targetIds)
+
+        store.onReviewDecideBatch?(payload) { err, succeededIds, failedIds in
+            isBulkBusy = false
+            busyIds.subtract(targetIds)
             if let err {
                 errorBanner = err
+            } else if !failedIds.isEmpty {
+                errorBanner = "\(succeededIds.count) updated; \(failedIds.count) could not be updated."
+                selection = failedIds
             } else {
                 bulkExcludedIds.removeAll()
                 withAnimation(.easeOut(duration: 0.18)) {
@@ -896,24 +915,28 @@ struct ReviewPane: View {
                 moveSelection(delta: -1)
                 return nil
             case " ":
+                guard !event.isARepeat else { return nil }
                 if let item = singleSelected, !item.audioPath.isEmpty {
                     store.audioPlayer.toggle(path: item.audioPath)
                     return nil
                 }
                 return event
             case "a":
+                guard !event.isARepeat, editingClipId == nil else { return nil }
                 if let item = singleSelected {
                     submitSingle(item, decision: "approve", custom: nil)
                     return nil
                 }
                 return event
             case "r":
+                guard !event.isARepeat, editingClipId == nil else { return nil }
                 if let item = singleSelected {
                     submitSingle(item, decision: "reject", custom: nil)
                     return nil
                 }
                 return event
             case "e":
+                guard !event.isARepeat, editingClipId == nil else { return nil }
                 if let item = singleSelected {
                     beginEdit(item)
                     return nil

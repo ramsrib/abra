@@ -1,6 +1,6 @@
-// LibraryPanes.swift — History (dense list + inspector with audio playback and
-// Fix & Teach), Dictionary (native Table + add-rule popover), and Memory
-// (native Table with multi-select and delete).
+// LibraryPanes.swift — History (list + inspector with audio playback, Copy, and
+// Correct), Dictionary (native Table + add-rule popover), and Memory (native
+// Table with relative dates, multi-select, and confirmed bulk Forget).
 
 import AppKit
 import SwiftUI
@@ -11,6 +11,7 @@ struct HistoryPane: View {
     @ObservedObject var store: AbraStore
 
     @State private var searchText = ""
+    @State private var searchDebounce: DispatchWorkItem? = nil
     @State private var selectedId: Int? = nil
     @State private var editingClipId: Int? = nil
     @State private var editDraft = ""
@@ -39,10 +40,10 @@ struct HistoryPane: View {
             HStack(spacing: 10) {
                 SearchFieldRepresentable(
                     text: $searchText,
-                    placeholder: "Search recent dictations",
+                    placeholder: "Search",
                     focusNonce: store.selectedPane == .history ? store.focusSearchNonce : 0
                 )
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 240)
 
                 Spacer()
 
@@ -50,15 +51,10 @@ struct HistoryPane: View {
                     Label(msg, systemImage: "checkmark.circle.fill")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                } else {
-                    let total = max(store.recentTotal, store.recentClips.count)
-                    Text("\(total) \(total == 1 ? "clip" : "clips")")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
 
             Divider()
 
@@ -78,30 +74,48 @@ struct HistoryPane: View {
 
             if filteredClips.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.tertiary)
+                    Image(systemName: searchText.isEmpty ? "waveform" : "magnifyingglass")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary)
                     Text(searchText.isEmpty ? "No dictations recorded yet" : "No matching dictations")
                         .font(.title3.weight(.semibold))
-                    Text("Hold \(store.hotkey.shortLabel) to dictate. Every clip shows up here for playback, copy, or correction.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
+                    if searchText.isEmpty {
+                        Text("Hold \(store.hotkey.shortLabel) to dictate. Every clip shows up here for playback, copy, or correction.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 380)
+                    } else {
+                        Button("Clear search") { searchText = "" }
+                            .buttonStyle(.bordered)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HSplitView {
                     historyListColumn
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
+                        .frame(minWidth: 270, idealWidth: 320, maxWidth: 400)
                     historyInspectorColumn
-                        .frame(minWidth: 360, maxWidth: .infinity)
+                        .frame(minWidth: 330, maxWidth: .infinity)
                 }
             }
         }
         .onAppear { ensureSelection() }
-        .onDisappear { store.audioPlayer.stop() }
+        .onDisappear {
+            searchDebounce?.cancel()
+            store.audioPlayer.stop()
+        }
         .onChange(of: store.recentClips) { _ in ensureSelection() }
+        .onChange(of: searchText) { newQuery in
+            searchDebounce?.cancel()
+            let q = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let work = DispatchWorkItem {
+                store.onSearchHistory?(q)
+            }
+            searchDebounce = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            ensureSelection()
+        }
         .onChange(of: selectedId) { _ in
             store.audioPlayer.stop()
             if editingClipId != selectedId {
@@ -132,16 +146,9 @@ struct HistoryPane: View {
                         Text(String(format: "%.1fs", clip.durationS))
                         Spacer(minLength: 4)
                         if !clip.corrected.isEmpty {
-                            Text("corrected")
-                                .font(.caption2.weight(.medium))
+                            Text("Edited")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                        } else if clip.repaired {
-                            Image(systemName: "sparkles")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
                         }
                     }
                     .font(.callout.monospacedDigit())
@@ -151,7 +158,7 @@ struct HistoryPane: View {
                 .tag(clip.clipId)
             }
 
-            if store.recentNextCursor != nil {
+            if store.recentNextCursor != nil && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Text("Showing \(store.recentClips.count) of \(max(store.recentTotal, store.recentClips.count))")
                         .font(.callout.monospacedDigit())
@@ -170,6 +177,8 @@ struct HistoryPane: View {
     private var historyInspectorColumn: some View {
         if let clip = selectedClip {
             let isEditing = editingClipId == clip.clipId
+            let debugTooltip = "Clip #\(clip.clipId) · \(clip.totalMs) ms"
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 6) {
@@ -178,23 +187,18 @@ struct HistoryPane: View {
                             if !clip.relativeAge.isEmpty { Text("·") }
                             Text(clip.project)
                         }
-                        Text("·")
-                        Text("Clip #\(clip.clipId)")
                         if !clip.corrected.isEmpty {
-                            Label("Corrected", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
+                            Text("·")
+                            Text("Edited")
+                                .fontWeight(.medium)
                         }
                         Spacer()
-                        Text("\(clip.totalMs) ms")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.tertiary)
+                        Text(String(format: "%.1fs", clip.durationS))
+                            .font(.callout.monospacedDigit())
                     }
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .help(debugTooltip)
 
                     if !clip.audioPath.isEmpty {
                         ClipAudioPlayerBar(
@@ -209,8 +213,8 @@ struct HistoryPane: View {
                             Text(clip.corrected.isEmpty ? "Correct transcript" : "Edit correction")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            MultiLineEditor(text: $editDraft, minHeight: 96)
-                            Text("Saving updates correction memory immediately and marks this clip verified for voice adaptation.")
+                            MultiLineEditor(text: $editDraft, minHeight: 104)
+                            Text("Saving updates correction memory and marks this clip verified for voice adaptation.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -226,7 +230,7 @@ struct HistoryPane: View {
 
                         if !clip.corrected.isEmpty && clip.corrected != clip.finalText {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Original paste")
+                                Text("Pasted")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                 Text(clip.finalText)
@@ -239,7 +243,7 @@ struct HistoryPane: View {
 
                         if clip.repaired && clip.rawText != clip.finalText {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Raw local STT")
+                                Text("Raw transcript")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                 Text(clip.rawText)
@@ -267,8 +271,13 @@ struct HistoryPane: View {
 
                             Spacer()
 
-                            Button(savingEdit ? "Saving…" : "Save Correction") {
+                            Button {
                                 submitCorrection(clip)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(savingEdit ? "Saving…" : "Save Correction")
+                                    KeycapBadge(label: "⌘↩")
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.return, modifiers: .command)
@@ -283,10 +292,7 @@ struct HistoryPane: View {
                                     if copiedClipId == clip.clipId { copiedClipId = nil }
                                 }
                             } label: {
-                                Label(
-                                    copiedClipId == clip.clipId ? "Copied" : "Copy",
-                                    systemImage: copiedClipId == clip.clipId ? "checkmark" : "doc.on.doc"
-                                )
+                                Text(copiedClipId == clip.clipId ? "Copied" : "Copy")
                             }
 
                             Spacer()
@@ -295,10 +301,7 @@ struct HistoryPane: View {
                                 editingClipId = clip.clipId
                                 editDraft = clip.displayText
                             } label: {
-                                Label(
-                                    clip.corrected.isEmpty ? "Correct…" : "Edit Correction…",
-                                    systemImage: "pencil"
-                                )
+                                Text(clip.corrected.isEmpty ? "Correct…" : "Edit Correction…")
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -368,7 +371,7 @@ struct DictionaryPane: View {
             HStack(spacing: 10) {
                 SearchFieldRepresentable(
                     text: $searchText,
-                    placeholder: "Filter dictionary rules",
+                    placeholder: "Search",
                     focusNonce: store.selectedPane == .dictionary ? store.focusSearchNonce : 0
                 )
                 .frame(maxWidth: 240)
@@ -389,13 +392,13 @@ struct DictionaryPane: View {
                 } label: {
                     Label("Add Rule", systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
                     addRulePopover
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
 
             Divider()
 
@@ -413,35 +416,48 @@ struct DictionaryPane: View {
                 Divider()
             }
 
-            Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                TableColumn("Heard", value: \.heard) { rule in
-                    Text(rule.heard)
-                        .foregroundStyle(rule.builtin ? .secondary : .primary)
+            if rows.isEmpty && !searchText.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                    Text("No matching rules")
+                        .font(.title3.weight(.semibold))
+                    Button("Clear search") { searchText = "" }
+                        .buttonStyle(.bordered)
                 }
-                TableColumn("Replacement", value: \.replacement) { rule in
-                    Text(rule.replacement)
-                        .fontWeight(rule.builtin ? .regular : .medium)
-                        .foregroundStyle(rule.builtin ? .secondary : .primary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Table(rows, selection: $selection, sortOrder: $sortOrder) {
+                    TableColumn("Heard", value: \.heard) { rule in
+                        Text(rule.heard)
+                            .foregroundStyle(rule.builtin ? .secondary : .primary)
+                    }
+                    TableColumn("Replace with", value: \.replacement) { rule in
+                        Text(rule.replacement)
+                            .fontWeight(rule.builtin ? .regular : .medium)
+                            .foregroundStyle(rule.builtin ? .secondary : .primary)
+                    }
+                    TableColumn("Source") { rule in
+                        Text(rule.builtin ? "Built-in" : "You")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 72, ideal: 92, max: 112)
                 }
-                TableColumn("Source") { rule in
-                    Text(rule.builtin ? "Built-in" : "You")
-                        .font(.callout)
-                        .foregroundStyle(rule.builtin ? .tertiary : .secondary)
-                }
-                .width(min: 70, ideal: 90, max: 110)
-            }
-            .tableStyle(.inset(alternatesRowBackgrounds: false))
-            .contextMenu(forSelectionType: DictRule.ID.self) { ids in
-                let targets = rows.filter { ids.contains($0.id) && !$0.builtin }
-                if !targets.isEmpty {
-                    Button("Delete \(targets.count == 1 ? "Rule" : "\(targets.count) Rules")", role: .destructive) {
-                        deleteSelected(targets)
+                .tableStyle(.inset(alternatesRowBackgrounds: false))
+                .contextMenu(forSelectionType: DictRule.ID.self) { ids in
+                    let targets = rows.filter { ids.contains($0.id) && !$0.builtin }
+                    if !targets.isEmpty {
+                        Button("Delete \(targets.count == 1 ? "Rule" : "\(targets.count) Rules")", role: .destructive) {
+                            deleteSelected(targets)
+                        }
                     }
                 }
-            }
-            .onDeleteCommand {
-                if !deletableSelected.isEmpty {
-                    deleteSelected(deletableSelected)
+                .onDeleteCommand {
+                    if !deletableSelected.isEmpty {
+                        deleteSelected(deletableSelected)
+                    }
                 }
             }
         }
@@ -453,14 +469,10 @@ struct DictionaryPane: View {
                 .font(.headline)
             TextField("Heard (e.g. ctu)", text: $newHeard)
                 .textFieldStyle(.roundedBorder)
-            TextField("Should be (e.g. CPU)", text: $newReplacement)
+            TextField("Replace with (e.g. CPU)", text: $newReplacement)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { addRule() }
             HStack {
-                Text(store.dictPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
                 Spacer()
                 Button("Cancel") { showAddPopover = false }
                 Button("Add") { addRule() }
@@ -472,7 +484,7 @@ struct DictionaryPane: View {
             }
         }
         .padding(16)
-        .frame(width: 320)
+        .frame(width: 300)
     }
 
     private func addRule() {
@@ -510,6 +522,8 @@ struct MemoryPane: View {
     @State private var searchText = ""
     @State private var selection: Set<Int> = []
     @State private var sortOrder = [KeyPathComparator(\MemoryEntry.count, order: .reverse)]
+    @State private var confirmForgetIds: Set<Int> = []
+    @State private var showForgetConfirm = false
     @State private var errorMessage: String? = nil
 
     private var rows: [MemoryEntry] {
@@ -522,32 +536,33 @@ struct MemoryPane: View {
         return filtered.sorted(using: sortOrder)
     }
 
+    private var visibleSelection: Set<Int> {
+        let visibleIds = Set(rows.map(\.id))
+        return selection.intersection(visibleIds)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 SearchFieldRepresentable(
                     text: $searchText,
-                    placeholder: "Filter learned corrections",
+                    placeholder: "Search",
                     focusNonce: store.selectedPane == .memory ? store.focusSearchNonce : 0
                 )
                 .frame(maxWidth: 240)
 
                 Spacer()
 
-                if !selection.isEmpty {
+                if !visibleSelection.isEmpty {
                     Button(role: .destructive) {
-                        deleteIds(selection)
+                        requestForget(visibleSelection)
                     } label: {
-                        Label("Forget (\(selection.count))", systemImage: "trash")
+                        Label("Forget (\(visibleSelection.count))", systemImage: "trash")
                     }
-                } else {
-                    Text("\(store.memoryEntries.count) learned")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
 
             Divider()
 
@@ -567,9 +582,9 @@ struct MemoryPane: View {
 
             if store.memoryEntries.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "brain")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.tertiary)
+                    Image(systemName: "bookmark")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary)
                     Text("No learned corrections yet")
                         .font(.title3.weight(.semibold))
                     Text("Approve items in Review, correct clips in History, or edit pasted prompts in Temple — abra learns automatically.")
@@ -579,12 +594,23 @@ struct MemoryPane: View {
                         .frame(maxWidth: 400)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                    Text("No matching corrections")
+                        .font(.title3.weight(.semibold))
+                    Button("Clear search") { searchText = "" }
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Heard", value: \.heard) { entry in
                         Text(entry.heard)
                     }
-                    TableColumn("Corrected", value: \.corrected) { entry in
+                    TableColumn("Replace with", value: \.corrected) { entry in
                         Text(entry.corrected)
                             .fontWeight(.medium)
                             .foregroundStyle(.primary)
@@ -593,46 +619,79 @@ struct MemoryPane: View {
                         Text(entry.contextHint.isEmpty ? "—" : entry.contextHint)
                             .foregroundStyle(.secondary)
                     }
-                    .width(min: 70, ideal: 100, max: 140)
-                    TableColumn("Seen", value: \.count) { entry in
-                        Text("×\(entry.count)")
+                    .width(min: 70, ideal: 96, max: 130)
+                    TableColumn("Uses", value: \.count) { entry in
+                        Text("\(entry.count)")
                             .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(min: 48, ideal: 58, max: 72)
+                    .width(min: 44, ideal: 54, max: 68)
                     TableColumn("Last seen", value: \.lastSeenAt) { entry in
-                        Text(String(entry.lastSeenAt.prefix(10)))
+                        Text(formatMemoryDate(entry.lastSeenAt))
                             .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .help(String(entry.lastSeenAt.prefix(19)))
                     }
-                    .width(min: 84, ideal: 96, max: 120)
-                    TableColumn("Source", value: \.source) { entry in
+                    .width(min: 70, ideal: 86, max: 108)
+                    TableColumn("Learned from", value: \.source) { entry in
                         Text(prettySource(entry.source))
                             .font(.callout)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
-                    .width(min: 76, ideal: 92, max: 120)
+                    .width(min: 80, ideal: 96, max: 118)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .contextMenu(forSelectionType: MemoryEntry.ID.self) { ids in
-                    if !ids.isEmpty {
-                        Button("Forget \(ids.count == 1 ? "Correction" : "\(ids.count) Corrections")", role: .destructive) {
-                            deleteIds(ids)
+                    let targets = ids.intersection(Set(rows.map(\.id)))
+                    if !targets.isEmpty {
+                        Button("Forget \(targets.count == 1 ? "Correction" : "\(targets.count) Corrections")", role: .destructive) {
+                            requestForget(targets)
                         }
                     }
                 }
                 .onDeleteCommand {
-                    if !selection.isEmpty { deleteIds(selection) }
+                    if !visibleSelection.isEmpty { requestForget(visibleSelection) }
                 }
             }
         }
+        .confirmationDialog(
+            "Forget \(confirmForgetIds.count) learned \(confirmForgetIds.count == 1 ? "correction" : "corrections")?",
+            isPresented: $showForgetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Forget", role: .destructive) {
+                deleteIds(confirmForgetIds)
+                confirmForgetIds.removeAll()
+            }
+            Button("Cancel", role: .cancel) {
+                confirmForgetIds.removeAll()
+            }
+        } message: {
+            Text("These phrases will no longer be suggested during AI cleanup.")
+        }
+    }
+
+    private func formatMemoryDate(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "—" }
+        let age = formatRelativeAge(raw)
+        return age.isEmpty ? String(raw.prefix(10)) : age
     }
 
     private func prettySource(_ raw: String) -> String {
         switch raw {
-        case "user_edit": return "Edit"
+        case "user_edit": return "Your edit"
         case "teacher_approved": return "Review"
         default: return raw.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    private func requestForget(_ ids: Set<Int>) {
+        if ids.count > 1 {
+            confirmForgetIds = ids
+            showForgetConfirm = true
+        } else {
+            deleteIds(ids)
         }
     }
 

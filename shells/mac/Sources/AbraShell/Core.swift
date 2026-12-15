@@ -142,7 +142,7 @@ struct ReviewSessionUndo: Equatable {
     let actionLabel: String
 }
 
-private func formatRelativeAge(_ isoString: String) -> String {
+func formatRelativeAge(_ isoString: String) -> String {
     guard !isoString.isEmpty else { return "" }
     let f1 = ISO8601DateFormatter()
     f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -162,7 +162,11 @@ private func formatRelativeAge(_ isoString: String) -> String {
     return df.string(from: date)
 }
 
-private func buildDiffAttributed(segments: [ReviewSegment], fallback: String) -> AttributedString {
+private func buildDiffAttributed(
+    segments: [ReviewSegment],
+    fallback: String,
+    highlightBackground: Bool
+) -> AttributedString {
     guard !segments.isEmpty else { return AttributedString(fallback) }
     var out = AttributedString()
     for (idx, seg) in segments.enumerated() {
@@ -176,7 +180,9 @@ private func buildDiffAttributed(segments: [ReviewSegment], fallback: String) ->
             piece.foregroundColor = Color.secondary
         case "insert":
             piece.foregroundColor = Color.primary
-            piece.backgroundColor = Color.primary.opacity(0.12)
+            if highlightBackground {
+                piece.backgroundColor = Color.primary.opacity(0.11)
+            }
             piece.inlinePresentationIntent = .stronglyEmphasized
         default:
             break
@@ -216,7 +222,8 @@ private func buildSnippetAttributed(segments: [ReviewSegment], fallback: String)
             trimmed.append(ReviewSegment(kind: "same", text: afterText))
         }
     }
-    return buildDiffAttributed(segments: trimmed, fallback: fallback)
+    // Queue snippets skip insertion background boxes so they stay crisp over row selection
+    return buildDiffAttributed(segments: trimmed, fallback: fallback, highlightBackground: false)
 }
 
 struct ReviewItem: Identifiable, Equatable {
@@ -266,7 +273,11 @@ struct ReviewItem: Identifiable, Equatable {
         self.segments = parsedSegs
         let cw = d["changed_words"] as? Int ?? max(1, parsedSegs.filter { $0.kind != "same" }.count)
         self.changedWords = cw
-        self.diffAttributed = buildDiffAttributed(segments: parsedSegs, fallback: rawDiff.isEmpty ? finalText : rawDiff)
+        self.diffAttributed = buildDiffAttributed(
+            segments: parsedSegs,
+            fallback: rawDiff.isEmpty ? finalText : rawDiff,
+            highlightBackground: true
+        )
         self.snippetAttributed = buildSnippetAttributed(segments: parsedSegs, fallback: rawDiff.isEmpty ? finalText : rawDiff)
     }
 }
@@ -498,10 +509,10 @@ enum Pane: String, CaseIterable, Identifiable {
         case .history: return "clock.arrow.circlepath"
         case .review: return "text.badge.checkmark"
         case .dictionary: return "character.book.closed"
-        case .memory: return "brain"
+        case .memory: return "bookmark"
         case .general: return "gearshape"
         case .speech: return "waveform"
-        case .learning: return "sparkles"
+        case .learning: return "slider.horizontal.3"
         }
     }
 
@@ -694,13 +705,14 @@ final class AbraStore: ObservableObject {
     var onOpenPane: ((Pane) -> Void)?
     var onLoadMoreReview: (() -> Void)?
     var onLoadMoreHistory: (() -> Void)?
+    var onSearchHistory: ((String) -> Void)?
     var onToggleLoginItem: ((Bool) -> Void)?
     var onCorrectClip: ((Int, String, @escaping (String?) -> Void) -> Void)?
     var onAddDictRule: ((String, String, @escaping (String?) -> Void) -> Void)?
     var onRemoveDictRule: ((String, @escaping (String?) -> Void) -> Void)?
     var onDeleteMemory: ((Int, @escaping (String?) -> Void) -> Void)?
     var onReviewDecide: ((Int, String, String?, @escaping (String?) -> Void) -> Void)?
-    var onReviewDecideBatch: (([[String: Any]], @escaping (String?, Int) -> Void) -> Void)?
+    var onReviewDecideBatch: (([[String: Any]], @escaping (String?, Set<Int>, Set<Int>) -> Void) -> Void)?
     var onReviewUndo: ((Int, @escaping (String?) -> Void) -> Void)?
     var onSaveConfig: (([String: Any], Bool, @escaping (String?) -> Void) -> Void)?
     var onRollbackAdapter: ((@escaping (String?) -> Void) -> Void)?

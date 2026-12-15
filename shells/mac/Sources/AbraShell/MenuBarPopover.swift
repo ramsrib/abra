@@ -1,6 +1,7 @@
-// MenuBarPopover.swift — High-contrast, native macOS Control-Center-style popover.
-// Uses explicit vertical spacing, aligned edges, crisp solid badges, and full-width
-// hoverable action rows.
+// MenuBarPopover.swift — Calm, monochromatic native macOS menu bar popover.
+// Relies on native NSPopover vibrancy (no painted opaque background), concise
+// 3-step typography, fixed-height action rows (zero layout jerk), and direct
+// access to Copy Last Dictation, History, Review, and Settings.
 
 import AppKit
 import SwiftUI
@@ -31,11 +32,11 @@ private struct PopoverActionRow<Trailing: View>: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(disabled ? 0.32 : 0.85))
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(Color.primary.opacity(disabled ? 0.32 : 0.78))
                     .frame(width: 16, alignment: .center)
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Color.primary.opacity(disabled ? 0.38 : 1.0))
                 Spacer()
                 trailing()
@@ -44,7 +45,7 @@ private struct PopoverActionRow<Trailing: View>: View {
             .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(hovered && !disabled ? Color.primary.opacity(0.11) : Color.clear)
+                    .fill(hovered && !disabled ? Color.primary.opacity(0.10) : Color.clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6))
         }
@@ -57,44 +58,24 @@ private struct PopoverActionRow<Trailing: View>: View {
 struct MenuBarPopoverView: View {
     @ObservedObject var store: AbraStore
     @State private var copiedLast = false
+    @State private var cardHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerRow
                 .padding(.horizontal, 8)
                 .padding(.top, 2)
-                .padding(.bottom, 9)
+                .padding(.bottom, 8)
 
             if let err = store.errorMessage {
-                bannerRow(icon: "exclamationmark.triangle.fill", text: err)
+                statusBanner(icon: "exclamationmark.triangle.fill", text: err)
                     .padding(.bottom, 8)
             } else if !store.engineReady {
-                bannerRow(icon: "hourglass", text: store.engineStateLabel)
+                statusBanner(icon: "hourglass", text: store.engineStateLabel)
                     .padding(.bottom, 8)
             }
 
-            engineCard
-                .padding(.bottom, 10)
-
-            if let toast = store.toastMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.primary.opacity(0.75))
-                    Text(toast)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-                .padding(.bottom, 8)
-            }
-
-            hotkeyRow
-                .padding(.horizontal, 8)
+            modelSummaryCard
                 .padding(.bottom, 8)
 
             menuDivider
@@ -116,23 +97,13 @@ struct MenuBarPopoverView: View {
                     EmptyView()
                 }
 
-                PopoverActionRow(
-                    icon: "text.badge.checkmark",
-                    title: "Review…"
-                ) {
+                PopoverActionRow(icon: "text.badge.checkmark", title: "Review…") {
                     store.onOpenPane?(.review)
                 } trailing: {
                     if store.status.flaggedCount > 0 {
-                        Text("\(store.status.flaggedCount) to review")
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.84), in: Capsule())
-                    } else if store.status.memoryCount > 0 {
-                        Text("\(store.status.memoryCount) learned")
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.primary.opacity(0.72))
+                        Text("\(store.status.flaggedCount)")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -140,8 +111,8 @@ struct MenuBarPopoverView: View {
                     store.onOpenPane?(.general)
                 } trailing: {
                     Text("⌘,")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.55))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
@@ -153,21 +124,20 @@ struct MenuBarPopoverView: View {
                 store.onQuit?()
             } trailing: {
                 Text("⌘Q")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.55))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
             }
             .keyboardShortcut("q", modifiers: .command)
             .padding(.top, 4)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
-        .frame(width: 288)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.82))
+        .frame(width: 272)
     }
 
     private var menuDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.14))
+            .fill(Color.primary.opacity(0.12))
             .frame(height: 1)
             .padding(.horizontal, 4)
     }
@@ -176,128 +146,100 @@ struct MenuBarPopoverView: View {
 
     private var headerRow: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
-                .overlay(Circle().strokeBorder(Color.black.opacity(0.15), lineWidth: 0.5))
             Text("abra")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
-            Text(store.appVersion)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.primary.opacity(0.68))
             if store.isDevBuild {
                 Text("DEV")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.78))
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 1.5)
-                    .background(Color.primary.opacity(0.10), in: Capsule())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.09), in: Capsule())
             }
             Spacer()
             Text("Hold \(store.hotkey.shortLabel)")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.65))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.secondary)
         }
     }
 
-    private var statusDotColor: Color {
-        if store.errorMessage != nil { return Color.primary.opacity(0.95) }
-        if !store.engineReady { return Color.primary.opacity(0.32) }
-        if case .recording = store.hudPhase { return Color.primary }
-        return Color.primary.opacity(0.62)
-    }
-
-    private func bannerRow(icon: String, text: String) -> some View {
+    private func statusBanner(icon: String, text: String) -> some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.78))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
             Text(text)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
-        )
+        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
     }
 
-    // MARK: Engine Status Card
+    // MARK: Clickable Model Summary (opens Models settings)
 
-    private var engineCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.78))
-                    .frame(width: 16)
-                Text(store.engineReady ? store.status.shortSttName : "Loading model…")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                if !store.status.sttAdapter.isEmpty {
-                    monochromeBadge("Adapted")
+    private var modelSummaryCard: some View {
+        Button {
+            store.onOpenPane?(.speech)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(store.engineReady ? store.status.shortSttName : "Loading model…")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
                 }
-                Spacer()
-                if store.streamingEnabled && store.status.sttBackend != "http" {
-                    monochromeBadge("Stream")
+
+                HStack(spacing: 7) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(cleanupSummary)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
                 }
             }
-
-            HStack(spacing: 7) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.72))
-                    .frame(width: 16)
-                Text(store.engineReady ? store.status.shortRepairName : "—")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.78))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer()
-            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color.primary.opacity(cardHovered ? 0.08 : 0.045),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-        )
+        .buttonStyle(.plain)
+        .onHover { over in cardHovered = over }
+        .help("Open Models settings")
     }
 
-    private func monochromeBadge(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.primary.opacity(0.78))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Color.primary.opacity(0.09), in: Capsule())
-    }
-
-    // MARK: Hotkey Row
-
-    private var hotkeyRow: some View {
-        HStack(spacing: 8) {
-            Text("Hotkey")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.78))
-            Spacer()
-            Picker("", selection: $store.hotkey) {
-                ForEach(Hotkey.allCases) { choice in
-                    Text(choice.shortLabel).tag(choice)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .frame(width: 184)
+    private var cleanupSummary: String {
+        guard store.engineReady else { return "—" }
+        let prov = store.status.repairProvider.lowercased()
+        if prov.isEmpty || prov == "none" { return "On-device only" }
+        switch prov {
+        case "groq": return "AI cleanup · Groq"
+        case "gemini": return "AI cleanup · Gemini"
+        case "anthropic": return "AI cleanup · Anthropic"
+        case "openai_compat": return "AI cleanup · Custom"
+        default: return "AI cleanup · \(prov.capitalized)"
         }
     }
 

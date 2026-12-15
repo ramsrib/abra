@@ -18,23 +18,25 @@ enum SnapshotMode {
         let store = makeSampleStore()
         let draft = SettingsDraft(store: store)
 
-        // 1) Menu Bar Popover (Light & Dark)
+        // 1) Menu Bar Popover (Light & Dark — rendered over a realistic neutral surface)
         renderSwiftUI(
-            MenuBarPopoverView(store: store),
-            size: NSSize(width: 288, height: 310),
+            MenuBarPopoverView(store: store)
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: NSSize(width: 272, height: 240),
             to: outDir.appendingPathComponent("popover-light.png"),
             autoHeight: true,
             appearance: .aqua
         )
         renderSwiftUI(
-            MenuBarPopoverView(store: store),
-            size: NSSize(width: 288, height: 310),
+            MenuBarPopoverView(store: store)
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: NSSize(width: 272, height: 240),
             to: outDir.appendingPathComponent("popover-dark.png"),
             autoHeight: true,
             appearance: .darkAqua
         )
 
-        // 2) Unified Main Window across key panes (Light & Dark)
+        // 2) Unified Main Window across panes (Light & Dark)
         let panesToCapture: [(Pane, String, NSAppearance.Name)] = [
             (.general, "window-general-light.png", .aqua),
             (.speech, "window-speech-light.png", .aqua),
@@ -57,7 +59,7 @@ enum SnapshotMode {
             )
         }
 
-        // 3) Settings dirty state with floating Save & Restart capsule bar
+        // 3) Settings dirty state with inset Save & Restart bar
         let dirtyDraft = SettingsDraft(store: store)
         dirtyDraft.repairModel = "llama-3.3-70b-versatile"
         store.selectedPane = .speech
@@ -90,7 +92,7 @@ enum SnapshotMode {
             "repair_model": "qwen/qwen3.8-27b",
             "context_enabled": true,
             "memory_enabled": true,
-            "memory_count": 12,
+            "memory_count": 2,
             "edit_watcher_enabled": true,
             "flagged_count": 148,
             "clip_status_counts": [
@@ -144,8 +146,8 @@ enum SnapshotMode {
             DictRule(["from": "ctu", "to": "CPU", "builtin": false])!,
         ]
         s.memoryEntries = [
-            MemoryEntry(["id": 1, "heard": "clot", "corrected": "Claude", "context_hint": "abra", "source": "user_edit", "count": 5, "last_seen_at": "2026-12-14"])!,
-            MemoryEntry(["id": 2, "heard": "tempo", "corrected": "Temple", "context_hint": "abra", "source": "teacher_approved", "count": 3, "last_seen_at": "2026-12-14"])!,
+            MemoryEntry(["id": 1, "heard": "clot", "corrected": "Claude", "context_hint": "abra", "source": "user_edit", "count": 5, "last_seen_at": nowIso])!,
+            MemoryEntry(["id": 2, "heard": "tempo", "corrected": "Temple", "context_hint": "abra", "source": "teacher_approved", "count": 3, "last_seen_at": oldIso])!,
         ]
         s.reviewItems = [
             ReviewItem([
@@ -205,8 +207,11 @@ enum SnapshotMode {
 
     private final class SnapshotToolbarDelegate: NSObject, NSToolbarDelegate {
         private static let refreshId = NSToolbarItem.Identifier("snap.refresh")
+        var showRefresh: Bool = true
         func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
+            showRefresh
+                ? [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
+                : [.sidebarTrackingSeparator, .flexibleSpace]
         }
         func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
             [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
@@ -223,7 +228,20 @@ enum SnapshotMode {
         }
     }
 
-    private static let snapshotToolbarDelegate = SnapshotToolbarDelegate()
+    private static func subtitle(for store: AbraStore) -> String {
+        switch store.selectedPane {
+        case .review:
+            return "\(store.reviewTotal) to review · \(store.reviewedThisSession) done"
+        case .history:
+            return "\(store.recentTotal) clips"
+        case .dictionary:
+            return "\(store.dictRules.count) rules"
+        case .memory:
+            return "\(store.memoryEntries.count) learned"
+        default:
+            return ""
+        }
+    }
 
     private static func renderUnifiedWindow(
         store: AbraStore,
@@ -244,7 +262,7 @@ enum SnapshotMode {
         let detailVC = NSHostingController(rootView: DetailRootView(store: store, draft: draft))
         detailVC.sizingOptions = []
         let detail = NSSplitViewItem(viewController: detailVC)
-        detail.minimumThickness = 560
+        detail.minimumThickness = 600
         detail.titlebarSeparatorStyle = .automatic
 
         split.addSplitViewItem(side)
@@ -263,14 +281,16 @@ enum SnapshotMode {
         win.titleVisibility = .visible
         win.toolbarStyle = .unified
         win.title = store.selectedPane.title
-        win.subtitle = store.selectedPane == .review ? "\(store.reviewTotal) to review" : ""
-        let tb = NSToolbar(identifier: "snapshot.tb")
-        tb.delegate = snapshotToolbarDelegate
+        win.subtitle = subtitle(for: store)
+
+        let tbDel = SnapshotToolbarDelegate()
+        tbDel.showRefresh = !store.selectedPane.isSettings
+        let tb = NSToolbar(identifier: "snapshot.\(store.selectedPane.rawValue)")
+        tb.delegate = tbDel
         tb.displayMode = .iconOnly
         win.toolbar = tb
         split.splitView.setPosition(212, ofDividerAt: 0)
         win.layoutIfNeeded()
-        // Pump run loop briefly so SwiftUI List/Table/Form complete initial pass
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         win.layoutIfNeeded()
         win.displayIfNeeded()

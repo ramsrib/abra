@@ -14,11 +14,7 @@ struct RecordingHUDView: View {
             case .hidden:
                 EmptyView()
             case .recording:
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(Color.primary.opacity(0.85))
-                        .frame(width: 7, height: 7)
-
+                HStack(spacing: 9) {
                     HStack(spacing: 3) {
                         ForEach(0..<5, id: \.self) { idx in
                             Capsule()
