@@ -1355,6 +1355,147 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(cfg.stt.adapter, "~/.abra/adapters/active")
             self.assertEqual(cfg.as_minimal().stt.adapter, "")
 
+    def test_ui_protocol_recent_correct_memory_review_and_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seed = tmp_path / "vocab.toml"
+            seed.write_text('[replace]\n"a bra" = "abra"\n')
+            cfg_path = tmp_path / "config.toml"
+            store = Store(tmp_path / "clips")
+            mem = CorrectionMemory(tmp_path / "memory.db")
+            engine = Engine(
+                stt=FakeStt("check this clot session"),
+                dictionary=Dictionary(seed, tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            audio = np.zeros(SAMPLE_RATE * 2, dtype=np.float32)
+            c1, _ = store.save_clip(
+                audio, raw_text="check clot session", final_text="check clot session",
+                started=time.time(), ended=time.time() + 2, idle_s=None,
+                stt_ms=120.0, model_id="cohere", session_id=1, temple_project="/tmp/abra",
+            )
+            c2, _ = store.save_clip(
+                audio, raw_text="we want temple", final_text="we want temple",
+                started=time.time() + 3, ended=time.time() + 5, idle_s=1.0,
+                stt_ms=130.0, model_id="cohere", session_id=1, temple_project="/tmp/abra",
+            )
+            store.mark_teacher_result(c2, teacher_text="we own Temple", teacher_model="g4", agreed=False)
+
+            # recent_clips
+            r_rec = handle_request(engine, {"id": 1, "cmd": "recent_clips", "limit": 5})
+            self.assertTrue(r_rec["ok"])
+            self.assertEqual(len(r_rec["clips"]), 2)
+            self.assertEqual(r_rec["clips"][0]["clip_id"], c2)
+            assert_all_snake_case_keys(self, r_rec)
+
+            # correct_clip from UI learns diff into memory.db, is idempotent on repeat,
+            # and replaces prior mapping when revised.
+            r_corr = handle_request(
+                engine,
+                {"id": 2, "cmd": "correct_clip", "clip_id": c1, "corrected_text": "check Claude session"},
+            )
+            self.assertTrue(r_corr["ok"])
+            self.assertEqual(r_corr["learned"], [{"heard": "clot", "corrected": "Claude"}])
+            self.assertEqual(r_corr["memory_count"], 1)
+            assert_all_snake_case_keys(self, r_corr)
+
+            r_corr_dup = handle_request(
+                engine,
+                {"id": 21, "cmd": "correct_clip", "clip_id": c1, "corrected_text": "check Claude session"},
+            )
+            self.assertEqual(r_corr_dup["learned"], [])
+            self.assertEqual(mem.list_all()[0].count, 1)
+
+            r_corr_rev = handle_request(
+                engine,
+                {"id": 22, "cmd": "correct_clip", "clip_id": c1, "corrected_text": "check Cloud session"},
+            )
+            self.assertEqual(r_corr_rev["learned"], [{"heard": "clot", "corrected": "Cloud"}])
+            self.assertEqual([(e.heard, e.corrected) for e in mem.list_all()], [("clot", "Cloud")])
+
+            # memory_list + memory_delete using distinct correlation id vs correction_id
+            r_ml = handle_request(engine, {"id": 3, "cmd": "memory_list"})
+            self.assertEqual(len(r_ml["entries"]), 1)
+            assert_all_snake_case_keys(self, r_ml)
+            entry_id = r_ml["entries"][0]["id"]
+            r_md = handle_request(engine, {"id": 999, "cmd": "memory_delete", "correction_id": entry_id})
+            self.assertEqual(r_md["id"], 999)
+            self.assertTrue(r_md["ok"] and r_md["deleted"])
+            self.assertEqual(r_md["entries"], [])
+            assert_all_snake_case_keys(self, r_md)
+
+            # review_list + review_decide
+            r_rl = handle_request(engine, {"id": 5, "cmd": "review_list"})
+            self.assertEqual(len(r_rl["items"]), 1)
+            self.assertEqual(r_rl["items"][0]["clip_id"], c2)
+            assert_all_snake_case_keys(self, r_rl)
+
+            r_rd = handle_request(engine, {"id": 6, "cmd": "review_decide", "clip_id": c2, "decision": "approve"})
+            self.assertTrue(r_rd["ok"])
+            self.assertEqual(r_rd["remaining_flagged"], 0)
+            self.assertEqual(r_rd["learned"], [{"heard": "want", "corrected": "own"}])
+            assert_all_snake_case_keys(self, r_rd)
+
+            # config_set writes 0600 TOML, redacts embedded URL creds, and NEVER echoes raw API keys
+            r_cs = handle_request(
+                engine,
+                {
+                    "id": 7,
+                    "cmd": "config_set",
+                    "updates": {
+                        "stt_backend": "parakeet",
+                        "repair_provider": "groq",
+                        "repair_api_key": "gsk-super-secret",
+                        "repair_base_url": "https://user:pass@proxy.example:8443/v1?token=secret_tok",
+                        "include_screen_lines": True,
+                    },
+                },
+                config_path=cfg_path,
+            )
+            self.assertTrue(r_cs["ok"] and r_cs["saved"])
+            self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(r_cs["config"]["stt_backend"], "parakeet")
+            self.assertEqual(r_cs["config"]["stt_model"], LEGACY_PARAKEET_MODEL)
+            self.assertEqual(r_cs["config"]["repair_base_url"], "https://proxy.example:8443/v1")
+            self.assertNotIn("gsk-super-secret", json.dumps(r_cs))
+            self.assertNotIn("secret_tok", json.dumps(r_cs))
+            self.assertNotIn("user:pass", json.dumps(r_cs))
+            assert_all_snake_case_keys(self, r_cs)
+
+            # Switching repair_provider MUST clear the old provider's inline API key
+            r_sw = handle_request(
+                engine,
+                {"id": 8, "cmd": "config_set", "updates": {"repair_provider": "anthropic"}},
+                config_path=cfg_path,
+            )
+            self.assertTrue(r_sw["ok"])
+            self.assertNotIn("gsk-super-secret", cfg_path.read_text())
+
+            # Minimal mode toggle MUST NOT erase persisted repair_enabled/context_enabled
+            handle_request(engine, {"id": 9, "cmd": "config_set", "updates": {"minimal": True}}, config_path=cfg_path)
+            r_min = handle_request(engine, {"id": 10, "cmd": "config_get"}, config_path=cfg_path)
+            self.assertTrue(r_min["config"]["minimal"])
+            self.assertTrue(r_min["config"]["repair_enabled"])
+            self.assertTrue(r_min["config"]["context_enabled"])
+
+            # Invalid existing TOML MUST fail cleanly rather than wiping the file
+            bad_cfg = tmp_path / "broken.toml"
+            bad_cfg.write_text("not valid = [toml\n")
+            with self.assertRaises(ValueError):
+                handle_request(
+                    engine,
+                    {"id": 11, "cmd": "config_set", "updates": {"minimal": True}},
+                    config_path=bad_cfg,
+                )
+            self.assertEqual(bad_cfg.read_text(), "not valid = [toml\n")
+
+            store.close()
+            mem.close()
+
 
 if __name__ == "__main__":
     unittest.main()

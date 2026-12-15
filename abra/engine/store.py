@@ -258,6 +258,24 @@ class Store:
             self.db.commit()
             return cur.rowcount == 1
 
+    def override_user_edit(self, clip_id: int, corrected_text: str) -> bool:
+        """Record an explicit human correction from the UI (overrides automated/prior states)."""
+        corrected_text = corrected_text.strip()
+        if not corrected_text:
+            return False
+        with self._lock:
+            cur = self.db.execute(
+                """
+                UPDATE clips
+                SET corrected = ?, status = 'user_edit',
+                    correction_source = 'user_edit', reviewed_at = ?
+                WHERE id = ?
+                """,
+                (corrected_text, iso(time.time()), clip_id),
+            )
+            self.db.commit()
+            return cur.rowcount == 1
+
     def mark_multi_edit(self, clip_id: int) -> bool:
         with self._lock:
             cur = self.db.execute(
@@ -351,6 +369,46 @@ class Store:
             f" AND COALESCE(status, 'pending') IN {statuses}",
             limit=limit,
         )
+
+    def get_clip(self, clip_id: int) -> ClipRow | None:
+        rows = self._select_rows("id = ?", (clip_id,), limit=1)
+        return rows[0] if rows else None
+
+    def list_recent(self, *, limit: int = 10) -> list[dict]:
+        """Return recent non-empty clips as snake_case dicts for UI display."""
+        limit = max(1, min(int(limit), 50))
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT id, started_at, COALESCE(duration_s, 0.0), COALESCE(stt_ms, 0.0),
+                       COALESCE(repair_ms, 0.0), COALESCE(transcript, ''),
+                       COALESCE(final_text, transcript, ''), corrected,
+                       COALESCE(status, 'pending'), repaired_text, COALESCE(temple_project, '')
+                FROM clips
+                WHERE trim(COALESCE(final_text, transcript, '')) != ''
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out: list[dict] = []
+        for cid, started_at, dur, stt_ms, rep_ms, raw_t, fin_t, corr, status, rep_t, proj in rows:
+            out.append(
+                {
+                    "clip_id": int(cid),
+                    "started_at": str(started_at or ""),
+                    "duration_s": round(float(dur), 2),
+                    "stt_ms": round(float(stt_ms), 1),
+                    "repair_ms": round(float(rep_ms), 1),
+                    "raw_text": str(raw_t),
+                    "final_text": str(fin_t),
+                    "corrected": str(corr) if corr is not None else "",
+                    "status": str(status),
+                    "repaired": bool(rep_t and rep_t != raw_t),
+                    "project": Path(proj).name if proj else "",
+                }
+            )
+        return out
 
     def list_flagged(self, *, limit: int = 50) -> list[ClipRow]:
         return self._select_rows("status = 'flagged'", limit=limit)

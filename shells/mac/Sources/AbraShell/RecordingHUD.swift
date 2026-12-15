@@ -1,0 +1,222 @@
+// RecordingHUD.swift — Floating non-activating recording pill with live mic waveform.
+// Appears near bottom-center of the active screen after the combo grace window,
+// never steals focus, and never intercepts clicks.
+
+import AppKit
+import SwiftUI
+
+struct RecordingHUDView: View {
+    @ObservedObject var store: AbraStore
+
+    var body: some View {
+        Group {
+            switch store.hudPhase {
+            case .hidden:
+                EmptyView()
+            case .recording:
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.30, blue: 0.28))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: Color.red.opacity(0.65), radius: 4)
+
+                    HStack(spacing: 3) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            Capsule()
+                                .fill(Color.primary.opacity(0.92))
+                                .frame(width: 3, height: max(5, store.hudLevels[idx] * 18))
+                                .animation(.easeOut(duration: 0.08), value: store.hudLevels[idx])
+                        }
+                    }
+                    .frame(height: 18)
+
+                    Text("Listening")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.88))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(pillBackground)
+            case .processing(let label):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.78)
+                    Text(label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.9))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(pillBackground)
+            case .done(let summary):
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.green)
+                    Text(summary)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.9))
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .background(pillBackground)
+            case .error(let message):
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                    Text(message)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .foregroundStyle(.primary.opacity(0.92))
+                }
+                .frame(maxWidth: 280)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .background(pillBackground)
+            }
+        }
+        .fixedSize()
+        .padding(8) // room for soft drop shadow inside borderless panel
+    }
+
+    private var pillBackground: some View {
+        Capsule()
+            .fill(.ultraThinMaterial)
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+    }
+}
+
+@MainActor
+final class RecordingHUDController {
+    private let store: AbraStore
+    private let panel: NSPanel
+    private let hosting: NSHostingView<RecordingHUDView>
+    private var hideWork: DispatchWorkItem?
+    private var levelTimer: DispatchSourceTimer?
+    private var lockedScreen: NSScreen?
+
+    init(store: AbraStore) {
+        self.store = store
+        self.hosting = NSHostingView(rootView: RecordingHUDView(store: store))
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 180, height: 52),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .floating
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.contentView = hosting
+        self.panel = p
+    }
+
+    func showRecording(levelProvider: @escaping () -> Float) {
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        lockedScreen = resolveCurrentScreen()
+        store.hudPhase = .recording
+        presentPanel()
+        startMeter(levelProvider: levelProvider)
+    }
+
+    func showProcessing(repairActive: Bool) {
+        stopMeter()
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        store.hudPhase = .processing(label: repairActive ? "Transcribing…" : "Transcribing…")
+        presentPanel()
+    }
+
+    func showDone(summary: String) {
+        stopMeter()
+        guard store.hudEnabled else { return }
+        store.hudPhase = .done(summary: summary)
+        presentPanel()
+        scheduleHide(after: 0.75)
+    }
+
+    func showError(_ message: String) {
+        stopMeter()
+        guard store.hudEnabled else { return }
+        store.hudPhase = .error(message: message)
+        presentPanel()
+        scheduleHide(after: 2.2)
+    }
+
+    func hide() {
+        stopMeter()
+        hideWork?.cancel()
+        hideWork = nil
+        lockedScreen = nil
+        store.hudPhase = .hidden
+        panel.orderOut(nil)
+    }
+
+    private func startMeter(levelProvider: @escaping () -> Float) {
+        stopMeter()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(8))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.store.pushLevel(levelProvider())
+        }
+        levelTimer = timer
+        timer.resume()
+    }
+
+    private func stopMeter() {
+        levelTimer?.cancel()
+        levelTimer = nil
+        store.hudLevels = [0.16, 0.16, 0.16, 0.16, 0.16]
+    }
+
+    private func presentPanel() {
+        guard let screen = targetScreen() else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let width = max(140, fit.width)
+        let height = max(48, fit.height)
+        let vf = screen.visibleFrame
+        let x = vf.midX - width / 2
+        let y = vf.minY + 26
+        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        panel.orderFrontRegardless()
+    }
+
+    private func targetScreen() -> NSScreen? {
+        if let locked = lockedScreen, NSScreen.screens.contains(locked) {
+            return locked
+        }
+        return resolveCurrentScreen()
+    }
+
+    private func resolveCurrentScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    private func scheduleHide(after delay: TimeInterval) {
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.hide()
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+}

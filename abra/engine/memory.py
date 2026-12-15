@@ -225,6 +225,33 @@ class CorrectionMemory:
             row = self._db.execute("SELECT COUNT(*) FROM corrections").fetchone()
             return int(row[0]) if row else 0
 
+    def unrecord(
+        self,
+        heard: str,
+        corrected: str,
+        *,
+        context_hint: str = "",
+    ) -> None:
+        """Decrement (or delete when count reaches 0) a prior correction pair."""
+        heard = heard.strip()
+        corrected = corrected.strip()
+        context_hint = context_hint.strip()
+        if not heard or not corrected:
+            return
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id, count FROM corrections WHERE heard = ? AND corrected = ? AND context_hint = ?",
+                (heard, corrected, context_hint),
+            ).fetchone()
+            if row is None:
+                return
+            cid, cnt = int(row[0]), int(row[1])
+            if cnt <= 1:
+                self._db.execute("DELETE FROM corrections WHERE id = ?", (cid,))
+            else:
+                self._db.execute("UPDATE corrections SET count = count - 1 WHERE id = ?", (cid,))
+            self._db.commit()
+
     def remove(self, correction_id: int) -> bool:
         with self._lock:
             cur = self._db.execute("DELETE FROM corrections WHERE id = ?", (correction_id,))

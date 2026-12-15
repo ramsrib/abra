@@ -1,0 +1,1051 @@
+// Core.swift — Engine stdio client, CoreAudio capture + live RMS meter,
+// global hotkey tap, paste injection, and ObservableObject UI state store.
+//
+// All business logic and persistence stay in the Python engine; AbraShell
+// stays a thin, native macOS UI + platform layer over the stdio JSON protocol.
+
+import AppKit
+import AVFoundation
+import CoreAudio
+import Foundation
+import os.lock
+import ServiceManagement
+import SwiftUI
+
+// MARK: - engine location, resolved at runtime
+
+let repoRoot: URL = {
+    let fm = FileManager.default
+    if let p = ProcessInfo.processInfo.environment["ABRA_ENGINE_DIR"] {
+        return URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
+    }
+    let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent(".abra/engine")
+    if fm.fileExists(atPath: installed.appendingPathComponent("pyproject.toml").path) {
+        return installed
+    }
+    return URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()  // AbraShell
+        .deletingLastPathComponent()  // Sources
+        .deletingLastPathComponent()  // mac
+        .deletingLastPathComponent()  // shells
+        .deletingLastPathComponent()  // repo root
+}()
+
+func playTone(_ name: String) {
+    let path = repoRoot.appendingPathComponent("abra/shell/assets/sounds/\(name)").path
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+    p.arguments = [path]
+    try? p.run()
+}
+
+// MARK: - shell log
+
+let shellLog: FileHandle = {
+    let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/abra-shell.log")
+    if !FileManager.default.fileExists(atPath: url.path) {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+    }
+    guard let h = try? FileHandle(forWritingTo: url) else { return .standardError }
+    _ = try? h.seekToEnd()
+    return h
+}()
+
+func slog(_ msg: String) {
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    shellLog.write(Data("\(stamp) \(msg)\n".utf8))
+    FileHandle.standardError.write(Data("\(msg)\n".utf8))
+}
+
+// MARK: - shared models (snake_case wire decoding)
+
+struct DictRule: Identifiable, Equatable {
+    var id: String { "\(builtin ? "b" : "u"):\(heard)" }
+    let heard: String
+    let replacement: String
+    let builtin: Bool
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let heard = d["from"] as? String,
+              let replacement = d["to"] as? String else { return nil }
+        self.heard = heard
+        self.replacement = replacement
+        self.builtin = d["builtin"] as? Bool ?? false
+    }
+}
+
+struct MemoryEntry: Identifiable, Equatable {
+    let id: Int
+    let heard: String
+    let corrected: String
+    let contextHint: String
+    let source: String
+    let count: Int
+    let lastSeenAt: String
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let id = d["id"] as? Int,
+              let heard = d["heard"] as? String,
+              let corrected = d["corrected"] as? String else { return nil }
+        self.id = id
+        self.heard = heard
+        self.corrected = corrected
+        self.contextHint = d["context_hint"] as? String ?? ""
+        self.source = d["source"] as? String ?? "user_edit"
+        self.count = d["count"] as? Int ?? 1
+        self.lastSeenAt = d["last_seen_at"] as? String ?? ""
+    }
+}
+
+struct ReviewItem: Identifiable, Equatable {
+    var id: Int { clipId }
+    let clipId: Int
+    let file: String
+    let startedAt: String
+    let durationS: Double
+    let finalText: String
+    let teacherText: String
+    let teacherModel: String
+    let project: String
+    let diff: String
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let cid = d["clip_id"] as? Int,
+              let finalText = d["final_text"] as? String else { return nil }
+        self.clipId = cid
+        self.file = d["file"] as? String ?? ""
+        self.startedAt = d["started_at"] as? String ?? ""
+        self.durationS = d["duration_s"] as? Double ?? 0
+        self.finalText = finalText
+        self.teacherText = d["teacher_text"] as? String ?? ""
+        self.teacherModel = d["teacher_model"] as? String ?? ""
+        self.project = d["project"] as? String ?? ""
+        self.diff = d["diff"] as? String ?? ""
+    }
+}
+
+struct RecentClipItem: Identifiable, Equatable {
+    var id: Int { clipId }
+    let clipId: Int
+    let startedAt: String
+    let durationS: Double
+    let sttMs: Double
+    let repairMs: Double
+    let rawText: String
+    let finalText: String
+    let corrected: String
+    let status: String
+    let repaired: Bool
+    let project: String
+
+    var displayText: String {
+        corrected.isEmpty ? finalText : corrected
+    }
+
+    var totalMs: Int {
+        Int((sttMs + repairMs).rounded())
+    }
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let cid = d["clip_id"] as? Int else { return nil }
+        self.clipId = cid
+        self.startedAt = d["started_at"] as? String ?? ""
+        self.durationS = d["duration_s"] as? Double ?? 0
+        self.sttMs = d["stt_ms"] as? Double ?? 0
+        self.repairMs = d["repair_ms"] as? Double ?? 0
+        self.rawText = d["raw_text"] as? String ?? ""
+        self.finalText = d["final_text"] as? String ?? ""
+        self.corrected = d["corrected"] as? String ?? ""
+        self.status = d["status"] as? String ?? "pending"
+        self.repaired = d["repaired"] as? Bool ?? false
+        self.project = d["project"] as? String ?? ""
+    }
+}
+
+struct EngineStatusInfo: Equatable {
+    var sttBackend: String = ""
+    var sttModel: String = ""
+    var sttAdapter: String = ""
+    var repairProvider: String = "none"
+    var repairModel: String = ""
+    var contextEnabled: Bool = false
+    var memoryEnabled: Bool = false
+    var memoryCount: Int = 0
+    var editWatcherEnabled: Bool = false
+    var flaggedCount: Int = 0
+
+    var shortSttName: String {
+        let low = sttModel.lowercased()
+        if low.contains("cohere") { return "Cohere 2.0" }
+        if low.contains("parakeet") { return "Parakeet v3" }
+        let tail = sttModel.split(separator: "/").last.map(String.init) ?? sttModel
+        return tail.isEmpty ? "Local STT" : tail
+    }
+
+    var shortRepairName: String {
+        if repairProvider.isEmpty || repairProvider == "none" {
+            return "Local only"
+        }
+        let prov: String
+        switch repairProvider.lowercased() {
+        case "groq": prov = "Groq"
+        case "gemini": prov = "Gemini"
+        case "anthropic": prov = "Claude"
+        case "openai_compat": prov = "Custom"
+        default: prov = repairProvider.capitalized
+        }
+        let shortModel = repairModel.split(separator: "/").last.map(String.init) ?? repairModel
+        return shortModel.isEmpty ? prov : "\(prov) · \(shortModel)"
+    }
+
+    init() {}
+
+    init(_ d: [String: Any]) {
+        self.sttBackend = d["stt_backend"] as? String ?? ""
+        self.sttModel = d["stt_model"] as? String ?? ""
+        self.sttAdapter = d["stt_adapter"] as? String ?? ""
+        self.repairProvider = d["repair_provider"] as? String ?? "none"
+        self.repairModel = d["repair_model"] as? String ?? ""
+        self.contextEnabled = d["context_enabled"] as? Bool ?? false
+        self.memoryEnabled = d["memory_enabled"] as? Bool ?? false
+        self.memoryCount = d["memory_count"] as? Int ?? 0
+        self.editWatcherEnabled = d["edit_watcher_enabled"] as? Bool ?? false
+        self.flaggedCount = d["flagged_count"] as? Int ?? 0
+    }
+}
+
+struct EngineConfigInfo: Equatable {
+    var configPath: String = "~/.abra/config.toml"
+    var minimal: Bool = false
+    var sttBackend: String = "auto"
+    var sttModel: String = "mlx-community/cohere-transcribe-2.0-8bit"
+    var sttAdapter: String = ""
+    var sttKeepWarm: Bool = true
+    var repairEnabled: Bool = true
+    var repairProvider: String = "groq"
+    var repairModel: String = "qwen/qwen3.8-27b"
+    var repairBaseUrl: String = ""
+    var repairFallbackProvider: String = "gemini"
+    var repairFallbackModel: String = "gemini-3.5-flash-lite"
+    var hasRepairApiKey: Bool = false
+    var hasFallbackApiKey: Bool = false
+    var contextEnabled: Bool = true
+    var includeScreenLines: Bool = false
+    var memoryEnabled: Bool = true
+    var editWatcherEnabled: Bool = true
+    var activeAdapterExists: Bool = false
+    var activeAdapterName: String = ""
+    var previousAdapterExists: Bool = false
+
+    init() {}
+
+    init(_ d: [String: Any]) {
+        self.configPath = d["config_path"] as? String ?? "~/.abra/config.toml"
+        self.minimal = d["minimal"] as? Bool ?? false
+        self.sttBackend = d["stt_backend"] as? String ?? "auto"
+        self.sttModel = d["stt_model"] as? String ?? "mlx-community/cohere-transcribe-2.0-8bit"
+        self.sttAdapter = d["stt_adapter"] as? String ?? ""
+        self.sttKeepWarm = d["stt_keep_warm"] as? Bool ?? true
+        self.repairEnabled = d["repair_enabled"] as? Bool ?? true
+        self.repairProvider = d["repair_provider"] as? String ?? "none"
+        self.repairModel = d["repair_model"] as? String ?? ""
+        self.repairBaseUrl = d["repair_base_url"] as? String ?? ""
+        self.repairFallbackProvider = d["repair_fallback_provider"] as? String ?? ""
+        self.repairFallbackModel = d["repair_fallback_model"] as? String ?? ""
+        self.hasRepairApiKey = d["has_repair_api_key"] as? Bool ?? false
+        self.hasFallbackApiKey = d["has_fallback_api_key"] as? Bool ?? false
+        self.contextEnabled = d["context_enabled"] as? Bool ?? true
+        self.includeScreenLines = d["include_screen_lines"] as? Bool ?? false
+        self.memoryEnabled = d["memory_enabled"] as? Bool ?? true
+        self.editWatcherEnabled = d["edit_watcher_enabled"] as? Bool ?? true
+        self.activeAdapterExists = d["active_adapter_exists"] as? Bool ?? false
+        self.activeAdapterName = d["active_adapter_name"] as? String ?? ""
+        self.previousAdapterExists = d["previous_adapter_exists"] as? Bool ?? false
+    }
+}
+
+enum HudPhase: Equatable {
+    case hidden
+    case recording
+    case processing(label: String)
+    case done(summary: String)
+    case error(message: String)
+}
+
+enum LibraryTab: String, CaseIterable, Identifiable {
+    case dictionary = "Dictionary"
+    case memory = "Memory"
+    case review = "Review"
+    var id: String { rawValue }
+}
+
+// MARK: - observable shell state
+
+@MainActor
+final class AbraStore: ObservableObject {
+    @Published var engineReady = false
+    @Published var engineStateLabel = "Starting…"
+    @Published var errorMessage: String?
+    @Published var status = EngineStatusInfo()
+    @Published var config = EngineConfigInfo()
+    @Published var recentClips: [RecentClipItem] = []
+    @Published var dictRules: [DictRule] = []
+    @Published var dictPath: String = "~/.abra/vocab.local.toml"
+    @Published var memoryEntries: [MemoryEntry] = []
+    @Published var reviewItems: [ReviewItem] = []
+    @Published var selectedLibraryTab: LibraryTab = .dictionary
+
+    // Live HUD state
+    @Published var hudPhase: HudPhase = .hidden
+    @Published var hudLevels: [CGFloat] = [0.15, 0.15, 0.15, 0.15, 0.15]
+    @Published var toastMessage: String?
+
+    // Shell preferences (UserDefaults)
+    @Published var hotkey: Hotkey = .saved {
+        didSet {
+            UserDefaults.standard.set(hotkey.rawValue, forKey: "hotkey")
+            onHotkeyChanged?(hotkey)
+        }
+    }
+    @Published var hudEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "hud_enabled") as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(hudEnabled, forKey: "hud_enabled")
+            if !hudEnabled { onHudDisabled?() }
+        }
+    }
+    @Published var soundsEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "sounds_enabled") as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(soundsEnabled, forKey: "sounds_enabled") }
+    }
+    @Published var streamingEnabled: Bool = {
+        if ProcessInfo.processInfo.environment["ABRA_STREAMING"] == "0" { return false }
+        return UserDefaults.standard.object(forKey: "streaming_enabled") as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(streamingEnabled, forKey: "streaming_enabled") }
+    }
+    @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+
+    let appVersion: String = {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+    }()
+    let isDevBuild: Bool = {
+        ProcessInfo.processInfo.environment["ABRA_ENGINE_DIR"] != nil
+            || Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") == nil
+    }()
+
+    // Callbacks wired by AppDelegate
+    var onHotkeyChanged: ((Hotkey) -> Void)?
+    var onHudDisabled: (() -> Void)?
+    var onRefreshAll: (() -> Void)?
+    var onOpenLibrary: ((LibraryTab) -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onToggleLoginItem: ((Bool) -> Void)?
+    var onCorrectClip: ((Int, String, @escaping (String?) -> Void) -> Void)?
+    var onAddDictRule: ((String, String, @escaping (String?) -> Void) -> Void)?
+    var onRemoveDictRule: ((String, @escaping (String?) -> Void) -> Void)?
+    var onDeleteMemory: ((Int, @escaping (String?) -> Void) -> Void)?
+    var onReviewDecide: ((Int, String, String?, @escaping (String?) -> Void) -> Void)?
+    var onSaveConfig: (([String: Any], Bool, @escaping (String?) -> Void) -> Void)?
+    var onRollbackAdapter: ((@escaping (String?) -> Void) -> Void)?
+    var onRestartEngine: (() -> Void)?
+    var onQuit: (() -> Void)?
+
+    private var toastClearTask: DispatchWorkItem?
+
+    func showToast(_ msg: String) {
+        toastClearTask?.cancel()
+        toastMessage = msg
+        let item = DispatchWorkItem { [weak self] in self?.toastMessage = nil }
+        toastClearTask = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: item)
+    }
+
+    func pushLevel(_ rms: Float) {
+        // Map mic RMS (~0.004 quiet .. ~0.12 loud) onto [0.16, 1.0]
+        let clamped = min(max((Double(rms) - 0.003) / 0.085, 0.0), 1.0)
+        let norm = CGFloat(pow(clamped, 0.65))
+        let base = max(0.16, norm)
+        // Symmetrical 5-bar organic wave centered on bar index 2
+        let weights: [CGFloat] = [0.55, 0.85, 1.0, 0.82, 0.52]
+        let prev = hudLevels
+        hudLevels = (0..<5).map { i in
+            let jitter = CGFloat.random(in: -0.06...0.06) * max(0.15, norm)
+            let target = min(1.0, max(0.14, base * weights[i] + jitter))
+            return prev[i] * 0.35 + target * 0.65
+        }
+    }
+}
+
+// MARK: - engine client (stdio JSON protocol)
+
+private final class EngineTransport {
+    let generation: Int
+    let process: Process
+    let toEngine: Pipe
+    let fromEngine: Pipe
+    var buffer = Data()
+
+    init(generation: Int, process: Process, toEngine: Pipe, fromEngine: Pipe) {
+        self.generation = generation
+        self.process = process
+        self.toEngine = toEngine
+        self.fromEngine = fromEngine
+    }
+
+    func readLine() -> String? {
+        while true {
+            if let nl = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                return line
+            }
+            let chunk = fromEngine.fileHandleForReading.availableData
+            if chunk.isEmpty { return nil }
+            buffer.append(chunk)
+        }
+    }
+
+    func shutdown() {
+        try? toEngine.fileHandleForWriting.close()
+        if process.isRunning {
+            process.terminate()
+        }
+    }
+}
+
+final class EngineClient {
+    private let stateLock = NSLock()
+    private var transport: EngineTransport?
+    private var generation = 0
+    private var nextId = 0
+    private let queue = DispatchQueue(label: "abra.engine.io")
+    private var intentionalStop = false
+    private var restartAttempts = 0
+    private static let maxRestarts = 5
+
+    var onReady: ((String) -> Void)?
+    var onRestarting: (() -> Void)?
+    var onGaveUp: (() -> Void)?
+
+    private func findUv() -> (String, [String]) {
+        for c in ["/opt/homebrew/bin/uv", "/usr/local/bin/uv",
+                  NSHomeDirectory() + "/.local/bin/uv"]
+        where FileManager.default.isExecutableFile(atPath: c) {
+            return (c, [])
+        }
+        return ("/usr/bin/env", ["uv"])
+    }
+
+    func start() {
+        let old: EngineTransport?
+        let gen: Int
+        stateLock.lock()
+        intentionalStop = false
+        generation += 1
+        gen = generation
+        old = transport
+        transport = nil
+        stateLock.unlock()
+
+        old?.shutdown()
+
+        let toPipe = Pipe()
+        let fromPipe = Pipe()
+        let p = Process()
+        let (uv, prefix) = findUv()
+        p.currentDirectoryURL = repoRoot
+        p.executableURL = URL(fileURLWithPath: uv)
+        p.arguments = prefix + ["run", "abra-engine"]
+        p.standardInput = toPipe
+        p.standardOutput = fromPipe
+        p.standardError = shellLog
+
+        let fresh = EngineTransport(generation: gen, process: p, toEngine: toPipe, fromEngine: fromPipe)
+        p.terminationHandler = { [weak self] proc in
+            guard let self else { return }
+            self.stateLock.lock()
+            let isCurrent = self.generation == gen
+            let stopped = self.intentionalStop
+            if isCurrent {
+                self.transport = nil
+            }
+            guard isCurrent, !stopped else {
+                self.stateLock.unlock()
+                return
+            }
+            self.restartAttempts += 1
+            let attempts = self.restartAttempts
+            self.stateLock.unlock()
+
+            guard attempts <= Self.maxRestarts else {
+                slog("engine exited (status \(proc.terminationStatus)) — "
+                     + "giving up after \(Self.maxRestarts) consecutive failures")
+                DispatchQueue.main.async { self.onGaveUp?() }
+                return
+            }
+            let delay = min(pow(2.0, Double(attempts - 1)), 30)
+            slog("engine exited (status \(proc.terminationStatus)) — "
+                 + "restart \(attempts)/\(Self.maxRestarts) in \(Int(delay))s")
+            DispatchQueue.main.async { self.onRestarting?() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let stillGen = self.generation == gen && !self.intentionalStop
+                self.stateLock.unlock()
+                if stillGen { self.start() }
+            }
+        }
+
+        do { try p.run() } catch {
+            slog("engine failed to launch: \(error.localizedDescription)")
+            DispatchQueue.main.async { self.onRestarting?() }
+            return
+        }
+
+        stateLock.lock()
+        guard generation == gen else {
+            stateLock.unlock()
+            fresh.shutdown()
+            return
+        }
+        transport = fresh
+        stateLock.unlock()
+
+        slog("engine started (pid \(p.processIdentifier))")
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let line = fresh.readLine() {
+                let model = (try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+                    .flatMap { $0?["model"] as? String } ?? "?"
+                self.stateLock.lock()
+                let stillCurrent = self.generation == gen
+                if stillCurrent { self.restartAttempts = 0 }
+                self.stateLock.unlock()
+                if stillCurrent {
+                    DispatchQueue.main.async { self.onReady?(model) }
+                }
+            }
+        }
+    }
+
+    func restart() {
+        slog("engine: intentional restart requested")
+        let old: EngineTransport?
+        let gen: Int
+        stateLock.lock()
+        intentionalStop = true
+        restartAttempts = 0
+        generation += 1
+        gen = generation
+        old = transport
+        transport = nil
+        stateLock.unlock()
+
+        old?.shutdown()
+        DispatchQueue.main.async { self.onRestarting?() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillPending = self.generation == gen
+            self.stateLock.unlock()
+            if stillPending { self.start() }
+        }
+    }
+
+    func request(_ cmd: String, _ params: [String: Any] = [:]) -> [String: Any]? {
+        queue.sync { [self] in
+            stateLock.lock()
+            let active = transport
+            nextId += 1
+            let reqId = nextId
+            stateLock.unlock()
+
+            guard let active, active.process.isRunning else {
+                slog("\(cmd) skipped: engine not running")
+                return nil
+            }
+            // Keep correlation "id" and "cmd" immutable even if params has colliding keys.
+            var req: [String: Any] = params
+            req["id"] = reqId
+            req["cmd"] = cmd
+            let data = try! JSONSerialization.data(withJSONObject: req)
+            do {
+                try active.toEngine.fileHandleForWriting.write(contentsOf: data + Data("\n".utf8))
+            } catch {
+                slog("\(cmd): write to engine stdin failed: \(error.localizedDescription)")
+                return nil
+            }
+            while let line = active.readLine() {
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                else {
+                    slog("\(cmd): unparseable engine line: \(line.prefix(300))")
+                    return nil
+                }
+                if let respId = obj["id"] as? Int, respId != reqId {
+                    continue
+                }
+                return obj
+            }
+            slog("\(cmd): EOF from engine stdout")
+            return nil
+        }
+    }
+
+    func transcribe(wav: URL, started: Double, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
+        request("transcribe", [
+            "wav": wav.path,
+            "started": started,
+            "ended": ended,
+            "confirm_paste": confirmPaste,
+        ])
+    }
+
+    func pasteConfirmed(clipId: Int) -> [String: Any]? {
+        request("paste_confirmed", ["clip_id": clipId])
+    }
+
+    func streamStart(streamId: String, started: Double) -> [String: Any]? {
+        request("stream_start", ["stream_id": streamId, "started": started])
+    }
+
+    func streamChunk(streamId: String, samples: [Float]) -> [String: Any]? {
+        let b64 = samples.withUnsafeBytes { Data($0).base64EncodedString() }
+        return request("stream_chunk", [
+            "stream_id": streamId,
+            "pcm_b64": b64,
+            "format": "f32",
+        ])
+    }
+
+    func streamEnd(streamId: String, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
+        request("stream_end", [
+            "stream_id": streamId,
+            "ended": ended,
+            "confirm_paste": confirmPaste,
+        ])
+    }
+
+    func streamAbort(streamId: String) -> [String: Any]? {
+        request("stream_abort", ["stream_id": streamId])
+    }
+
+    func stop() {
+        let old: EngineTransport?
+        stateLock.lock()
+        intentionalStop = true
+        generation += 1
+        old = transport
+        transport = nil
+        stateLock.unlock()
+        old?.shutdown()
+    }
+}
+
+// MARK: - mic capture (one engine, session-long; armed flag gates it)
+
+final class AudioCapture {
+    static let sampleRate: Double = 16_000
+    static let wedgeTimeout: TimeInterval = 6
+
+    var onWedged: ((String) -> Void)?
+    var onUnavailable: ((String) -> Void)?
+
+    private let queue = DispatchQueue(label: "abra.audio")
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private var rebuildPending = false
+    private var rebuildFailures = 0
+    private var wedged = false
+    private let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                          sampleRate: sampleRate, channels: 1,
+                                          interleaved: false)!
+    private var samples: [Float] = []
+    private var streamedCount = 0
+    private var armed = false
+    private let lock = NSLock()
+
+    // Non-blocking RMS meter lock: the real-time audio tap uses trylock so it never
+    // blocks on the UI timer.
+    private var levelLock = os_unfair_lock_s()
+    private var latestRMS: Float = 0
+
+    func currentLevel() -> Float {
+        os_unfair_lock_lock(&levelLock)
+        let val = latestRMS
+        os_unfair_lock_unlock(&levelLock)
+        return val
+    }
+
+    private func trySetLevel(_ val: Float) {
+        if os_unfair_lock_trylock(&levelLock) {
+            latestRMS = val
+            os_unfair_lock_unlock(&levelLock)
+        }
+    }
+
+    private func clearLevel() {
+        os_unfair_lock_lock(&levelLock)
+        latestRMS = 0
+        os_unfair_lock_unlock(&levelLock)
+    }
+
+    func start(completion: @escaping (Error?) -> Void) {
+        run("startup") { [self] in
+            do {
+                try build()
+                try engine?.start()
+                engine?.pause()
+                watchDefaultInput()
+                DispatchQueue.main.async { completion(nil) }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    func arm(started: @escaping (Bool) -> Void) {
+        clearLevel()
+        run("start") { [self] in
+            lock.lock(); samples = []; streamedCount = 0; armed = true; lock.unlock()
+            let ok = (try? engine?.start()) != nil
+            if !ok { slog("audio: engine failed to start for capture") }
+            DispatchQueue.main.async { started(ok) }
+        }
+    }
+
+    func drainNewSamples() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        guard armed, samples.count > streamedCount else { return [] }
+        let chunk = Array(samples[streamedCount..<samples.count])
+        streamedCount = samples.count
+        return chunk
+    }
+
+    func cancelCapture() {
+        clearLevel()
+        run("pause") { [self] in
+            engine?.pause()
+            lock.lock(); armed = false; samples = []; streamedCount = 0; lock.unlock()
+        }
+    }
+
+    func disarm(minSeconds: Double, completion: @escaping ([Float], [Float], Bool) -> Void) {
+        clearLevel()
+        run("pause") { [self] in
+            engine?.pause()
+            lock.lock()
+            armed = false
+            let all = samples
+            let rem = streamedCount < samples.count ? Array(samples[streamedCount..<samples.count]) : []
+            samples = []
+            streamedCount = 0
+            lock.unlock()
+            let tooShort = Double(all.count) / AudioCapture.sampleRate < minSeconds
+            DispatchQueue.main.async { completion(rem, all, tooShort) }
+        }
+    }
+
+    func writeWavToTemp(_ captured: [Float], minSeconds: Double) -> URL? {
+        writeWav(captured, minSeconds: minSeconds)
+    }
+
+    private func build() throws {
+        let fresh = AVAudioEngine()
+        let input = fresh.inputNode
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0,
+              let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+            throw NSError(domain: "abra", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "no usable input device"])
+        }
+        let outFormat = outFormat
+        input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { [self] buf, _ in
+            lock.lock(); let isArmed = armed; lock.unlock()
+            guard isArmed else { return }
+            let ratio = AudioCapture.sampleRate / inFormat.sampleRate
+            let capacity = AVAudioFrameCount(Double(buf.frameLength) * ratio + 32)
+            guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity)
+            else { return }
+            var fed = false
+            var err: NSError?
+            converter.convert(to: out, error: &err) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true; status.pointee = .haveData; return buf
+            }
+            guard let data = out.floatChannelData, out.frameLength > 0 else { return }
+            let count = Int(out.frameLength)
+            let ptr = UnsafeBufferPointer(start: data[0], count: count)
+            var sumSq: Float = 0
+            for v in ptr { sumSq += v * v }
+            trySetLevel(sqrt(sumSq / Float(count)))
+
+            lock.lock()
+            if armed {
+                samples.append(contentsOf: ptr)
+            }
+            lock.unlock()
+        }
+        fresh.prepare()
+
+        if let old = engine {
+            if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+            old.inputNode.removeTap(onBus: 0)
+            old.stop()
+        }
+        engine = fresh
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: fresh, queue: nil
+        ) { [weak self, weak fresh] _ in
+            self?.queue.async {
+                guard let self, let fresh, self.engine === fresh else { return }
+                self.scheduleRebuild("engine configuration changed")
+            }
+        }
+    }
+
+    private func watchDefaultInput() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &addr, queue
+        ) { [weak self] _, _ in
+            self?.scheduleRebuild("default input device changed")
+        }
+    }
+
+    private func scheduleRebuild(_ reason: String, delay: TimeInterval = 0.3) {
+        guard !rebuildPending else { return }
+        rebuildPending = true
+        queue.asyncAfter(deadline: .now() + delay) { [self] in
+            rebuildPending = false
+            run("rebuild") { [self] in
+                slog("audio: \(reason) — rebuilding capture engine")
+                do {
+                    try build()
+                    lock.lock(); let recording = armed; lock.unlock()
+                    if recording { try engine?.start() }
+                    rebuildFailures = 0
+                } catch {
+                    rebuildFailures += 1
+                    guard rebuildFailures <= 5 else {
+                        slog("audio: rebuild failed: \(error.localizedDescription) — "
+                             + "giving up until the next device change")
+                        rebuildFailures = 0
+                        DispatchQueue.main.async { [self] in
+                            onUnavailable?("mic unavailable after device change — see ~/Library/Logs/abra-shell.log")
+                        }
+                        return
+                    }
+                    let retry = pow(2.0, Double(rebuildFailures - 1))
+                    slog("audio: rebuild failed: \(error.localizedDescription) — "
+                         + "retry \(rebuildFailures)/5 in \(Int(retry))s")
+                    scheduleRebuild("retry after failed rebuild", delay: retry)
+                }
+            }
+        }
+    }
+
+    private func run(_ what: String, _ op: @escaping () -> Void) {
+        queue.async { [self] in
+            let group = DispatchGroup()
+            group.enter()
+            let began = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.wedgeTimeout) { [self] in
+                guard group.wait(timeout: .now()) == .timedOut, !wedged else { return }
+                wedged = true
+                onWedged?(what)
+            }
+            op()
+            group.leave()
+            let took = Date().timeIntervalSince(began)
+            if took >= Self.wedgeTimeout {
+                DispatchQueue.main.async { [self] in
+                    slog("audio: \(what) returned after \(Int(took))s")
+                    wedged = false
+                }
+            }
+        }
+    }
+
+    private func writeWav(_ captured: [Float], minSeconds: Double) -> URL? {
+        guard Double(captured.count) / AudioCapture.sampleRate >= minSeconds else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("abra-\(UUID().uuidString).wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: AudioCapture.sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+        ]
+        guard let file = try? AVAudioFile(forWriting: url, settings: settings),
+              let buf = AVAudioPCMBuffer(pcmFormat: outFormat,
+                                         frameCapacity: AVAudioFrameCount(captured.count))
+        else { return nil }
+        buf.frameLength = AVAudioFrameCount(captured.count)
+        captured.withUnsafeBufferPointer { src in
+            buf.floatChannelData![0].update(from: src.baseAddress!, count: captured.count)
+        }
+        try? file.write(from: buf)
+        return url
+    }
+}
+
+// MARK: - paste injection
+
+func pasteAtCursor(_ text: String) {
+    let pb = NSPasteboard.general
+    let old = pb.string(forType: .string)
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+
+    let src = CGEventSource(stateID: .hidSystemState)
+    let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
+    let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
+    vDown?.flags = .maskCommand
+    vUp?.flags = .maskCommand
+    vDown?.post(tap: .cghidEventTap)
+    vUp?.post(tap: .cghidEventTap)
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        if let old {
+            pb.clearContents()
+            pb.setString(old, forType: .string)
+        }
+    }
+}
+
+// MARK: - global hotkey via CGEventTap
+
+enum Hotkey: String, CaseIterable, Identifiable {
+    case fn = "Fn"
+    case rightOption = "Right Option (⌥)"
+    case rightCommand = "Right Command (⌘)"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .fn: return "Fn"
+        case .rightOption: return "Right ⌥"
+        case .rightCommand: return "Right ⌘"
+        }
+    }
+
+    var keyCode: Int64 {
+        switch self {
+        case .fn: return 63
+        case .rightOption: return 61
+        case .rightCommand: return 54
+        }
+    }
+
+    var flag: CGEventFlags {
+        switch self {
+        case .fn: return .maskSecondaryFn
+        case .rightOption: return .maskAlternate
+        case .rightCommand: return .maskCommand
+        }
+    }
+
+    static var saved: Hotkey {
+        Hotkey(rawValue: UserDefaults.standard.string(forKey: "hotkey") ?? "") ?? .fn
+    }
+}
+
+final class HotkeyTap {
+    var hotkey: Hotkey = .saved
+    var onPress: (() -> Void)?
+    var onRelease: (() -> Void)?
+    var onCombo: (() -> Void)?
+    private var tap: CFMachPort?
+    private var holding = false
+
+    func start() -> Bool {
+        let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue)
+            | (1 << CGEventType.keyDown.rawValue)
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            let me = Unmanaged<HotkeyTap>.fromOpaque(refcon!).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let tap = me.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+                return Unmanaged.passUnretained(event)
+            }
+            if type == .keyDown {
+                if me.holding {
+                    me.holding = false
+                    DispatchQueue.main.async { me.onCombo?() }
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if keyCode == me.hotkey.keyCode {
+                let pressed = event.flags.contains(me.hotkey.flag)
+                if pressed && !me.holding {
+                    me.holding = true
+                    DispatchQueue.main.async { me.onPress?() }
+                } else if !pressed && me.holding {
+                    me.holding = false
+                    DispatchQueue.main.async { me.onRelease?() }
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                place: .headInsertEventTap,
+                                options: .listenOnly,
+                                eventsOfInterest: mask,
+                                callback: callback,
+                                userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap else { return false }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
+}
+
+// MARK: - status tooltip
+
+final class StatusTooltip: NSObject {
+    private weak var button: NSStatusBarButton?
+    private var latest = ""
+
+    init(_ button: NSStatusBarButton) {
+        self.button = button
+        super.init()
+        button.addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self, userInfo: nil))
+    }
+
+    func set(_ text: String) {
+        latest = text
+        apply()
+    }
+
+    @objc(mouseEntered:) func mouseEntered(_ event: NSEvent) { apply() }
+    @objc(mouseExited:) func mouseExited(_ event: NSEvent) {}
+
+    private var pointerInside: Bool {
+        guard let button, let window = button.window, window.isVisible else { return false }
+        let inWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        return button.visibleRect.contains(button.convert(inWindow, from: nil))
+    }
+
+    private func apply() {
+        guard let button else { return }
+        let want: String? = pointerInside ? latest : nil
+        if button.toolTip != want { button.toolTip = want }
+    }
+}

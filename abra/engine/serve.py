@@ -52,7 +52,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from .config import AbraConfig, load_config
+from .config import AbraConfig, load_config, sanitized_config_dict, save_config_updates
 from .core import DEFAULT_CLIPS_DIR, Engine
 from .store import resolve_clips_dir
 from .stream import StreamSession
@@ -64,6 +64,7 @@ def handle_request(
     req: dict,
     *,
     streams: dict[str, StreamSession] | None = None,
+    config_path: Path | None = None,
 ) -> dict:
     """Process one parsed protocol request and return the response dict."""
     rid = req.get("id")
@@ -72,6 +73,134 @@ def handle_request(
         return {"id": rid, "ok": True, "model": engine.model_id}
     if cmd == "status":
         return {"id": rid, "ok": True, **engine.status_dict()}
+    if cmd == "recent_clips":
+        limit = int(req.get("limit", 10))
+        clips = engine.store.list_recent(limit=limit) if engine.store else []
+        return {"id": rid, "ok": True, "clips": clips}
+    if cmd == "correct_clip":
+        if engine.store is None:
+            raise ValueError("clip store is disabled")
+        cid = int(req["clip_id"])
+        corrected_text = str(req.get("corrected_text") or "").strip()
+        if not corrected_text:
+            raise ValueError("corrected_text must be non-empty")
+        row = engine.store.get_clip(cid)
+        if row is None:
+            raise ValueError(f"clip #{cid} not found")
+        # Idempotent retry: identical correction does not double-count memory.
+        if row.corrected is not None and row.corrected.strip() == corrected_text:
+            return {
+                "id": rid,
+                "ok": True,
+                "clip_id": cid,
+                "learned": [],
+                "memory_count": engine.memory.count() if engine.memory is not None else 0,
+            }
+        before = row.final_text or row.raw_text
+        prior_corrected = (row.corrected or "").strip()
+        engine.store.override_user_edit(cid, corrected_text)
+        learned: list[dict] = []
+        if engine.memory is not None:
+            from .memory import extract_diff_pairs
+            hint = Path(row.temple_project).name if row.temple_project else ""
+            if prior_corrected:
+                for old_h, old_c in extract_diff_pairs(before, prior_corrected):
+                    engine.memory.unrecord(old_h, old_c, context_hint=hint)
+            pairs = engine.memory.record_diff(before, corrected_text, context_hint=hint, source="user_edit")
+            learned = [{"heard": h, "corrected": c} for h, c in pairs]
+        return {
+            "id": rid,
+            "ok": True,
+            "clip_id": cid,
+            "learned": learned,
+            "memory_count": engine.memory.count() if engine.memory is not None else 0,
+        }
+    if cmd == "memory_list":
+        entries = [c.to_dict() for c in engine.memory.list_all()] if engine.memory is not None else []
+        return {"id": rid, "ok": True, "entries": entries}
+    if cmd == "memory_delete":
+        if engine.memory is None:
+            raise ValueError("correction memory is disabled")
+        mid = int(req["correction_id"])
+        deleted = engine.memory.remove(mid)
+        entries = [c.to_dict() for c in engine.memory.list_all()]
+        return {"id": rid, "ok": True, "deleted": deleted, "entries": entries}
+    if cmd == "review_list":
+        from ..cli.review import format_inline_diff
+        limit = int(req.get("limit", 25))
+        rows = engine.store.list_flagged(limit=limit) if engine.store else []
+        items = [
+            {
+                "clip_id": r.id,
+                "file": r.file,
+                "started_at": r.started_at,
+                "duration_s": round(r.duration_s, 2),
+                "final_text": r.final_text,
+                "teacher_text": r.teacher_text or "",
+                "teacher_model": r.teacher_model or "",
+                "project": Path(r.temple_project).name if r.temple_project else "",
+                "diff": format_inline_diff(r.final_text, r.teacher_text or ""),
+            }
+            for r in rows
+        ]
+        return {"id": rid, "ok": True, "items": items}
+    if cmd == "review_decide":
+        from ..cli.review import apply_review_decision
+        if engine.store is None:
+            raise ValueError("clip store is disabled")
+        cid = int(req["clip_id"])
+        decision = str(req.get("decision") or "").strip().lower()
+        custom = req.get("corrected_text")
+        row = engine.store.get_clip(cid)
+        if row is None:
+            raise ValueError(f"clip #{cid} not found")
+        if row.status != "flagged":
+            raise ValueError(f"clip #{cid} is not flagged (status={row.status})")
+        pairs = apply_review_decision(
+            engine.store,
+            engine.memory,
+            row,
+            decision=decision,
+            custom_text=str(custom) if custom is not None else None,
+        )
+        remaining = len(engine.store.list_flagged(limit=100))
+        return {
+            "id": rid,
+            "ok": True,
+            "clip_id": cid,
+            "decision": decision,
+            "learned": [{"heard": h, "corrected": c} for h, c in pairs],
+            "remaining_flagged": remaining,
+            "memory_count": engine.memory.count() if engine.memory is not None else 0,
+        }
+    if cmd == "config_get":
+        fresh_cfg = load_config(config_path)
+        return {
+            "id": rid,
+            "ok": True,
+            "config": sanitized_config_dict(fresh_cfg, config_path=config_path),
+        }
+    if cmd == "config_set":
+        updates = req.get("updates")
+        if not isinstance(updates, dict) or not updates:
+            raise ValueError("config_set requires a non-empty updates object")
+        saved_path = save_config_updates(updates, path=config_path)
+        fresh_cfg = load_config(saved_path)
+        return {
+            "id": rid,
+            "ok": True,
+            "saved": True,
+            "restart_required": True,
+            "config": sanitized_config_dict(fresh_cfg, config_path=saved_path),
+        }
+    if cmd == "adapter_rollback":
+        from .lora import rollback_adapter
+        target = rollback_adapter()
+        return {
+            "id": rid,
+            "ok": True,
+            "active_adapter": str(target) if target else "",
+        }
     if cmd == "paste_confirmed":
         clip_id = req.get("clip_id")
         armed = bool(engine.confirm_paste(int(clip_id))) if clip_id is not None else False
@@ -247,7 +376,7 @@ def main() -> None:
         req = None
         try:
             req = json.loads(line)
-            resp = handle_request(engine, req, streams=streams)
+            resp = handle_request(engine, req, streams=streams, config_path=args.config)
         except json.JSONDecodeError as e:
             resp = {"id": None, "ok": False, "error": f"bad request line: {e}"}
         except ValueError as e:

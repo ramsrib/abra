@@ -11,12 +11,16 @@ Design rules:
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
+import re
 import sys
 import tomllib
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 ABRA_HOME = Path(os.environ.get("ABRA_HOME", Path.home() / ".abra")).expanduser()
 DEFAULT_CONFIG_PATH = Path(
@@ -267,3 +271,249 @@ def load_config(path: Path | None = None) -> AbraConfig:
         cfg = cfg.as_minimal()
 
     return cfg
+
+
+def _toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key)
+
+
+def _toml_value(val) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(x) for x in val) + "]"
+    # json.dumps escapes backslash, double quotes, and all ASCII control characters (\u0000-\u001f)
+    return json.dumps(str(val), ensure_ascii=False)
+
+
+def _dump_toml_table(prefix: str, tbl: dict, out: list[str]) -> None:
+    scalars = [(k, v) for k, v in tbl.items() if not isinstance(v, dict) and v is not None]
+    subtables = [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
+    if prefix:
+        out.append(f"[{prefix}]")
+    for k, v in scalars:
+        out.append(f"{_toml_key(k)} = {_toml_value(v)}")
+    if scalars and subtables:
+        out.append("")
+    for idx, (sk, sv) in enumerate(subtables):
+        sub_prefix = f"{prefix}.{_toml_key(sk)}" if prefix else _toml_key(sk)
+        if out and out[-1] != "":
+            out.append("")
+        _dump_toml_table(sub_prefix, sv, out)
+        if idx < len(subtables) - 1 and out and out[-1] != "":
+            out.append("")
+
+
+def _dump_toml(data: dict) -> str:
+    """Serialize a TOML config dict cleanly (supports nested tables, validates with tomllib)."""
+    lines: list[str] = []
+    _dump_toml_table("", data, lines)
+    text = "\n".join(lines).rstrip() + "\n"
+    # Validate round-trip parse before touching disk.
+    tomllib.loads(text)
+    return text
+
+
+def _read_raw_toml(path: Path, *, strict: bool = False) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        if strict:
+            raise ValueError(f"cannot read existing config {path}: {e}") from e
+        return {}
+
+
+def _redact_url(raw_url: str) -> str:
+    """Strip embedded userinfo, query params, and fragments from a URL before returning to UI."""
+    u = (raw_url or "").strip()
+    if not u:
+        return ""
+    try:
+        p = urlparse(u)
+        if not p.scheme or not p.hostname:
+            return ""
+        host = p.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{p.port}" if p.port else host
+        return urlunparse((p.scheme, netloc, p.path or "", "", "", ""))
+    except ValueError:
+        return ""
+
+
+_ALLOWED_CONFIG_UPDATES: dict[str, tuple[str, str, type]] = {
+    "minimal": ("", "minimal", bool),
+    "stt_backend": ("stt", "backend", str),
+    "stt_model": ("stt", "model", str),
+    "stt_adapter": ("stt", "adapter", str),
+    "stt_keep_warm": ("stt", "keep_warm", bool),
+    "repair_enabled": ("repair", "enabled", bool),
+    "repair_provider": ("repair", "provider", str),
+    "repair_model": ("repair", "model", str),
+    "repair_api_key": ("repair", "api_key", str),
+    "repair_base_url": ("repair", "base_url", str),
+    "repair_fallback_provider": ("repair", "fallback_provider", str),
+    "repair_fallback_model": ("repair", "fallback_model", str),
+    "repair_fallback_api_key": ("repair", "fallback_api_key", str),
+    "context_enabled": ("context", "enabled", bool),
+    "include_screen_lines": ("context", "include_screen_lines", bool),
+    "memory_enabled": ("memory", "enabled", bool),
+    "edit_watcher_enabled": ("learning", "edit_watcher", bool),
+}
+
+
+def save_config_updates(updates: dict, path: Path | None = None) -> Path:
+    """Merge validated snake_case UI updates into `~/.abra/config.toml` atomically (0600, locked)."""
+    cfg_path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg_path.parent.name == ".abra":
+        try:
+            os.chmod(cfg_path.parent, 0o700)
+        except OSError:
+            pass
+
+    lock_path = cfg_path.parent / f".{cfg_path.name}.lock"
+    with lock_path.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = _read_raw_toml(cfg_path, strict=True)
+            old_rep = raw.get("repair") if isinstance(raw.get("repair"), dict) else {}
+            old_provider = str(old_rep.get("provider", ""))
+            old_base_url = str(old_rep.get("base_url", ""))
+            old_fb_provider = str(old_rep.get("fallback_provider", ""))
+
+            for key, val in updates.items():
+                spec = _ALLOWED_CONFIG_UPDATES.get(key)
+                if spec is None:
+                    raise ValueError(f"unsupported config key: {key!r}")
+                section, field_name, expected_type = spec
+                if expected_type is bool:
+                    coerced = bool(val)
+                elif expected_type is str:
+                    coerced = str(val).strip()
+                else:
+                    coerced = expected_type(val)
+
+                if not section:
+                    raw[field_name] = coerced
+                else:
+                    sec_dict = raw.setdefault(section, {})
+                    if not isinstance(sec_dict, dict):
+                        sec_dict = {}
+                        raw[section] = sec_dict
+                    sec_dict[field_name] = coerced
+
+            # Security invariant: changing provider or base_url MUST NOT forward an old
+            # inline API key to the newly selected provider/endpoint.
+            rep = raw.get("repair")
+            if isinstance(rep, dict):
+                provider_changed = "repair_provider" in updates and str(rep.get("provider", "")) != old_provider
+                url_changed = "repair_base_url" in updates and str(rep.get("base_url", "")) != old_base_url
+                if (provider_changed or url_changed) and "repair_api_key" not in updates:
+                    rep.pop("api_key", None)
+                fb_changed = (
+                    "repair_fallback_provider" in updates
+                    and str(rep.get("fallback_provider", "")) != old_fb_provider
+                )
+                if fb_changed and "repair_fallback_api_key" not in updates:
+                    rep.pop("fallback_api_key", None)
+
+            # When switching stt_backend without explicitly specifying stt_model, pick the
+            # matching default model so switching Cohere <-> Parakeet works in one click.
+            if "stt_backend" in updates and "stt_model" not in updates:
+                raw.setdefault("stt", {})["model"] = _default_model_for_backend(str(updates["stt_backend"]))
+
+            text = _dump_toml(raw)
+            tmp = cfg_path.parent / f".{cfg_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, cfg_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    return cfg_path
+
+
+def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -> dict:
+    """Return secret-free snake_case persisted config snapshot for Settings UI.
+
+    Reads persisted TOML flags (not `as_minimal()`-masked effective values) so
+    toggling Minimal mode off never overwrites the user's saved feature settings.
+    """
+    cfg_path = (config_path or DEFAULT_CONFIG_PATH).expanduser()
+    raw = _read_raw_toml(cfg_path)
+    s = raw.get("stt") if isinstance(raw.get("stt"), dict) else {}
+    r = raw.get("repair") if isinstance(raw.get("repair"), dict) else {}
+    c = raw.get("context") if isinstance(raw.get("context"), dict) else {}
+    m = raw.get("memory") if isinstance(raw.get("memory"), dict) else {}
+    ln = raw.get("learning") if isinstance(raw.get("learning"), dict) else {}
+
+    stt_backend = str(s.get("backend", cfg.stt.backend))
+    stt_model = str(s.get("model", _default_model_for_backend(stt_backend)))
+    stt_adapter = str(s.get("adapter", cfg.stt.adapter))
+    stt_keep_warm = bool(s.get("keep_warm", True))
+
+    rep_enabled = bool(r.get("enabled", True))
+    rep_provider = str(r.get("provider", "gemini"))
+    default_rep_model = DEFAULT_GROQ_REPAIR_MODEL if rep_provider == "groq" else DEFAULT_REPAIR_MODEL
+    rep_model = str(r.get("model", default_rep_model))
+    rep_base_url = str(r.get("base_url", ""))
+    rep_api_key = str(r.get("api_key", ""))
+    rep_fb_provider = str(r.get("fallback_provider", ""))
+    rep_fb_model = str(r.get("fallback_model", ""))
+    rep_fb_key = str(r.get("fallback_api_key", ""))
+    rep_fb_url = str(r.get("fallback_base_url", ""))
+
+    adapters_dir = ABRA_HOME / "adapters"
+    active_link = adapters_dir / "active"
+    prev_link = adapters_dir / "previous"
+    active_name = ""
+    if active_link.exists():
+        try:
+            active_name = active_link.resolve().name
+        except OSError:
+            active_name = active_link.name
+
+    has_repair_key = bool(resolve_api_key(rep_provider, rep_api_key, base_url=rep_base_url))
+    has_fallback_key = bool(
+        rep_fb_provider and resolve_api_key(rep_fb_provider, rep_fb_key, base_url=rep_fb_url)
+    )
+    return {
+        "config_path": str(cfg_path),
+        "minimal": bool(raw.get("minimal", False)),
+        "stt_backend": stt_backend,
+        "stt_model": stt_model,
+        "stt_adapter": stt_adapter,
+        "stt_keep_warm": stt_keep_warm,
+        "repair_enabled": rep_enabled,
+        "repair_provider": rep_provider,
+        "repair_model": rep_model,
+        "repair_base_url": _redact_url(rep_base_url),
+        "repair_fallback_provider": rep_fb_provider,
+        "repair_fallback_model": rep_fb_model,
+        "has_repair_api_key": has_repair_key,
+        "has_fallback_api_key": has_fallback_key,
+        "context_enabled": bool(c.get("enabled", True)),
+        "include_screen_lines": bool(c.get("include_screen_lines", False)),
+        "memory_enabled": bool(m.get("enabled", True)),
+        "edit_watcher_enabled": bool(ln.get("edit_watcher", True)),
+        "active_adapter_exists": active_link.exists(),
+        "active_adapter_name": active_name,
+        "previous_adapter_exists": prev_link.exists(),
+    }
