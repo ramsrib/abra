@@ -325,11 +325,19 @@ class Engine:
             return False
         # Re-verify target context at paste time so focus changes during inference
         # never attach a watch to a different Temple tab or host.
-        live_ctx = (
-            self._capture_context()
-            if not isinstance(self.context_provider, NullContextProvider)
-            else orig_ctx
-        )
+        # Identity only: the screen, git files and transcript turns would be
+        # read and thrown away.
+        probe = getattr(self.context_provider, "focused_session", None)
+        if isinstance(self.context_provider, NullContextProvider):
+            live_ctx = orig_ctx
+        elif callable(probe):
+            try:
+                live_ctx = probe()
+            except Exception as e:
+                _log(f"context: ignored error — {e}")
+                live_ctx = None
+        else:
+            live_ctx = self._capture_context()
         if live_ctx is None:
             return False
         if live_ctx.session_id != orig_ctx.session_id or live_ctx.host != orig_ctx.host:

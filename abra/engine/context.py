@@ -21,7 +21,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from .config import ContextConfig, DEFAULT_TEMPLE_SOCKET
 
-TEMPLE_PROTOCOL_VERSION = 4
+TEMPLE_PROTOCOL_VERSION = 5
 _SOCKET_TIMEOUT_S = 0.15
 _GIT_CACHE_TTL_S = 15.0
 _TAIL_BYTES = 32_768
@@ -91,8 +91,13 @@ class ContextSnapshot:
         header = " | ".join(parts)
         blocks: list[str] = [header] if header else []
         if self.screen_lines:
+            # The screen gets what the header leaves, and keeps its end: the
+            # newest lines, nearest the cursor, are the ones worth having.
+            label = "Visible terminal screen:\n"
+            room = max_chars - (len(header) + 1 if header else 0) - len(label)
             lines = "\n".join(self.screen_lines[-12:])
-            blocks.append(f"Visible terminal screen:\n{lines}")
+            if room > 0:
+                blocks.append(label + lines[-room:])
         elif self.recent_turns:
             turns_block = "\n".join(f"- {t}" for t in self.recent_turns[-3:])
             blocks.append(f"Recent session context:\n{turns_block}")
@@ -332,14 +337,14 @@ class TempleContextProvider:
         self._frontmost_checker = frontmost_checker
         self._git_cache: dict[str, tuple[float, list[str]]] = {}
 
-    def _send_control(self, payload: dict) -> dict | None:
+    def _send_control(self, payload: dict, version: int = TEMPLE_PROTOCOL_VERSION) -> dict | None:
         if not self._socket_path.exists():
             return None
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(_SOCKET_TIMEOUT_S)
         try:
             sock.connect(str(self._socket_path))
-            req = json.dumps({"version": TEMPLE_PROTOCOL_VERSION, **payload}) + "\n"
+            req = json.dumps({"version": version, **payload}) + "\n"
             sock.sendall(req.encode("utf-8"))
             chunks: list[bytes] = []
             while True:
@@ -362,30 +367,51 @@ class TempleContextProvider:
         except json.JSONDecodeError:
             return None
 
-    def _query_focused_context(self) -> tuple[dict | None, list[str], str]:
-        """Try `sessions.context` first (returns verified transcript + optional
-        viewport lines when `include_screen_lines` is enabled); fall back to
-        `sessions.ls` when running against an older Temple build."""
-        max_lines = 25 if self._include_screen_lines else 0
-        resp = self._send_control({"command": "sessions.context", "max_lines": max_lines})
-        if isinstance(resp, dict) and isinstance(resp.get("context"), dict):
-            ctx = resp["context"]
-            sess = ctx.get("session") if isinstance(ctx.get("session"), dict) else None
-            lines = (
-                [str(x) for x in (ctx.get("screen_lines") or []) if str(x).strip()]
-                if self._include_screen_lines
-                else []
-            )
-            tx = str(ctx.get("transcript") or "")
-            if sess is not None:
-                return sess, lines, tx
+    def _query_focused_context(self, screen: bool) -> tuple[dict | None, list[str], str]:
+        """Ask Temple for the session whose terminal has the keyboard
+        (`sessions.focused`), with the lines it shows when `screen`. Temple
+        answers `not_found` while a field, a sheet or an overlay has the
+        keyboard: then there is no session to use. Only a Temple that does
+        not know the command (`invalid`: older, or another protocol version)
+        is asked for its session list instead."""
+        resp = self._send_control({"command": "sessions.focused", "screen": screen})
+        if not isinstance(resp, dict):
+            return None, [], ""
+        sess = resp.get("session")
+        if isinstance(sess, dict):
+            lines = [str(x) for x in (resp.get("screen_lines") or []) if str(x).strip()] if screen else []
+            return sess, lines, str(sess.get("transcript") or "")
+        err = resp.get("error")
+        if not (isinstance(err, dict) and err.get("code") == "invalid"):
+            return None, [], ""
 
-        resp = self._send_control({"command": "sessions.ls"})
+        version = resp.get("version")
+        resp = self._send_control(
+            {"command": "sessions.ls"},
+            version=version if isinstance(version, int) else TEMPLE_PROTOCOL_VERSION,
+        )
         if isinstance(resp, dict):
             for sess in resp.get("sessions", []) or []:
                 if isinstance(sess, dict) and sess.get("focused"):
                     return sess, [], ""
         return None, [], ""
+
+    def focused_session(self) -> ContextSnapshot | None:
+        """Only which session has the keyboard: no screen, files or turns.
+        Enough to check, after a paste, that it went where it was meant to."""
+        if not self._socket_path.exists() or not self._frontmost_checker():
+            return None
+        sess, _, _ = self._query_focused_context(screen=False)
+        if not sess:
+            return None
+        return ContextSnapshot(
+            source="temple",
+            session_id=str(sess.get("id") or ""),
+            cli=str(sess.get("cli") or ""),
+            host=str(sess.get("host") or ""),
+            project=str(sess.get("project") or ""),
+            title=str(sess.get("title") or ""),
+        )
 
     def _recent_git_files(self, project_dir: str) -> list[str]:
         if not project_dir or not os.path.isdir(project_dir):
@@ -416,7 +442,7 @@ class TempleContextProvider:
             return None
         if not self._frontmost_checker():
             return None
-        sess, screen_lines, temple_tx = self._query_focused_context()
+        sess, screen_lines, temple_tx = self._query_focused_context(screen=self._include_screen_lines)
         if not sess:
             return None
 

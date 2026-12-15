@@ -47,8 +47,8 @@ timeout_ms = 1500
 enabled = true
 include_git_files = true
 include_recent_turns = true
-# Opt-in: read visible terminal viewport lines from Temple (local + SSH tabs)
-# for live repair only (never stored in clips.db):
+# Opt-in: read the lines Temple's focused terminal shows (local + SSH tabs)
+# for live repair only (never stored in clips.db); the prompt keeps the newest:
 include_screen_lines = false
 max_context_chars = 1200
 

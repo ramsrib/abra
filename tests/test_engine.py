@@ -267,7 +267,9 @@ class ContextAndEditWatcherTests(unittest.TestCase):
             )
 
             # Spin up a tiny mock Temple control socket (simulating an older Temple
-            # that does not implement sessions.context and falls back to sessions.ls).
+            # on protocol 4 that refuses sessions.focused, so abra asks for its
+            # session list in the version it speaks).
+            seen_legacy: list[dict] = []
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
             srv.listen(4)
@@ -276,10 +278,12 @@ class ContextAndEditWatcherTests(unittest.TestCase):
                 for _ in range(2):
                     conn, _ = srv.accept()
                     req = json.loads(conn.recv(4096).decode().strip())
-                    if req.get("command") == "sessions.context":
-                        resp = {"version": 4, "error": {"code": "invalid", "message": "unknown command"}}
+                    seen_legacy.append(req)
+                    if req.get("command") == "sessions.focused":
+                        resp = {"version": 4, "error": {"code": "invalid", "message": "This temple command speaks protocol 5 and Temple speaks 4."}}
                     else:
                         resp = {
+                            "version": 4,
                             "sessions": [
                                 {"id": "other", "focused": False, "cli": "claude", "project": str(tmp_path), "title": "other", "host": ""},
                                 {"id": "sess-1", "focused": True, "cli": "claude", "project": str(tmp_path), "title": "abra work", "host": ""},
@@ -301,6 +305,8 @@ class ContextAndEditWatcherTests(unittest.TestCase):
                 snap = prov.capture()
 
             t.join(timeout=2)
+            self.assertEqual([r["command"] for r in seen_legacy], ["sessions.focused", "sessions.ls"])
+            self.assertEqual(seen_legacy[1]["version"], 4)
             self.assertIsNotNone(snap)
             self.assertEqual(snap.session_id, "sess-1")
             self.assertEqual(snap.title, "abra work")
@@ -725,33 +731,40 @@ class Milestone3AndStreamingTests(unittest.TestCase):
                 # 2) Remote SSH tab (host != "") still returns viewport screen_lines
                 responses = [
                     {
-                        "version": 4,
-                        "context": {
-                            "session": {
-                                "id": "local-1",
-                                "focused": True,
-                                "cli": "claude",
-                                "project": str(tmp_path),
-                                "title": "refactor engine",
-                                "host": "",
-                            },
-                            "screen_lines": ["$ pytest tests/", "16 passed in 0.04s"],
+                        "version": 5,
+                        "session": {
+                            "id": "local-1",
+                            "focused": True,
+                            "cli": "claude",
+                            "project": str(tmp_path),
+                            "title": "refactor engine",
+                            "host": "",
+                            "state": "running",
                             "transcript": str(tx_path),
                         },
+                        "screen_lines": ["$ pytest tests/", "16 passed in 0.04s"],
                     },
                     {
-                        "version": 4,
-                        "context": {
-                            "session": {
-                                "id": "remote-1",
-                                "focused": True,
-                                "cli": "codex",
-                                "project": "/srv/app",
-                                "title": "remote deploy",
-                                "host": "build-box",
-                            },
-                            "screen_lines": ["kubectl get pods", "api-7f8d Running"],
+                        "version": 5,
+                        "session": {
+                            "id": "remote-1",
+                            "focused": True,
+                            "cli": "codex",
+                            "project": "/srv/app",
+                            "title": "remote deploy",
+                            "host": "build-box",
+                            "state": "running",
                         },
+                        "screen_lines": ["kubectl get pods", "api-7f8d Running"],
+                    },
+                    # A field or an overlay has the keyboard: no session, and
+                    # no second request for the session list.
+                    {"version": 5, "error": {"code": "not_found", "message": "No session's terminal has the keyboard."}},
+                    # After a paste: identity only, no screen.
+                    {
+                        "version": 5,
+                        "session": {"id": "local-1", "focused": True, "cli": "claude",
+                                    "project": str(tmp_path), "title": "refactor engine", "host": "", "state": "running"},
                     },
                 ]
                 for resp in responses:
@@ -772,11 +785,18 @@ class Milestone3AndStreamingTests(unittest.TestCase):
             )
             local_snap = prov.capture()
             remote_snap = prov.capture()
+            nothing = prov.capture()
+            after_paste = prov.focused_session()
             t.join(timeout=2)
 
-            self.assertEqual(seen_reqs[0]["command"], "sessions.context")
-            self.assertEqual(seen_reqs[0]["max_lines"], 25)
+            self.assertEqual([r["command"] for r in seen_reqs], ["sessions.focused"] * 4)
+            self.assertEqual([r["screen"] for r in seen_reqs], [True, True, True, False])
+            self.assertEqual(seen_reqs[0]["version"], 5)
             assert_all_snake_case_keys(self, seen_reqs[0])
+            self.assertIsNone(nothing)
+            self.assertIsNotNone(after_paste)
+            self.assertEqual((after_paste.session_id, after_paste.host), ("local-1", ""))
+            self.assertEqual(after_paste.screen_lines, [])
 
             self.assertIsNotNone(local_snap)
             self.assertEqual(local_snap.screen_lines, ["$ pytest tests/", "16 passed in 0.04s"])
@@ -791,6 +811,16 @@ class Milestone3AndStreamingTests(unittest.TestCase):
             self.assertEqual(remote_snap.host, "build-box")
             self.assertEqual(remote_snap.screen_lines, ["kubectl get pods", "api-7f8d Running"])
             self.assertEqual(remote_snap.transcript_path, "")
+
+            # Over budget, the prompt keeps the screen's newest lines.
+            long_snap = ContextSnapshot(
+                session_id="s", cli="claude", project="/p",
+                screen_lines=[f"old line {i} " + "x" * 80 for i in range(11)] + ["NEWEST cursor line"],
+            )
+            long_prompt = long_snap.format_for_prompt(max_chars=300)
+            self.assertLessEqual(len(long_prompt), 300)
+            self.assertTrue(long_prompt.endswith("NEWEST cursor line"))
+            self.assertIn("Visible terminal screen:", long_prompt)
 
             # Default config keeps include_screen_lines=False (privacy opt-in)
             self.assertFalse(load_config(tmp_path / "missing.toml").context.include_screen_lines)
