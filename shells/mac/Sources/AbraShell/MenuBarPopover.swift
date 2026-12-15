@@ -116,16 +116,16 @@ struct MenuBarPopoverView: View {
                 }
 
                 PopoverActionRow(icon: "clock.arrow.circlepath", title: "History & Teach…") {
-                    store.onOpenLibrary?(.history)
+                    store.onOpenPane?(.history)
                 } trailing: {
                     EmptyView()
                 }
 
                 PopoverActionRow(
-                    icon: "books.vertical",
-                    title: store.status.flaggedCount > 0 ? "Review & Library…" : "Library…"
+                    icon: "text.badge.checkmark",
+                    title: "Review…"
                 ) {
-                    store.onOpenLibrary?(store.status.flaggedCount > 0 ? .review : .dictionary)
+                    store.onOpenPane?(.review)
                 } trailing: {
                     if store.status.flaggedCount > 0 {
                         Text("\(store.status.flaggedCount) to review")
@@ -142,7 +142,7 @@ struct MenuBarPopoverView: View {
                 }
 
                 PopoverActionRow(icon: "gearshape", title: "Settings…") {
-                    store.onOpenSettings?()
+                    store.onOpenPane?(.general)
                 } trailing: {
                     Text("⌘,")
                         .font(.system(size: 11.5, weight: .medium))

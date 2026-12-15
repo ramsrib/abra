@@ -1496,6 +1496,137 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             store.close()
             mem.close()
 
+    def test_scalable_review_batch_undo_segments_and_teacher_noise_filter(self):
+        from abra.cli.review import diff_segments
+        from abra.engine.teacher import texts_substantively_agree
+
+        # 1) Teacher noise filter ignores trivial article/contraction diffs, never negations or real swaps
+        self.assertTrue(
+            texts_substantively_agree(
+                "I think for STT, I want to stick with the local as much as possible.",
+                "I think for STT, I want to stick with local as much as possible.",
+            )
+        )
+        self.assertTrue(
+            texts_substantively_agree(
+                "I wonder if there is something like a WebSocket.",
+                "I wonder if there's something like a WebSocket.",
+            )
+        )
+        self.assertFalse(
+            texts_substantively_agree(
+                "do not deploy this today",
+                "deploy this today",
+            )
+        )
+        self.assertFalse(
+            texts_substantively_agree(
+                "check this clot session on tempo",
+                "check this Claude session on Temple",
+            )
+        )
+
+        # 2) Structured diff_segments handles literal brackets `[...]` safely
+        segs, changed = diff_segments("read arr[0] from cache", "read arr[1] from cache")
+        self.assertEqual(changed, 1)
+        self.assertEqual(
+            segs,
+            [
+                {"kind": "same", "text": "read"},
+                {"kind": "delete", "text": "arr[0]"},
+                {"kind": "insert", "text": "arr[1]"},
+                {"kind": "same", "text": "from cache"},
+            ],
+        )
+
+        # 3) review_list (total/next_cursor/projects/segments/audio_path), review_decide_batch, review_undo, recent_clips
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = Store(tmp_path / "clips")
+            mem = CorrectionMemory(tmp_path / "memory.db")
+            engine = Engine(
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            audio = np.zeros(SAMPLE_RATE, dtype=np.float32)
+            ids: list[int] = []
+            for idx, (proj, fin, teach) in enumerate([
+                ("/Users/dev/abra", "open clot now", "open Claude now"),
+                ("/Users/dev/abra", "run aux length", "run oxlint"),
+                ("/Users/dev/temple", "check foo bar", "check foo baz"),
+            ]):
+                cid, _ = store.save_clip(
+                    audio, raw_text=fin, final_text=fin,
+                    started=1000.0 + idx, ended=1001.0 + idx,
+                    idle_s=None, stt_ms=50.0, model_id="fake", session_id=None,
+                    temple_project=proj,
+                )
+                store.mark_teacher_result(cid, teacher_text=teach, teacher_model="gemini-4-neon", agreed=False)
+                ids.append(cid)
+
+            # Keyset pagination over review_list
+            page1 = handle_request(engine, {"id": 1, "cmd": "review_list", "limit": 2})
+            self.assertEqual(page1["total"], 3)
+            self.assertEqual(len(page1["items"]), 2)
+            self.assertIsNotNone(page1["next_cursor"])
+            self.assertEqual(page1["projects"], [{"name": "abra", "count": 2}, {"name": "temple", "count": 1}])
+            self.assertTrue(Path(page1["items"][0]["audio_path"]).exists())
+            self.assertGreaterEqual(page1["items"][0]["changed_words"], 1)
+            self.assertTrue(page1["items"][0]["segments"])
+            assert_all_snake_case_keys(self, page1)
+
+            page2 = handle_request(engine, {"id": 2, "cmd": "review_list", "limit": 2, "before_id": page1["next_cursor"]})
+            self.assertEqual(len(page2["items"]), 1)
+            self.assertIsNone(page2["next_cursor"])
+
+            # Batch decide: approve #1, reject #2, reject edit (isolated per-item failure)
+            batch = handle_request(
+                engine,
+                {
+                    "id": 3,
+                    "cmd": "review_decide_batch",
+                    "decisions": [
+                        {"clip_id": ids[0], "decision": "approve"},
+                        {"clip_id": ids[1], "decision": "reject"},
+                        {"clip_id": ids[2], "decision": "edit"},
+                    ],
+                },
+            )
+            self.assertTrue(batch["ok"])
+            self.assertEqual(batch["remaining_flagged"], 1)
+            self.assertTrue(batch["results"][0]["ok"])
+            self.assertTrue(batch["results"][1]["ok"])
+            self.assertFalse(batch["results"][2]["ok"])
+            self.assertEqual(mem.count(), 1)
+            assert_all_snake_case_keys(self, batch)
+
+            # review_undo reopens approved clip and unrecords learned memory
+            undone = handle_request(engine, {"id": 4, "cmd": "review_undo", "clip_id": ids[0]})
+            self.assertTrue(undone["ok"])
+            self.assertEqual(undone["status"], "flagged")
+            self.assertEqual(undone["remaining_flagged"], 2)
+            self.assertEqual(undone["memory_count"], 0)
+            self.assertEqual(mem.count(), 0)
+            assert_all_snake_case_keys(self, undone)
+
+            # recent_clips query + total + audio_path
+            rec = handle_request(engine, {"id": 5, "cmd": "recent_clips", "limit": 10, "query": "oxlint"})
+            self.assertEqual(rec["total"], 0)  # rejected clip didn't overwrite final_text
+            rec_all = handle_request(engine, {"id": 6, "cmd": "recent_clips", "limit": 2})
+            self.assertEqual(rec_all["total"], 3)
+            self.assertEqual(len(rec_all["clips"]), 2)
+            self.assertIsNotNone(rec_all["next_cursor"])
+            self.assertTrue(Path(rec_all["clips"][0]["audio_path"]).exists())
+            assert_all_snake_case_keys(self, rec_all)
+
+            store.close()
+            mem.close()
+
 
 if __name__ == "__main__":
     unittest.main()

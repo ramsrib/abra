@@ -343,9 +343,50 @@ class Store:
             self.db.commit()
             return cur.rowcount == 1
 
+    def reopen_review(self, clip_id: int) -> ClipRow | None:
+        """Undo a review decision, returning the pre-undo ClipRow if reopened."""
+        with self._lock:
+            row_t = self.db.execute(
+                """
+                SELECT id, file, started_at, COALESCE(duration_s, 0.0), model,
+                       COALESCE(transcript, ''), COALESCE(final_text, transcript, ''),
+                       corrected, temple_project, context_json,
+                       teacher_text, teacher_model, COALESCE(status, 'pending')
+                FROM clips
+                WHERE id = ?
+                  AND status IN ('teacher_approved', 'user_edit', 'rejected')
+                  AND teacher_text IS NOT NULL
+                """,
+                (clip_id,),
+            ).fetchone()
+            if row_t is None:
+                return None
+            prior = ClipRow(*row_t)
+            cur = self.db.execute(
+                """
+                UPDATE clips
+                SET status = 'flagged',
+                    corrected = NULL,
+                    correction_source = NULL,
+                    reviewed_at = NULL
+                WHERE id = ?
+                  AND status IN ('teacher_approved', 'user_edit', 'rejected')
+                  AND teacher_text IS NOT NULL
+                """,
+                (clip_id,),
+            )
+            self.db.commit()
+            return prior if cur.rowcount == 1 else None
+
     # -- queries -----------------------------------------------------------
 
-    def _select_rows(self, where: str, params: tuple = (), limit: int = 50) -> list[ClipRow]:
+    def _select_rows(
+        self,
+        where: str,
+        params: tuple = (),
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ClipRow]:
         with self._lock:
             cur = self.db.execute(
                 f"""
@@ -356,11 +397,18 @@ class Store:
                 FROM clips
                 WHERE {where}
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (*params, limit),
+                (*params, limit, max(0, int(offset))),
             )
             return [ClipRow(*r) for r in cur.fetchall()]
+
+    def audio_path_for(self, filename: str) -> str:
+        """Return absolute path to clip WAV if present on disk, else empty string."""
+        if not filename:
+            return ""
+        p = self.save_dir / filename
+        return str(p) if p.exists() else ""
 
     def list_for_teacher(self, *, limit: int = 20, include_pending: bool = True) -> list[ClipRow]:
         statuses = "('unedited_send', 'pending')" if include_pending else "('unedited_send')"
@@ -374,44 +422,139 @@ class Store:
         rows = self._select_rows("id = ?", (clip_id,), limit=1)
         return rows[0] if rows else None
 
-    def list_recent(self, *, limit: int = 10) -> list[dict]:
+    def list_recent(
+        self,
+        *,
+        limit: int = 100,
+        before_id: int | None = None,
+        query: str = "",
+    ) -> list[dict]:
         """Return recent non-empty clips as snake_case dicts for UI display."""
-        limit = max(1, min(int(limit), 50))
+        limit = max(1, min(int(limit), 500))
+        clauses = ["trim(COALESCE(final_text, transcript, '')) != ''"]
+        params: list[object] = []
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(int(before_id))
+        q = query.strip().lower()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(COALESCE(final_text, '')) LIKE ? "
+                "OR lower(COALESCE(transcript, '')) LIKE ? "
+                "OR lower(COALESCE(corrected, '')) LIKE ?)"
+            )
+            params.extend([like, like, like])
+        where = " AND ".join(clauses)
         with self._lock:
             rows = self.db.execute(
-                """
-                SELECT id, started_at, COALESCE(duration_s, 0.0), COALESCE(stt_ms, 0.0),
-                       COALESCE(repair_ms, 0.0), COALESCE(transcript, ''),
+                f"""
+                SELECT id, COALESCE(file, ''), started_at, COALESCE(duration_s, 0.0),
+                       COALESCE(stt_ms, 0.0), COALESCE(repair_ms, 0.0), COALESCE(transcript, ''),
                        COALESCE(final_text, transcript, ''), corrected,
                        COALESCE(status, 'pending'), repaired_text, COALESCE(temple_project, '')
                 FROM clips
-                WHERE trim(COALESCE(final_text, transcript, '')) != ''
+                WHERE {where}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (*params, limit),
             ).fetchall()
         out: list[dict] = []
-        for cid, started_at, dur, stt_ms, rep_ms, raw_t, fin_t, corr, status, rep_t, proj in rows:
-            out.append(
-                {
-                    "clip_id": int(cid),
-                    "started_at": str(started_at or ""),
-                    "duration_s": round(float(dur), 2),
-                    "stt_ms": round(float(stt_ms), 1),
-                    "repair_ms": round(float(rep_ms), 1),
-                    "raw_text": str(raw_t),
-                    "final_text": str(fin_t),
-                    "corrected": str(corr) if corr is not None else "",
-                    "status": str(status),
-                    "repaired": bool(rep_t and rep_t != raw_t),
-                    "project": Path(proj).name if proj else "",
-                }
-            )
+        for cid, fname, started_at, dur, stt_ms, rep_ms, raw_t, fin_t, corr, status, rep_t, proj in rows:
+            item: dict[str, object] = {
+                "clip_id": int(cid),
+                "file": str(fname),
+                "started_at": str(started_at or ""),
+                "duration_s": round(float(dur), 2),
+                "stt_ms": round(float(stt_ms), 1),
+                "repair_ms": round(float(rep_ms), 1),
+                "raw_text": str(raw_t),
+                "final_text": str(fin_t),
+                "corrected": str(corr) if corr is not None else "",
+                "status": str(status),
+                "repaired": bool(rep_t and rep_t != raw_t),
+                "project": Path(proj).name if proj else "",
+            }
+            ap = self.audio_path_for(str(fname))
+            if ap:
+                item["audio_path"] = ap
+            out.append(item)
         return out
 
-    def list_flagged(self, *, limit: int = 50) -> list[ClipRow]:
-        return self._select_rows("status = 'flagged'", limit=limit)
+    def count_recent(self, *, query: str = "") -> int:
+        clauses = ["trim(COALESCE(final_text, transcript, '')) != ''"]
+        params: list[object] = []
+        q = query.strip().lower()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(COALESCE(final_text, '')) LIKE ? "
+                "OR lower(COALESCE(transcript, '')) LIKE ? "
+                "OR lower(COALESCE(corrected, '')) LIKE ?)"
+            )
+            params.extend([like, like, like])
+        where = " AND ".join(clauses)
+        with self._lock:
+            row = self.db.execute(f"SELECT COUNT(*) FROM clips WHERE {where}", tuple(params)).fetchone()
+        return int(row[0]) if row else 0
+
+    def _flagged_where(
+        self,
+        *,
+        before_id: int | None = None,
+        project: str = "",
+        query: str = "",
+    ) -> tuple[str, tuple]:
+        clauses = ["status = 'flagged'"]
+        params: list[object] = []
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(int(before_id))
+        proj = project.strip()
+        if proj:
+            clauses.append("(temple_project = ? OR temple_project LIKE ?)")
+            params.extend([proj, f"%/{proj}"])
+        q = query.strip().lower()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(COALESCE(final_text, '')) LIKE ? OR lower(COALESCE(teacher_text, '')) LIKE ?)"
+            )
+            params.extend([like, like])
+        return " AND ".join(clauses), tuple(params)
+
+    def list_flagged(
+        self,
+        *,
+        limit: int = 500,
+        before_id: int | None = None,
+        offset: int = 0,
+        project: str = "",
+        query: str = "",
+    ) -> list[ClipRow]:
+        where, params = self._flagged_where(before_id=before_id, project=project, query=query)
+        return self._select_rows(where, params, limit=max(1, min(int(limit), 1000)), offset=offset)
+
+    def count_flagged(self, *, project: str = "", query: str = "") -> int:
+        where, params = self._flagged_where(project=project, query=query)
+        with self._lock:
+            row = self.db.execute(f"SELECT COUNT(*) FROM clips WHERE {where}", params).fetchone()
+        return int(row[0]) if row else 0
+
+    def list_flagged_project_counts(self) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT COALESCE(temple_project, ''), COUNT(*) FROM clips WHERE status = 'flagged' GROUP BY COALESCE(temple_project, '')"
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for raw_proj, cnt in rows:
+            name = Path(raw_proj).name if raw_proj else ""
+            counts[name] = counts.get(name, 0) + int(cnt)
+        return [
+            {"name": k, "count": v}
+            for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
 
     def count_by_status(self) -> dict[str, int]:
         with self._lock:

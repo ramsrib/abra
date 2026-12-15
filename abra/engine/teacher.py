@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import json
 import sys
 import urllib.request
@@ -30,16 +31,35 @@ from .store import ClipRow, Store, resolve_clips_dir
 USER_AGENT = "abra-teacher/0.3 (macOS)"
 
 _PURE_FILLERS = frozenset({"um", "uh", "uhh", "umm"})
+_TRIVIAL_INS_DEL = frozenset({"the", "a", "an", "um", "uh", "uhh", "umm", "like", "yeah", "well"})
 _CONTRACTIONS: dict[str, tuple[str, ...]] = {
     "there's": ("there", "is"),
+    "here's": ("here", "is"),
+    "where's": ("where", "is"),
     "it's": ("it", "is"),
     "that's": ("that", "is"),
     "what's": ("what", "is"),
+    "who's": ("who", "is"),
+    "he's": ("he", "is"),
+    "she's": ("she", "is"),
     "i'm": ("i", "am"),
     "we're": ("we", "are"),
     "you're": ("you", "are"),
     "they're": ("they", "are"),
+    "i've": ("i", "have"),
+    "we've": ("we", "have"),
+    "you've": ("you", "have"),
+    "they've": ("they", "have"),
+    "i'll": ("i", "will"),
+    "we'll": ("we", "will"),
+    "you'll": ("you", "will"),
+    "they'll": ("they", "will"),
+    "it'll": ("it", "will"),
+    "that'll": ("that", "will"),
     "let's": ("let", "us"),
+    "gonna": ("going", "to"),
+    "wanna": ("want", "to"),
+    "gotta": ("got", "to"),
 }
 
 
@@ -56,10 +76,33 @@ def _canonical_tokens(text: str) -> list[str]:
 
 
 def texts_substantively_agree(pasted: str, teacher: str) -> bool:
-    """True ONLY when the full word sequences match after normalizing pure fillers
-    and non-negating contractions ('there's' == 'there is'). Never ignores
-    inserted/deleted real words (like 'not') or substantive substitutions."""
-    return _canonical_tokens(pasted) == _canonical_tokens(teacher)
+    """True when pasted and teacher match after normalizing pure fillers,
+    non-negating contractions ('there's' == 'there is'), and at most 2
+    trivial unstressed article/filler insertions or deletions ('the'/'a'/'an').
+
+    Never ignores substitutions, negations ('not'/'no'/'never'), or dropped
+    content words.
+    """
+    a = _canonical_tokens(pasted)
+    b = _canonical_tokens(teacher)
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    trivial_count = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            return False
+        diff_tokens = a[i1:i2] if tag == "delete" else b[j1:j2]
+        if any(t not in _TRIVIAL_INS_DEL for t in diff_tokens):
+            return False
+        trivial_count += len(diff_tokens)
+        if trivial_count > 2:
+            return False
+    return True
 
 
 @runtime_checkable

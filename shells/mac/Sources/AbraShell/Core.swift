@@ -100,17 +100,150 @@ struct MemoryEntry: Identifiable, Equatable {
     }
 }
 
+struct ReviewSegment: Equatable {
+    let kind: String  // "same" | "delete" | "insert"
+    let text: String
+
+    init(kind: String, text: String) {
+        self.kind = kind
+        self.text = text
+    }
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let kind = d["kind"] as? String,
+              let text = d["text"] as? String else { return nil }
+        self.kind = kind
+        self.text = text
+    }
+}
+
+struct ProjectCount: Identifiable, Equatable {
+    var id: String { name }
+    let name: String
+    let count: Int
+
+    init(name: String, count: Int) {
+        self.name = name
+        self.count = count
+    }
+
+    init?(_ obj: Any) {
+        guard let d = obj as? [String: Any],
+              let name = d["name"] as? String,
+              let count = d["count"] as? Int else { return nil }
+        self.name = name
+        self.count = count
+    }
+}
+
+struct ReviewSessionUndo: Equatable {
+    let clipId: Int
+    let actionLabel: String
+}
+
+private func formatRelativeAge(_ isoString: String) -> String {
+    guard !isoString.isEmpty else { return "" }
+    let f1 = ISO8601DateFormatter()
+    f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let f2 = ISO8601DateFormatter()
+    f2.formatOptions = [.withInternetDateTime]
+    guard let date = f1.date(from: isoString) ?? f2.date(from: isoString) else {
+        return String(isoString.prefix(10))
+    }
+    let delta = max(0, Int(Date().timeIntervalSince(date)))
+    if delta < 60 { return "now" }
+    if delta < 3600 { return "\(delta / 60)m" }
+    if delta < 86_400 { return "\(delta / 3600)h" }
+    if delta < 86_400 * 14 { return "\(delta / 86_400)d" }
+    let df = DateFormatter()
+    df.dateStyle = .short
+    df.timeStyle = .none
+    return df.string(from: date)
+}
+
+private func buildDiffAttributed(segments: [ReviewSegment], fallback: String) -> AttributedString {
+    guard !segments.isEmpty else { return AttributedString(fallback) }
+    var out = AttributedString()
+    for (idx, seg) in segments.enumerated() {
+        if idx > 0 {
+            out.append(AttributedString(" "))
+        }
+        var piece = AttributedString(seg.text)
+        switch seg.kind {
+        case "delete":
+            piece.strikethroughStyle = .single
+            piece.foregroundColor = Color(nsColor: .systemRed)
+        case "insert":
+            piece.foregroundColor = Color(nsColor: .systemGreen)
+            piece.backgroundColor = Color(nsColor: .systemGreen).opacity(0.14)
+            piece.inlinePresentationIntent = .stronglyEmphasized
+        default:
+            break
+        }
+        out.append(piece)
+    }
+    return out
+}
+
+private func buildSnippetAttributed(segments: [ReviewSegment], fallback: String) -> AttributedString {
+    guard !segments.isEmpty else { return AttributedString(fallback) }
+    guard let firstChangeIdx = segments.firstIndex(where: { $0.kind != "same" }) else {
+        return AttributedString(fallback)
+    }
+    var trimmed: [ReviewSegment] = []
+    if firstChangeIdx > 0 {
+        let beforeText = segments[0..<firstChangeIdx].map(\.text).joined(separator: " ")
+        let words = beforeText.split(separator: " ")
+        if words.count > 6 {
+            let tail = words.suffix(6).joined(separator: " ")
+            trimmed.append(ReviewSegment(kind: "same", text: "… " + tail))
+        } else if !beforeText.isEmpty {
+            trimmed.append(ReviewSegment(kind: "same", text: beforeText))
+        }
+    }
+    let lastChangeIdx = segments.lastIndex(where: { $0.kind != "same" }) ?? firstChangeIdx
+    for i in firstChangeIdx...lastChangeIdx {
+        trimmed.append(segments[i])
+    }
+    if lastChangeIdx + 1 < segments.count {
+        let afterText = segments[(lastChangeIdx + 1)...].map(\.text).joined(separator: " ")
+        let words = afterText.split(separator: " ")
+        if words.count > 10 {
+            let head = words.prefix(10).joined(separator: " ")
+            trimmed.append(ReviewSegment(kind: "same", text: head + " …"))
+        } else if !afterText.isEmpty {
+            trimmed.append(ReviewSegment(kind: "same", text: afterText))
+        }
+    }
+    return buildDiffAttributed(segments: trimmed, fallback: fallback)
+}
+
 struct ReviewItem: Identifiable, Equatable {
     var id: Int { clipId }
     let clipId: Int
     let file: String
+    let audioPath: String
     let startedAt: String
+    let relativeAge: String
     let durationS: Double
     let finalText: String
     let teacherText: String
     let teacherModel: String
     let project: String
     let diff: String
+    let segments: [ReviewSegment]
+    let changedWords: Int
+    let diffAttributed: AttributedString
+    let snippetAttributed: AttributedString
+
+    static func == (lhs: ReviewItem, rhs: ReviewItem) -> Bool {
+        lhs.clipId == rhs.clipId
+            && lhs.finalText == rhs.finalText
+            && lhs.teacherText == rhs.teacherText
+            && lhs.changedWords == rhs.changedWords
+            && lhs.audioPath == rhs.audioPath
+    }
 
     init?(_ obj: Any) {
         guard let d = obj as? [String: Any],
@@ -118,20 +251,33 @@ struct ReviewItem: Identifiable, Equatable {
               let finalText = d["final_text"] as? String else { return nil }
         self.clipId = cid
         self.file = d["file"] as? String ?? ""
-        self.startedAt = d["started_at"] as? String ?? ""
+        self.audioPath = d["audio_path"] as? String ?? ""
+        let started = d["started_at"] as? String ?? ""
+        self.startedAt = started
+        self.relativeAge = formatRelativeAge(started)
         self.durationS = d["duration_s"] as? Double ?? 0
         self.finalText = finalText
         self.teacherText = d["teacher_text"] as? String ?? ""
         self.teacherModel = d["teacher_model"] as? String ?? ""
         self.project = d["project"] as? String ?? ""
-        self.diff = d["diff"] as? String ?? ""
+        let rawDiff = d["diff"] as? String ?? ""
+        self.diff = rawDiff
+        let parsedSegs = (d["segments"] as? [Any] ?? []).compactMap(ReviewSegment.init)
+        self.segments = parsedSegs
+        let cw = d["changed_words"] as? Int ?? max(1, parsedSegs.filter { $0.kind != "same" }.count)
+        self.changedWords = cw
+        self.diffAttributed = buildDiffAttributed(segments: parsedSegs, fallback: rawDiff.isEmpty ? finalText : rawDiff)
+        self.snippetAttributed = buildSnippetAttributed(segments: parsedSegs, fallback: rawDiff.isEmpty ? finalText : rawDiff)
     }
 }
 
 struct RecentClipItem: Identifiable, Equatable {
     var id: Int { clipId }
     let clipId: Int
+    let file: String
+    let audioPath: String
     let startedAt: String
+    let relativeAge: String
     let durationS: Double
     let sttMs: Double
     let repairMs: Double
@@ -154,7 +300,11 @@ struct RecentClipItem: Identifiable, Equatable {
         guard let d = obj as? [String: Any],
               let cid = d["clip_id"] as? Int else { return nil }
         self.clipId = cid
-        self.startedAt = d["started_at"] as? String ?? ""
+        self.file = d["file"] as? String ?? ""
+        self.audioPath = d["audio_path"] as? String ?? ""
+        let started = d["started_at"] as? String ?? ""
+        self.startedAt = started
+        self.relativeAge = formatRelativeAge(started)
         self.durationS = d["duration_s"] as? Double ?? 0
         self.sttMs = d["stt_ms"] as? Double ?? 0
         self.repairMs = d["repair_ms"] as? Double ?? 0
@@ -178,11 +328,16 @@ struct EngineStatusInfo: Equatable {
     var memoryCount: Int = 0
     var editWatcherEnabled: Bool = false
     var flaggedCount: Int = 0
+    var clipStatusCounts: [String: Int] = [:]
+
+    var verifiedClipCount: Int {
+        (clipStatusCounts["teacher_approved"] ?? 0) + (clipStatusCounts["user_edit"] ?? 0)
+    }
 
     var shortSttName: String {
         let low = sttModel.lowercased()
-        if low.contains("cohere") { return "Cohere 2.0" }
-        if low.contains("parakeet") { return "Parakeet v3" }
+        if low.contains("cohere") { return "Cohere Transcribe 2.0" }
+        if low.contains("parakeet") { return "Parakeet TDT v3" }
         let tail = sttModel.split(separator: "/").last.map(String.init) ?? sttModel
         return tail.isEmpty ? "Local STT" : tail
     }
@@ -216,6 +371,13 @@ struct EngineStatusInfo: Equatable {
         self.memoryCount = d["memory_count"] as? Int ?? 0
         self.editWatcherEnabled = d["edit_watcher_enabled"] as? Bool ?? false
         self.flaggedCount = d["flagged_count"] as? Int ?? 0
+        if let rawCounts = d["clip_status_counts"] as? [String: Any] {
+            var parsed: [String: Int] = [:]
+            for (k, v) in rawCounts {
+                if let n = v as? Int { parsed[k] = n }
+            }
+            self.clipStatusCounts = parsed
+        }
     }
 }
 
@@ -277,12 +439,150 @@ enum HudPhase: Equatable {
     case error(message: String)
 }
 
-enum LibraryTab: String, CaseIterable, Identifiable {
-    case history = "History"
-    case dictionary = "Dictionary"
-    case memory = "Memory"
-    case review = "Review"
+enum Pane: String, CaseIterable, Identifiable {
+    case history
+    case review
+    case dictionary
+    case memory
+    case general
+    case speech
+    case learning
+
     var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .history: return "History"
+        case .review: return "Review"
+        case .dictionary: return "Dictionary"
+        case .memory: return "Memory"
+        case .general: return "General"
+        case .speech: return "Speech & Repair"
+        case .learning: return "Learning"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .history: return "clock.arrow.circlepath"
+        case .review: return "text.badge.checkmark"
+        case .dictionary: return "character.book.closed"
+        case .memory: return "brain"
+        case .general: return "gearshape"
+        case .speech: return "waveform"
+        case .learning: return "sparkles"
+        }
+    }
+
+    var isSettings: Bool {
+        switch self {
+        case .general, .speech, .learning: return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - shared clip audio player
+
+@MainActor
+final class ClipAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published var playingPath: String?
+    @Published var isPlaying: Bool = false
+    @Published var currentTime: TimeInterval = 0
+    @Published var duration: TimeInterval = 0
+
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+
+    func toggle(path: String) {
+        guard !path.isEmpty else { return }
+        if playingPath == path, let p = player {
+            if p.isPlaying {
+                p.pause()
+                isPlaying = false
+                stopTimer()
+            } else {
+                p.play()
+                isPlaying = true
+                startTimer()
+            }
+            return
+        }
+        play(path: path)
+    }
+
+    func play(path: String) {
+        stop()
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path),
+              let p = try? AVAudioPlayer(contentsOf: url) else { return }
+        p.delegate = self
+        p.prepareToPlay()
+        player = p
+        playingPath = path
+        duration = max(0.01, p.duration)
+        currentTime = 0
+        if p.play() {
+            isPlaying = true
+            startTimer()
+        }
+    }
+
+    func seek(path: String, fraction: Double) {
+        let clamped = min(max(fraction, 0), 1)
+        if playingPath != path {
+            let url = URL(fileURLWithPath: path)
+            guard let p = try? AVAudioPlayer(contentsOf: url) else { return }
+            stop()
+            p.delegate = self
+            p.prepareToPlay()
+            player = p
+            playingPath = path
+            duration = max(0.01, p.duration)
+        }
+        guard let p = player else { return }
+        let target = clamped * max(0.01, p.duration)
+        p.currentTime = target
+        currentTime = target
+    }
+
+    func stop() {
+        stopTimer()
+        player?.stop()
+        player = nil
+        playingPath = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let p = self.player else { return }
+                self.currentTime = p.currentTime
+                if !p.isPlaying {
+                    self.isPlaying = false
+                    self.stopTimer()
+                }
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.stopTimer()
+            self.isPlaying = false
+            self.currentTime = 0
+        }
+    }
 }
 
 // MARK: - observable shell state
@@ -292,14 +592,28 @@ final class AbraStore: ObservableObject {
     @Published var engineReady = false
     @Published var engineStateLabel = "Starting…"
     @Published var errorMessage: String?
+    @Published var needsEngineRestart = false
     @Published var status = EngineStatusInfo()
     @Published var config = EngineConfigInfo()
     @Published var recentClips: [RecentClipItem] = []
+    @Published var recentTotal: Int = 0
+    @Published var recentNextCursor: Int? = nil
     @Published var dictRules: [DictRule] = []
     @Published var dictPath: String = "~/.abra/vocab.local.toml"
     @Published var memoryEntries: [MemoryEntry] = []
     @Published var reviewItems: [ReviewItem] = []
-    @Published var selectedLibraryTab: LibraryTab = .dictionary
+    @Published var reviewTotal: Int = 0
+    @Published var reviewNextCursor: Int? = nil
+    @Published var reviewProjects: [ProjectCount] = []
+    @Published var reviewedThisSession: Int = 0
+    @Published var lastReviewUndo: ReviewSessionUndo? = nil
+    @Published var selectedPane: Pane = .review
+
+    // Shared audio player for Review & History inspectors
+    let audioPlayer = ClipAudioPlayer()
+
+    // Triggers for menu shortcuts (⌘F)
+    @Published var focusSearchNonce: Int = 0
 
     // Live HUD state
     @Published var hudPhase: HudPhase = .hidden
@@ -346,20 +660,33 @@ final class AbraStore: ObservableObject {
     var onHotkeyChanged: ((Hotkey) -> Void)?
     var onHudDisabled: (() -> Void)?
     var onRefreshAll: (() -> Void)?
-    var onOpenLibrary: ((LibraryTab) -> Void)?
-    var onOpenSettings: (() -> Void)?
+    var onOpenPane: ((Pane) -> Void)?
+    var onLoadMoreReview: (() -> Void)?
+    var onLoadMoreHistory: (() -> Void)?
     var onToggleLoginItem: ((Bool) -> Void)?
     var onCorrectClip: ((Int, String, @escaping (String?) -> Void) -> Void)?
     var onAddDictRule: ((String, String, @escaping (String?) -> Void) -> Void)?
     var onRemoveDictRule: ((String, @escaping (String?) -> Void) -> Void)?
     var onDeleteMemory: ((Int, @escaping (String?) -> Void) -> Void)?
     var onReviewDecide: ((Int, String, String?, @escaping (String?) -> Void) -> Void)?
+    var onReviewDecideBatch: (([[String: Any]], @escaping (String?, Int) -> Void) -> Void)?
+    var onReviewUndo: ((Int, @escaping (String?) -> Void) -> Void)?
     var onSaveConfig: (([String: Any], Bool, @escaping (String?) -> Void) -> Void)?
     var onRollbackAdapter: ((@escaping (String?) -> Void) -> Void)?
     var onRestartEngine: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private var toastClearTask: DispatchWorkItem?
+    private var undoClearTask: DispatchWorkItem?
+
+    func setReviewUndo(_ undo: ReviewSessionUndo?) {
+        undoClearTask?.cancel()
+        lastReviewUndo = undo
+        guard undo != nil else { return }
+        let item = DispatchWorkItem { [weak self] in self?.lastReviewUndo = nil }
+        undoClearTask = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: item)
+    }
 
     func showToast(_ msg: String) {
         toastClearTask?.cancel()

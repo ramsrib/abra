@@ -20,8 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     nonisolated private let work = DispatchQueue(label: "abra.transcribe")
 
     private lazy var hud = RecordingHUDController(store: store)
-    private lazy var libraryWindow = LibraryWindowController(store: store)
-    private lazy var settingsWindow = SettingsWindowController(store: store)
+    private lazy var mainWindow = MainWindowController(store: store)
 
     private var pendingStartTone: DispatchWorkItem?
     private var startTonePlayed = false
@@ -123,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func syncActivationPolicy(activate: Bool = false) {
-        let anyWindowOpen = libraryWindow.isVisible || settingsWindow.isVisible
+        let anyWindowOpen = mainWindow.isVisible
         let target: NSApplication.ActivationPolicy = anyWindowOpen ? .regular : .accessory
         if NSApp.activationPolicy() != target {
             NSApp.setActivationPolicy(target)
@@ -134,10 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func wireStoreCallbacks() {
-        libraryWindow.onVisibilityChanged = { [self] in
-            syncActivationPolicy()
-        }
-        settingsWindow.onVisibilityChanged = { [self] in
+        mainWindow.onVisibilityChanged = { [self] in
             syncActivationPolicy()
         }
         hotkey.hotkey = store.hotkey
@@ -150,19 +146,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.onRefreshAll = { [self] in
             refreshAll()
         }
-        store.onOpenLibrary = { [self] tab in
+        store.onOpenPane = { [self] pane in
             popover.close()
-            refreshLibrary()
+            refreshAll()
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
-            libraryWindow.show(tab: tab)
+            mainWindow.show(pane: pane)
         }
-        store.onOpenSettings = { [self] in
-            popover.close()
-            refreshConfig()
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            settingsWindow.show()
+        store.onLoadMoreReview = { [self] in
+            guard store.engineReady, let cursor = store.reviewNextCursor else { return }
+            work.async { [self] in
+                let rev = engineClient.request("review_list", ["limit": 500, "before_id": cursor])
+                DispatchQueue.main.async { [self] in
+                    if let rev, rev["ok"] as? Bool == true {
+                        let more = (rev["items"] as? [Any] ?? []).compactMap(ReviewItem.init)
+                        let existing = Set(store.reviewItems.map(\.clipId))
+                        store.reviewItems.append(contentsOf: more.filter { !existing.contains($0.clipId) })
+                        store.reviewTotal = rev["total"] as? Int ?? store.reviewItems.count
+                        store.reviewNextCursor = rev["next_cursor"] as? Int
+                    }
+                }
+            }
+        }
+        store.onLoadMoreHistory = { [self] in
+            guard store.engineReady, let cursor = store.recentNextCursor else { return }
+            work.async { [self] in
+                let rec = engineClient.request("recent_clips", ["limit": 100, "before_id": cursor])
+                DispatchQueue.main.async { [self] in
+                    if let rec, rec["ok"] as? Bool == true {
+                        let more = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                        let existing = Set(store.recentClips.map(\.clipId))
+                        store.recentClips.append(contentsOf: more.filter { !existing.contains($0.clipId) })
+                        store.recentTotal = rec["total"] as? Int ?? store.recentClips.count
+                        store.recentNextCursor = rec["next_cursor"] as? Int
+                    }
+                }
+            }
         }
         store.onToggleLoginItem = { [self] enable in
             do {
@@ -253,8 +272,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         return
                     }
                     store.reviewItems.removeAll { $0.clipId == clipId }
-                    store.status.flaggedCount = store.reviewItems.count
-                    refreshAll()
+                    let remaining = resp["remaining_flagged"] as? Int ?? store.reviewItems.count
+                    store.status.flaggedCount = remaining
+                    store.reviewTotal = remaining
+                    if let memCount = resp["memory_count"] as? Int {
+                        store.status.memoryCount = memCount
+                    }
+                    store.reviewedThisSession += 1
+                    let verb: String
+                    switch decision {
+                    case "approve": verb = "Approved"
+                    case "edit": verb = "Saved edit"
+                    default: verb = "Rejected"
+                    }
+                    store.setReviewUndo(ReviewSessionUndo(clipId: clipId, actionLabel: verb))
+                    refreshQuick()
+                    done(nil)
+                }
+            }
+        }
+        store.onReviewDecideBatch = { [self] decisions, done in
+            work.async { [self] in
+                let resp = engineClient.request("review_decide_batch", ["decisions": decisions])
+                DispatchQueue.main.async { [self] in
+                    guard let resp, resp["ok"] as? Bool == true else {
+                        done(resp?["error"] as? String ?? "Batch decision failed", 0)
+                        return
+                    }
+                    let results = resp["results"] as? [[String: Any]] ?? []
+                    let succeededIds = Set(results.compactMap { r -> Int? in
+                        (r["ok"] as? Bool == true) ? (r["clip_id"] as? Int) : nil
+                    })
+                    store.reviewItems.removeAll { succeededIds.contains($0.clipId) }
+                    let remaining = resp["remaining_flagged"] as? Int ?? store.reviewItems.count
+                    store.status.flaggedCount = remaining
+                    store.reviewTotal = remaining
+                    if let memCount = resp["memory_count"] as? Int {
+                        store.status.memoryCount = memCount
+                    }
+                    store.reviewedThisSession += succeededIds.count
+                    store.setReviewUndo(nil)
+                    refreshLibrary()
+                    done(nil, succeededIds.count)
+                }
+            }
+        }
+        store.onReviewUndo = { [self] clipId, done in
+            work.async { [self] in
+                let resp = engineClient.request("review_undo", ["clip_id": clipId])
+                DispatchQueue.main.async { [self] in
+                    guard let resp, resp["ok"] as? Bool == true else {
+                        done(resp?["error"] as? String ?? "Could not undo review decision")
+                        return
+                    }
+                    store.setReviewUndo(nil)
+                    store.reviewedThisSession = max(0, store.reviewedThisSession - 1)
+                    if let remaining = resp["remaining_flagged"] as? Int {
+                        store.status.flaggedCount = remaining
+                        store.reviewTotal = remaining
+                    }
+                    if let memCount = resp["memory_count"] as? Int {
+                        store.status.memoryCount = memCount
+                    }
+                    refreshLibrary()
                     done(nil)
                 }
             }
@@ -305,13 +385,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard store.engineReady else { return }
         work.async { [self] in
             let st = engineClient.request("status")
-            let rec = engineClient.request("recent_clips", ["limit": 25])
+            let rec = engineClient.request("recent_clips", ["limit": 5])
             DispatchQueue.main.async { [self] in
                 if let st, st["ok"] as? Bool == true {
                     store.status = EngineStatusInfo(st)
                 }
                 if let rec, rec["ok"] as? Bool == true {
-                    store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                    let latest = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                    if store.recentClips.count <= 5 {
+                        store.recentClips = latest
+                    } else if let first = latest.first, store.recentClips.first?.clipId != first.clipId {
+                        let existing = Set(store.recentClips.map(\.clipId))
+                        let fresh = latest.filter { !existing.contains($0.clipId) }
+                        store.recentClips.insert(contentsOf: fresh, at: 0)
+                    }
+                    if let total = rec["total"] as? Int {
+                        store.recentTotal = total
+                    }
                 }
             }
         }
@@ -320,22 +410,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func refreshLibrary() {
         guard store.engineReady else { return }
         work.async { [self] in
-            let rec = engineClient.request("recent_clips", ["limit": 25])
+            let rec = engineClient.request("recent_clips", ["limit": 100])
             let dict = engineClient.request("dictionary")
             let mem = engineClient.request("memory_list")
-            let rev = engineClient.request("review_list", ["limit": 25])
+            let rev = engineClient.request("review_list", ["limit": 1000])
             DispatchQueue.main.async { [self] in
                 if let rec, rec["ok"] as? Bool == true {
                     store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                    store.recentTotal = rec["total"] as? Int ?? store.recentClips.count
+                    store.recentNextCursor = rec["next_cursor"] as? Int
                 }
                 if let dict, dict["ok"] as? Bool == true {
                     applyDictionaryResponse(dict)
                 }
                 if let mem, mem["ok"] as? Bool == true {
                     store.memoryEntries = (mem["entries"] as? [Any] ?? []).compactMap(MemoryEntry.init)
+                    store.status.memoryCount = store.memoryEntries.count
                 }
                 if let rev, rev["ok"] as? Bool == true {
                     store.reviewItems = (rev["items"] as? [Any] ?? []).compactMap(ReviewItem.init)
+                    let total = rev["total"] as? Int ?? store.reviewItems.count
+                    store.reviewTotal = total
+                    store.status.flaggedCount = total
+                    store.reviewNextCursor = rev["next_cursor"] as? Int
+                    store.reviewProjects = (rev["projects"] as? [Any] ?? []).compactMap(ProjectCount.init)
                 }
             }
         }
@@ -641,8 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if settingsWindow.isVisible { settingsWindow.show() }
-        if libraryWindow.isVisible { libraryWindow.show(tab: store.selectedLibraryTab) }
+        if mainWindow.isVisible { mainWindow.show(pane: store.selectedPane) }
         return true
     }
 

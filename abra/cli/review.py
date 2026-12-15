@@ -20,6 +20,44 @@ from abra.engine.memory import CorrectionMemory, create_memory, extract_diff_pai
 from abra.engine.store import ClipRow, Store, resolve_clips_dir
 
 
+def diff_segments(before: str, after: str) -> tuple[list[dict[str, str]], int]:
+    """Return structured inline diff segments (`same` | `delete` | `insert`)
+    plus a `changed_words` count. Safe for dictations containing brackets `[...]`.
+    """
+    bw = before.split()
+    aw = after.split()
+    sm = difflib.SequenceMatcher(None, [w.lower() for w in bw], [w.lower() for w in aw], autojunk=False)
+    segs: list[dict[str, str]] = []
+    changed = 0
+
+    def _append(kind: str, text: str) -> None:
+        if not text:
+            return
+        if segs and segs[-1]["kind"] == kind:
+            segs[-1]["text"] += " " + text
+        else:
+            segs.append({"kind": kind, "text": text})
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            _append("same", " ".join(aw[j1:j2]))
+        elif tag == "replace":
+            del_words = bw[i1:i2]
+            ins_words = aw[j1:j2]
+            changed += max(len(del_words), len(ins_words))
+            _append("delete", " ".join(del_words))
+            _append("insert", " ".join(ins_words))
+        elif tag == "delete":
+            del_words = bw[i1:i2]
+            changed += len(del_words)
+            _append("delete", " ".join(del_words))
+        elif tag == "insert":
+            ins_words = aw[j1:j2]
+            changed += len(ins_words)
+            _append("insert", " ".join(ins_words))
+    return segs, changed
+
+
 def format_inline_diff(before: str, after: str) -> str:
     """Render a compact inline diff highlighting `[before -> after]` spans."""
     bw = before.split()

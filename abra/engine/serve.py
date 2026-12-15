@@ -74,9 +74,25 @@ def handle_request(
     if cmd == "status":
         return {"id": rid, "ok": True, **engine.status_dict()}
     if cmd == "recent_clips":
-        limit = int(req.get("limit", 10))
-        clips = engine.store.list_recent(limit=limit) if engine.store else []
-        return {"id": rid, "ok": True, "clips": clips}
+        limit = max(1, min(int(req.get("limit", 100)), 500))
+        before_raw = req.get("before_id")
+        before_id = int(before_raw) if before_raw is not None else None
+        query = str(req.get("query") or "")
+        if engine.store is None:
+            return {"id": rid, "ok": True, "clips": [], "total": 0, "next_cursor": None}
+        clips = engine.store.list_recent(limit=limit + 1, before_id=before_id, query=query)
+        has_more = len(clips) > limit
+        if has_more:
+            clips = clips[:limit]
+        next_cursor = clips[-1]["clip_id"] if has_more and clips else None
+        total = engine.store.count_recent(query=query)
+        return {
+            "id": rid,
+            "ok": True,
+            "clips": clips,
+            "total": total,
+            "next_cursor": next_cursor,
+        }
     if cmd == "correct_clip":
         if engine.store is None:
             raise ValueError("clip store is disabled")
@@ -126,24 +142,59 @@ def handle_request(
         entries = [c.to_dict() for c in engine.memory.list_all()]
         return {"id": rid, "ok": True, "deleted": deleted, "entries": entries}
     if cmd == "review_list":
-        from ..cli.review import format_inline_diff
-        limit = int(req.get("limit", 25))
-        rows = engine.store.list_flagged(limit=limit) if engine.store else []
-        items = [
-            {
+        from ..cli.review import diff_segments, format_inline_diff
+        limit = max(1, min(int(req.get("limit", 500)), 1000))
+        before_raw = req.get("before_id")
+        before_id = int(before_raw) if before_raw is not None else None
+        project = str(req.get("project") or "")
+        query = str(req.get("query") or "")
+        if engine.store is None:
+            return {
+                "id": rid,
+                "ok": True,
+                "total": 0,
+                "next_cursor": None,
+                "projects": [],
+                "items": [],
+            }
+        rows = engine.store.list_flagged(
+            limit=limit + 1, before_id=before_id, project=project, query=query
+        )
+        has_more = len(rows) > limit
+        if has_more:
+            rows = rows[:limit]
+        total = engine.store.count_flagged(project=project, query=query)
+        projects = engine.store.list_flagged_project_counts()
+        items: list[dict] = []
+        for r in rows:
+            teacher_t = r.teacher_text or ""
+            segs, changed_words = diff_segments(r.final_text, teacher_t)
+            item: dict = {
                 "clip_id": r.id,
                 "file": r.file,
                 "started_at": r.started_at,
                 "duration_s": round(r.duration_s, 2),
                 "final_text": r.final_text,
-                "teacher_text": r.teacher_text or "",
+                "teacher_text": teacher_t,
                 "teacher_model": r.teacher_model or "",
                 "project": Path(r.temple_project).name if r.temple_project else "",
-                "diff": format_inline_diff(r.final_text, r.teacher_text or ""),
+                "diff": format_inline_diff(r.final_text, teacher_t),
+                "segments": segs,
+                "changed_words": changed_words,
             }
-            for r in rows
-        ]
-        return {"id": rid, "ok": True, "items": items}
+            ap = engine.store.audio_path_for(r.file)
+            if ap:
+                item["audio_path"] = ap
+            items.append(item)
+        next_cursor = items[-1]["clip_id"] if has_more and items else None
+        return {
+            "id": rid,
+            "ok": True,
+            "total": total,
+            "next_cursor": next_cursor,
+            "projects": projects,
+            "items": items,
+        }
     if cmd == "review_decide":
         from ..cli.review import apply_review_decision
         if engine.store is None:
@@ -163,13 +214,84 @@ def handle_request(
             decision=decision,
             custom_text=str(custom) if custom is not None else None,
         )
-        remaining = len(engine.store.list_flagged(limit=100))
+        remaining = engine.store.count_flagged()
         return {
             "id": rid,
             "ok": True,
             "clip_id": cid,
             "decision": decision,
             "learned": [{"heard": h, "corrected": c} for h, c in pairs],
+            "remaining_flagged": remaining,
+            "memory_count": engine.memory.count() if engine.memory is not None else 0,
+        }
+    if cmd == "review_decide_batch":
+        from ..cli.review import apply_review_decision
+        if engine.store is None:
+            raise ValueError("clip store is disabled")
+        raw_decisions = req.get("decisions")
+        if not isinstance(raw_decisions, list) or not raw_decisions:
+            raise ValueError("review_decide_batch requires a non-empty decisions list")
+        if len(raw_decisions) > 100:
+            raise ValueError("review_decide_batch supports at most 100 decisions per batch")
+        results: list[dict] = []
+        for entry in raw_decisions:
+            if not isinstance(entry, dict) or "clip_id" not in entry:
+                results.append({"clip_id": None, "ok": False, "error": "invalid decision entry"})
+                continue
+            cid = int(entry["clip_id"])
+            decision = str(entry.get("decision") or "").strip().lower()
+            if decision not in ("approve", "reject"):
+                results.append({
+                    "clip_id": cid,
+                    "ok": False,
+                    "error": "batch decision must be 'approve' or 'reject'",
+                })
+                continue
+            row = engine.store.get_clip(cid)
+            if row is None:
+                results.append({"clip_id": cid, "ok": False, "error": f"clip #{cid} not found"})
+                continue
+            if row.status != "flagged":
+                results.append({
+                    "clip_id": cid,
+                    "ok": False,
+                    "error": f"clip #{cid} is not flagged (status={row.status})",
+                })
+                continue
+            pairs = apply_review_decision(engine.store, engine.memory, row, decision=decision)
+            results.append({
+                "clip_id": cid,
+                "ok": True,
+                "decision": decision,
+                "learned": [{"heard": h, "corrected": c} for h, c in pairs],
+            })
+        remaining = engine.store.count_flagged()
+        return {
+            "id": rid,
+            "ok": True,
+            "results": results,
+            "remaining_flagged": remaining,
+            "memory_count": engine.memory.count() if engine.memory is not None else 0,
+        }
+    if cmd == "review_undo":
+        from .memory import extract_diff_pairs
+        if engine.store is None:
+            raise ValueError("clip store is disabled")
+        cid = int(req["clip_id"])
+        prior = engine.store.reopen_review(cid)
+        if prior is None:
+            raise ValueError(f"clip #{cid} cannot be reopened")
+        if engine.memory is not None and prior.corrected:
+            before = prior.final_text or prior.raw_text
+            hint = Path(prior.temple_project).name if prior.temple_project else ""
+            for h, c in extract_diff_pairs(before, prior.corrected):
+                engine.memory.unrecord(h, c, context_hint=hint)
+        remaining = engine.store.count_flagged()
+        return {
+            "id": rid,
+            "ok": True,
+            "clip_id": cid,
+            "status": "flagged",
             "remaining_flagged": remaining,
             "memory_count": engine.memory.count() if engine.memory is not None else 0,
         }
