@@ -14,52 +14,52 @@ struct RecordingHUDView: View {
             case .hidden:
                 EmptyView()
             case .recording:
-                HStack(spacing: 9) {
-                    HStack(spacing: 3) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 2.5) {
                         ForEach(0..<5, id: \.self) { idx in
                             Capsule()
                                 .fill(Color.primary.opacity(0.92))
-                                .frame(width: 3, height: max(5, store.hudLevels[idx] * 18))
+                                .frame(width: 2.5, height: max(4, store.hudLevels[idx] * 14))
                                 .animation(.easeOut(duration: 0.08), value: store.hudLevels[idx])
                         }
                     }
-                    .frame(height: 18)
+                    .frame(height: 14)
 
                     Text("Listening")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.88))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(pillBackground)
             case .processing(let label):
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     ProgressView()
                         .controlSize(.small)
-                        .scaleEffect(0.78)
+                        .scaleEffect(0.72)
                     Text(label)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.9))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(pillBackground)
             case .done(let summary):
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.primary.opacity(0.8))
                     Text(summary)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.9))
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
                 .background(pillBackground)
             case .error(let message):
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.primary.opacity(0.85))
                     Text(message)
                         .font(.system(size: 11.5, weight: .medium))
@@ -68,13 +68,15 @@ struct RecordingHUDView: View {
                         .foregroundStyle(.primary.opacity(0.92))
                 }
                 .frame(maxWidth: 280)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
                 .background(pillBackground)
             }
         }
         .fixedSize()
-        .padding(8) // room for soft drop shadow inside borderless panel
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 6) // matches bottom edge inset so the pill sits cleanly near the bottom bezel
     }
 
     private var pillBackground: some View {
@@ -183,11 +185,13 @@ final class RecordingHUDController {
         guard let screen = targetScreen() else { return }
         hosting.layoutSubtreeIfNeeded()
         let fit = hosting.fittingSize
-        let width = max(140, fit.width)
-        let height = max(48, fit.height)
+        let width = max(120, ceil(fit.width))
+        let height = max(36, ceil(fit.height))
         let vf = screen.visibleFrame
-        let x = vf.midX - width / 2
-        let y = vf.minY + 26
+        let x = round(vf.midX - width / 2)
+        // Visible capsule sits 12pt above visibleFrame.minY (6pt panel offset + 6pt bottom shadow padding),
+        // giving a small margin off the bottom bezel / Dock while staying below chat inputs.
+        let y = vf.minY + 6
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
         panel.orderFrontRegardless()
     }
