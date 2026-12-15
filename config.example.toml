@@ -21,20 +21,26 @@ keep_warm = true
 # url = "http://stt-host.local:8765"
 
 [repair]
-enabled = true
-# provider: "groq" | "gemini" | "anthropic" | "openai_compat" | "none"
-# Fastest live default: groq (~180ms) with automatic gemini fallback (~590ms)
-provider = "groq"
-model = "qwen/qwen3.8-27b"
-fallback_provider = "gemini"
-fallback_model = "gemini-3.5-flash-lite"
+# Off by default so transcripts stay 100% on-device until you opt in.
+enabled = false
+# provider: "none" | "groq" | "gemini" | "anthropic" | "openai_compat"
+provider = "none"
+# Fastest live cloud setup: Groq (~180ms) with optional Gemini fallback (~590ms):
+# enabled = true
+# provider = "groq"
+# model = "qwen/qwen3.8-27b"
+# fallback_provider = "gemini"
+# fallback_model = "gemini-3.5-flash-lite"
 # Or use Gemini alone:
+# enabled = true
 # provider = "gemini"
 # model = "gemini-3.5-flash-lite"
 # Or Anthropic:
+# enabled = true
 # provider = "anthropic"
 # model = "claude-haiku-4-5-20251001"
 # Or OpenAI / Mistral / local Ollama:
+# enabled = true
 # provider = "openai_compat"
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "qwen2.5:3b"

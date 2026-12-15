@@ -291,18 +291,18 @@ def handle_request(
             "memory_count": engine.memory.count() if engine.memory is not None else 0,
         }
     if cmd == "review_undo":
-        from .memory import extract_diff_pairs
         if engine.store is None:
             raise ValueError("clip store is disabled")
         cid = int(req["clip_id"])
-        expected_rev = str(req.get("expected_reviewed_at") or "").strip() or None
-        prior = engine.store.reopen_review(cid, expected_reviewed_at=expected_rev)
-        if prior is None:
+        expected_rev = str(req.get("expected_reviewed_at") or "").strip()
+        if not expected_rev:
+            raise ValueError("review_undo requires expected_reviewed_at from the review_decide response")
+        reopened = engine.store.reopen_review(cid, expected_reviewed_at=expected_rev)
+        if reopened is None:
             raise ValueError(f"clip #{cid} cannot be reopened")
-        if engine.memory is not None and prior.corrected:
-            before = prior.final_text or prior.transcript
-            hint = Path(prior.temple_project).name if prior.temple_project else ""
-            for h, c in extract_diff_pairs(before, prior.corrected):
+        _, learned_entries = reopened
+        if engine.memory is not None and learned_entries:
+            for h, c, hint in learned_entries:
                 engine.memory.unrecord(h, c, context_hint=hint)
         remaining = engine.store.count_flagged()
         return {

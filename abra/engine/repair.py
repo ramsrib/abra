@@ -20,7 +20,15 @@ import threading
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
 
-from .config import DEFAULT_GROQ_REPAIR_MODEL, DEFAULT_REPAIR_MODEL, RepairConfig, resolve_api_key
+from .config import (
+    DEFAULT_GROQ_REPAIR_MODEL,
+    DEFAULT_REPAIR_MODEL,
+    RepairConfig,
+    is_valid_api_key,
+    resolve_api_key,
+    validate_base_url,
+    validate_repair_model,
+)
 from .context import ContextSnapshot
 from .memory import Correction, normalize_words, similarity_ratio
 
@@ -37,6 +45,19 @@ SYSTEM_PROMPT = (
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def safe_error_summary(exc: Exception) -> str:
+    """Return a secret-free error summary (never echoes raw exception strings or headers)."""
+    name = type(exc).__name__
+    if isinstance(exc, TimeoutError):
+        return "TimeoutError"
+    if isinstance(exc, OSError):
+        return f"{name} (errno={exc.errno})" if exc.errno else name
+    m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
+    if m:
+        return f"{name} (HTTP {m.group(1)})"
+    return name
 
 
 class KeepAliveHttpPool:
@@ -272,9 +293,11 @@ class GeminiRepairBackend:
     provider_name = "gemini"
 
     def __init__(self, api_key: str, model: str = DEFAULT_REPAIR_MODEL, timeout_ms: int = 1500):
-        clean_model = model.strip()
-        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", clean_model):
-            raise ValueError(f"invalid Gemini repair model id: {model!r}")
+        clean_model = validate_repair_model("gemini", model, field_label="model")
+        if not clean_model:
+            raise ValueError("Gemini repair model id must not be empty")
+        if not is_valid_api_key(api_key):
+            raise ValueError("invalid Gemini API key format")
         self._api_key = api_key
         self.model = clean_model
         self._timeout_s = max(timeout_ms / 1000.0, 0.2)
@@ -341,8 +364,10 @@ class AnthropicRepairBackend:
     _url = "https://api.anthropic.com/v1/messages"
 
     def __init__(self, api_key: str, model: str = "claude-haiku-4-5-20251001", timeout_ms: int = 1500):
+        if not is_valid_api_key(api_key):
+            raise ValueError("invalid Anthropic API key format")
         self._api_key = api_key
-        self.model = model
+        self.model = validate_repair_model("anthropic", model, field_label="model") or "claude-haiku-4-5-20251001"
         self._timeout_s = max(timeout_ms / 1000.0, 0.2)
 
     def prewarm(self) -> None:
@@ -400,10 +425,12 @@ class OpenAICompatRepairBackend:
         provider_name: str = "openai_compat",
         extra_body: dict | None = None,
     ):
+        if api_key and not is_valid_api_key(api_key):
+            raise ValueError(f"invalid API key format for {provider_name}")
         self.provider_name = provider_name
         self._api_key = api_key
-        self.model = model
-        self._base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
+        self.model = validate_repair_model(provider_name, model, field_label="model")
+        self._base_url = validate_base_url(base_url or "https://api.openai.com/v1").rstrip("/")
         self._url = f"{self._base_url}/chat/completions"
         self._timeout_s = max(timeout_ms / 1000.0, 0.2)
         self._extra_body = dict(extra_body) if extra_body else {}
@@ -489,7 +516,7 @@ class FallbackRepairBackend:
         except Exception as e:
             _log(
                 f"repair: primary {self._primary.provider_name}:{self._primary.model} failed "
-                f"({type(e).__name__}: {e}), trying fallback {self._secondary.provider_name}:{self._secondary.model}"
+                f"({safe_error_summary(e)}), trying fallback {self._secondary.provider_name}:{self._secondary.model}"
             )
             out = self._secondary.repair(
                 raw_text,
@@ -515,11 +542,15 @@ def _build_single_backend(
         return NoopRepairBackend()
 
     if p == "groq":
-        eff_url = base_url or "https://api.groq.com/openai/v1"
-        eff_model = model or DEFAULT_GROQ_REPAIR_MODEL
+        # Groq always uses its official vendor endpoint; custom endpoints use provider='openai_compat'.
+        eff_url = "https://api.groq.com/openai/v1"
+        eff_model = validate_repair_model("groq", model or DEFAULT_GROQ_REPAIR_MODEL) or DEFAULT_GROQ_REPAIR_MODEL
         key = resolve_api_key("groq", api_key, base_url=eff_url)
         if not key:
             _log("repair: disabled (no API key found for provider='groq')")
+            return NoopRepairBackend()
+        if not is_valid_api_key(key):
+            _log("repair: disabled (invalid API key format for provider='groq')")
             return NoopRepairBackend()
         extra = {"reasoning_effort": "none"} if "qwen" in eff_model.lower() else {}
         return OpenAICompatRepairBackend(
@@ -527,13 +558,18 @@ def _build_single_backend(
             provider_name="groq", extra_body=extra,
         )
 
-    eff_url = base_url or ("https://api.openai.com/v1" if p == "openai_compat" else "")
+    eff_url = validate_base_url(base_url) if p == "openai_compat" and base_url else (
+        "https://api.openai.com/v1" if p == "openai_compat" else ""
+    )
     key = resolve_api_key(p, api_key, base_url=eff_url)
     is_local_compat = p == "openai_compat" and (
         "localhost" in eff_url or "127.0.0.1" in eff_url
     )
     if not key and not is_local_compat:
         _log(f"repair: disabled (no API key found for provider={p!r})")
+        return NoopRepairBackend()
+    if key and not is_valid_api_key(key):
+        _log(f"repair: disabled (invalid API key format for provider={p!r})")
         return NoopRepairBackend()
 
     if p == "gemini":
@@ -548,25 +584,39 @@ def _build_single_backend(
 
 
 def create_repair(config: RepairConfig) -> RepairBackend:
-    """Instantiate primary (and optional fallback) repair backend; degrade safely to Noop."""
+    """Instantiate primary (and optional fallback) repair backend; degrade safely to Noop.
+
+    Invalid cloud repair configuration logs a warning and degrades to local-only
+    dictation instead of preventing the engine from starting.
+    """
     if not config.enabled or (config.provider or "").strip().lower() == "none":
         return NoopRepairBackend()
 
-    primary = _build_single_backend(
-        config.provider,
-        model=config.model,
-        api_key=config.api_key,
-        base_url=config.base_url,
-        timeout_ms=config.timeout_ms,
-    )
-    if config.fallback_provider.strip():
-        secondary = _build_single_backend(
-            config.fallback_provider,
-            model=config.fallback_model,
-            api_key=config.fallback_api_key,
-            base_url=config.fallback_base_url,
+    try:
+        primary = _build_single_backend(
+            config.provider,
+            model=config.model,
+            api_key=config.api_key,
+            base_url=config.base_url,
             timeout_ms=config.timeout_ms,
         )
+    except ValueError as e:
+        _log(f"repair: disabled invalid primary configuration ({e})")
+        return NoopRepairBackend()
+
+    fb_provider = (config.fallback_provider or "").strip().lower()
+    if fb_provider and fb_provider != "none":
+        try:
+            secondary = _build_single_backend(
+                fb_provider,
+                model=config.fallback_model,
+                api_key=config.fallback_api_key,
+                base_url=config.fallback_base_url,
+                timeout_ms=config.timeout_ms,
+            )
+        except ValueError as e:
+            _log(f"repair: ignoring invalid fallback configuration ({e})")
+            secondary = NoopRepairBackend()
         if isinstance(primary, NoopRepairBackend):
             return secondary
         if not isinstance(secondary, NoopRepairBackend):

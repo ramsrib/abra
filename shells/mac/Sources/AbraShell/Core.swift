@@ -431,12 +431,12 @@ struct EngineConfigInfo: Equatable {
     var sttModel: String = "mlx-community/cohere-transcribe-2.0-8bit"
     var sttAdapter: String = ""
     var sttKeepWarm: Bool = true
-    var repairEnabled: Bool = true
-    var repairProvider: String = "groq"
-    var repairModel: String = "qwen/qwen3.8-27b"
+    var repairEnabled: Bool = false
+    var repairProvider: String = "none"
+    var repairModel: String = ""
     var repairBaseUrl: String = ""
-    var repairFallbackProvider: String = "gemini"
-    var repairFallbackModel: String = "gemini-3.5-flash-lite"
+    var repairFallbackProvider: String = ""
+    var repairFallbackModel: String = ""
     var hasRepairApiKey: Bool = false
     var hasFallbackApiKey: Bool = false
     var contextEnabled: Bool = true
@@ -456,7 +456,7 @@ struct EngineConfigInfo: Equatable {
         self.sttModel = d["stt_model"] as? String ?? "mlx-community/cohere-transcribe-2.0-8bit"
         self.sttAdapter = d["stt_adapter"] as? String ?? ""
         self.sttKeepWarm = d["stt_keep_warm"] as? Bool ?? true
-        self.repairEnabled = d["repair_enabled"] as? Bool ?? true
+        self.repairEnabled = d["repair_enabled"] as? Bool ?? false
         self.repairProvider = d["repair_provider"] as? String ?? "none"
         self.repairModel = d["repair_model"] as? String ?? ""
         self.repairBaseUrl = d["repair_base_url"] as? String ?? ""

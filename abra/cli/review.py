@@ -119,6 +119,10 @@ def apply_review_decision_with_revision(
             pairs = memory.record_diff(
                 row.final_text, corrected, context_hint=proj_hint, source="teacher_approved"
             )
+        if pairs:
+            store.set_review_learned(
+                row.id, reviewed_at=rev, entries=[(h, c, proj_hint) for h, c in pairs]
+            )
         return rev, pairs
     if decision == "edit":
         corrected = (custom_text or "").strip()
@@ -132,6 +136,10 @@ def apply_review_decision_with_revision(
             if memory
             else []
         )
+        if pairs:
+            store.set_review_learned(
+                row.id, reviewed_at=rev, entries=[(h, c, proj_hint) for h, c in pairs]
+            )
         return rev, pairs
     if decision == "reject":
         # Never copy disputed pasted text into the verified `corrected` column.

@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .config import DEFAULT_TEACHER_MODEL, LearningConfig, load_config, resolve_api_key
+from .config import DEFAULT_TEACHER_MODEL, LearningConfig, is_valid_api_key, load_config, resolve_api_key
 from .core import DEFAULT_CLIPS_DIR, SEED_VOCAB
 from .dictionary import Dictionary
 from .memory import extract_diff_pairs, normalize_words
@@ -31,10 +31,15 @@ from .store import ClipRow, Store, resolve_clips_dir
 
 USER_AGENT = "abra-teacher/0.3 (macOS)"
 
-_UNI_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", flags=re.UNICODE)
+_FILLER_STRIP_RE = re.compile(r"(?<!\w)(?:um+|uh+)(?!\w)\s*,?", flags=re.IGNORECASE)
+# Tokenizes signed numbers (including Unicode minus U+2212), Unicode words with
+# internal apostrophes, and meaning-bearing punctuation/symbols as explicit tokens.
+_CANON_TOKEN_RE = re.compile(
+    r"[-−+]?\d+(?:[.,]\d+)?%?|[^\W\d_]+(?:'[^\W\d_]+)*|[^\w\s]",
+    flags=re.UNICODE,
+)
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
-_PURE_FILLERS = frozenset({"um", "uh", "uhh", "umm"})
-_TRIVIAL_INS_DEL = frozenset({"the", "a", "an", "um", "uh", "uhh", "umm"})
+_TRIVIAL_INS_DEL = frozenset({"the", "a", "an"})
 _CONTRACTIONS: dict[str, tuple[str, ...]] = {
     "there's": ("there", "is"),
     "here's": ("here", "is"),
@@ -67,25 +72,30 @@ _CONTRACTIONS: dict[str, tuple[str, ...]] = {
 
 
 def _canonical_tokens(text: str) -> list[str]:
+    # Strip pure vocal fillers ("um,", "uh") and an optional sentence-final period,
+    # while keeping numeric signs (-5 / −5) and meaning-bearing punctuation (commas,
+    # question marks, semicolons, etc.) so ambiguous changes go to human review.
+    cleaned = _FILLER_STRIP_RE.sub(" ", text).strip()
+    if cleaned.endswith(".") and not cleaned.endswith(".."):
+        cleaned = cleaned[:-1].rstrip()
     out: list[str] = []
-    for w in _UNI_WORD_RE.findall(text.lower()):
-        if w in _PURE_FILLERS:
-            continue
-        if w in _CONTRACTIONS:
-            out.extend(_CONTRACTIONS[w])
+    for raw_tok in _CANON_TOKEN_RE.findall(cleaned.lower()):
+        tok = raw_tok.replace("\u2212", "-")
+        if tok in _CONTRACTIONS:
+            out.extend(_CONTRACTIONS[tok])
         else:
-            out.append(w)
+            out.append(tok)
     return out
 
 
 def texts_substantively_agree(pasted: str, teacher: str) -> bool:
     """True when pasted and teacher match after normalizing pure vocal fillers,
-    non-negating contractions ('there's' == 'there is'), and at most 2
-    trivial unstressed article/vocal-filler insertions or deletions ('the'/'a'/'an').
+    optional trailing period, non-negating contractions ('there's' == 'there is'),
+    and at most 2 trivial unstressed article insertions or deletions ('the'/'a'/'an').
 
-    Uses Unicode-aware tokenization, requires non-empty tokens, and never ignores
-    substitutions, negations ('not'/'no'/'never'), ambiguous words ('well'/'like'),
-    or dropped content words.
+    Preserves numeric signs (-5 vs 5) and meaning-bearing punctuation (commas,
+    question marks, etc.), requires non-empty tokens, and sends any substitution,
+    negation, sign flip, or punctuation change to human review.
     """
     a = _canonical_tokens(pasted)
     b = _canonical_tokens(teacher)
@@ -129,6 +139,8 @@ class GeminiAudioTeacher:
         clean_model = model.strip()
         if not _MODEL_ID_RE.fullmatch(clean_model):
             raise ValueError(f"invalid Gemini teacher model id: {model!r}")
+        if not is_valid_api_key(api_key):
+            raise ValueError("invalid Gemini teacher API key format")
         self._api_key = api_key
         self.model = clean_model
         self._timeout_s = timeout_s

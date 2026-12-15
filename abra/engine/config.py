@@ -40,6 +40,41 @@ _OPENAI_COMPAT_HOST_ENV: dict[str, tuple[str, ...]] = {
     "api.mistral.ai": ("ABRA_MISTRAL_API_KEY", "MISTRAL_API_KEY"),
 }
 
+VALID_STT_BACKENDS = frozenset({"auto", "cohere", "parakeet", "http"})
+VALID_REPAIR_PROVIDERS = frozenset({"none", "groq", "gemini", "anthropic", "openai_compat"})
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def is_valid_api_key(key: str) -> bool:
+    """Reject keys containing CR/LF or ASCII control chars that break HTTP headers."""
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in key)
+
+
+def validate_repair_model(provider: str, model: str, *, field_label: str = "model") -> str:
+    """Validate a repair model ID; raises ValueError on whitespace, control chars, or invalid Gemini IDs."""
+    clean = model.strip()
+    if not clean:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError(f"invalid {field_label}: must not contain whitespace or control characters")
+    p = (provider or "").strip().lower()
+    if p == "gemini" and not MODEL_ID_RE.fullmatch(clean):
+        raise ValueError(f"invalid Gemini {field_label}: use letters, digits, and . _ : / - only")
+    return clean
+
+
+def validate_base_url(raw_url: str) -> str:
+    """Validate an optional HTTP(S) base URL for openai_compat endpoints."""
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError("invalid base_url: must not contain whitespace or control characters")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("invalid base_url: expected an http:// or https:// URL with a hostname")
+    return clean
+
 
 @dataclass(frozen=True)
 class SttConfig:
@@ -441,6 +476,45 @@ def save_config_updates(updates: dict, path: Path | None = None) -> Path:
                 if fb_changed and "repair_fallback_api_key" not in updates:
                     rep.pop("fallback_api_key", None)
 
+                # Built-in vendor providers always use their fixed official endpoints;
+                # clear any previously saved custom base_url when switching away from openai_compat.
+                eff_prov = str(rep.get("provider", "none")).strip().lower()
+                if eff_prov != "openai_compat":
+                    rep.pop("base_url", None)
+
+                # Validate post-merge repair settings before persisting so a typo
+                # can never brick engine startup or inject malformed HTTP headers.
+                if eff_prov and eff_prov not in VALID_REPAIR_PROVIDERS:
+                    raise ValueError(
+                        f"unsupported repair_provider: {eff_prov!r} "
+                        f"(expected one of {', '.join(sorted(VALID_REPAIR_PROVIDERS))})"
+                    )
+                eff_fb_prov = str(rep.get("fallback_provider", "")).strip().lower()
+                if eff_fb_prov and eff_fb_prov not in VALID_REPAIR_PROVIDERS:
+                    raise ValueError(f"unsupported repair_fallback_provider: {eff_fb_prov!r}")
+                if "model" in rep:
+                    rep["model"] = validate_repair_model(
+                        eff_prov, str(rep.get("model", "")), field_label="repair_model"
+                    )
+                if "fallback_model" in rep:
+                    rep["fallback_model"] = validate_repair_model(
+                        eff_fb_prov, str(rep.get("fallback_model", "")), field_label="repair_fallback_model"
+                    )
+                if "base_url" in rep:
+                    rep["base_url"] = validate_base_url(str(rep.get("base_url", "")))
+                for k_field in ("api_key", "fallback_api_key"):
+                    k_val = str(rep.get(k_field, ""))
+                    if k_val and not is_valid_api_key(k_val):
+                        raise ValueError(
+                            f"invalid {k_field}: must not contain newlines or control characters"
+                        )
+
+            stt_sec = raw.get("stt")
+            if isinstance(stt_sec, dict) and "backend" in stt_sec:
+                eff_backend = str(stt_sec.get("backend", "auto")).strip().lower()
+                if eff_backend not in VALID_STT_BACKENDS:
+                    raise ValueError(f"unsupported stt_backend: {eff_backend!r}")
+
             # When switching stt_backend without explicitly specifying stt_model, pick the
             # matching default model so switching Cohere <-> Parakeet works in one click.
             if "stt_backend" in updates and "stt_model" not in updates:
@@ -483,16 +557,23 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
     stt_adapter = str(s.get("adapter", cfg.stt.adapter))
     stt_keep_warm = bool(s.get("keep_warm", True))
 
-    rep_enabled = bool(r.get("enabled", True))
-    rep_provider = str(r.get("provider", "gemini"))
-    default_rep_model = DEFAULT_GROQ_REPAIR_MODEL if rep_provider == "groq" else DEFAULT_REPAIR_MODEL
+    rep_enabled = bool(r.get("enabled", False))
+    rep_provider = str(r.get("provider", "none"))
+    if rep_provider == "groq":
+        default_rep_model = DEFAULT_GROQ_REPAIR_MODEL
+    elif rep_provider == "gemini":
+        default_rep_model = DEFAULT_REPAIR_MODEL
+    elif rep_provider == "anthropic":
+        default_rep_model = "claude-haiku-4-5-20251001"
+    else:
+        default_rep_model = ""
     rep_model = str(r.get("model", default_rep_model))
-    rep_base_url = str(r.get("base_url", ""))
+    rep_base_url = str(r.get("base_url", "")) if rep_provider == "openai_compat" else ""
     rep_api_key = str(r.get("api_key", ""))
     rep_fb_provider = str(r.get("fallback_provider", ""))
     rep_fb_model = str(r.get("fallback_model", ""))
     rep_fb_key = str(r.get("fallback_api_key", ""))
-    rep_fb_url = str(r.get("fallback_base_url", ""))
+    rep_fb_url = str(r.get("fallback_base_url", "")) if rep_fb_provider == "openai_compat" else ""
 
     adapters_dir = ABRA_HOME / "adapters"
     active_link = adapters_dir / "active"

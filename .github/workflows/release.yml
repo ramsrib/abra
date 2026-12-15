@@ -74,7 +74,7 @@ jobs:
       - name: Test engine
         run: |
           command -v uv >/dev/null || brew install uv
-          uv sync --frozen
+          uv sync --frozen --python 3.12
           make test
 
       - name: Version

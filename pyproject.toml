@@ -2,7 +2,7 @@
 name = "abra"
 version = "0.2.0"
 description = "abra — local push-to-talk dictation for macOS (engine + replaceable shells)"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dependencies = [
     "mlx-audio>=0.5.9",
     "parakeet-mlx",

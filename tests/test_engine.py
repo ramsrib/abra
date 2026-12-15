@@ -471,7 +471,8 @@ class EngineStoreTeacherReviewTests(unittest.TestCase):
             mem.close()
 
     def test_shadow_teacher_and_review_flow(self):
-        self.assertTrue(texts_substantively_agree("Hello, world!", "hello world"))
+        self.assertTrue(texts_substantively_agree("Hello world.", "hello world"))
+        self.assertFalse(texts_substantively_agree("No, more changes.", "No more changes."))
         self.assertFalse(texts_substantively_agree("we want temple", "we own Temple"))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1449,6 +1450,11 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(r_rd["learned"], [{"heard": "want", "corrected": "own"}])
             assert_all_snake_case_keys(self, r_rd)
 
+            # Clean install config_get MUST report repair_enabled=False, repair_provider='none'
+            r_clean_cfg = handle_request(engine, {"id": 69, "cmd": "config_get"}, config_path=cfg_path)
+            self.assertFalse(r_clean_cfg["config"]["repair_enabled"])
+            self.assertEqual(r_clean_cfg["config"]["repair_provider"], "none")
+
             # config_set writes 0600 TOML, redacts embedded URL creds, and NEVER echoes raw API keys
             r_cs = handle_request(
                 engine,
@@ -1457,8 +1463,10 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                     "cmd": "config_set",
                     "updates": {
                         "stt_backend": "parakeet",
-                        "repair_provider": "groq",
-                        "repair_api_key": "gsk-super-secret",
+                        "repair_enabled": True,
+                        "repair_provider": "openai_compat",
+                        "repair_model": "custom-model",
+                        "repair_api_key": "custom-super-secret",
                         "repair_base_url": "https://user:pass@proxy.example:8443/v1?token=secret_tok",
                         "include_screen_lines": True,
                     },
@@ -1470,19 +1478,30 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(r_cs["config"]["stt_backend"], "parakeet")
             self.assertEqual(r_cs["config"]["stt_model"], LEGACY_PARAKEET_MODEL)
             self.assertEqual(r_cs["config"]["repair_base_url"], "https://proxy.example:8443/v1")
-            self.assertNotIn("gsk-super-secret", json.dumps(r_cs))
+            self.assertNotIn("custom-super-secret", json.dumps(r_cs))
             self.assertNotIn("secret_tok", json.dumps(r_cs))
             self.assertNotIn("user:pass", json.dumps(r_cs))
             assert_all_snake_case_keys(self, r_cs)
 
-            # Switching repair_provider MUST clear the old provider's inline API key
+            # Switching from openai_compat to groq MUST clear both the old API key and old custom base_url
             r_sw = handle_request(
                 engine,
-                {"id": 8, "cmd": "config_set", "updates": {"repair_provider": "anthropic"}},
+                {"id": 8, "cmd": "config_set", "updates": {"repair_provider": "groq", "repair_api_key": "gsk-new-key"}},
                 config_path=cfg_path,
             )
             self.assertTrue(r_sw["ok"])
-            self.assertNotIn("gsk-super-secret", cfg_path.read_text())
+            self.assertNotIn("custom-super-secret", cfg_path.read_text())
+            self.assertNotIn("proxy.example", cfg_path.read_text())
+            self.assertEqual(r_sw["config"]["repair_base_url"], "")
+
+            # Switching repair_provider without a new key MUST clear the previous key
+            r_sw2 = handle_request(
+                engine,
+                {"id": 81, "cmd": "config_set", "updates": {"repair_provider": "anthropic"}},
+                config_path=cfg_path,
+            )
+            self.assertTrue(r_sw2["ok"])
+            self.assertNotIn("gsk-new-key", cfg_path.read_text())
 
             # Minimal mode toggle MUST NOT erase persisted repair_enabled/context_enabled
             handle_request(engine, {"id": 9, "cmd": "config_set", "updates": {"minimal": True}}, config_path=cfg_path)
@@ -1534,9 +1553,14 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 "check this Claude session on Temple",
             )
         )
-        # Non-ASCII negation and ambiguous words ('well') MUST NOT auto-agree
+        # Non-ASCII negation, ambiguous words ('well'), punctuation flips, and numeric signs MUST NOT auto-agree
         self.assertFalse(texts_substantively_agree("送信する", "送信しない"))
         self.assertFalse(texts_substantively_agree("Well water is safe", "Water is safe"))
+        self.assertFalse(texts_substantively_agree("No, more changes.", "No more changes."))
+        self.assertFalse(texts_substantively_agree("Set the temperature to -5.", "Set the temperature to 5."))
+        self.assertFalse(texts_substantively_agree("Set the temperature to \u22125.", "Set the temperature to 5."))
+        self.assertFalse(texts_substantively_agree("Are you ready?", "Are you ready."))
+        self.assertTrue(texts_substantively_agree("Um, commit and push", "commit and push."))
         self.assertFalse(texts_substantively_agree("", ""))
 
         # 2) Structured diff_segments handles literal brackets `[...]` safely
@@ -1618,14 +1642,53 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(mem.count(), 1)
             assert_all_snake_case_keys(self, batch)
 
-            # review_undo reopens approved clip and unrecords learned memory
-            undone = handle_request(engine, {"id": 4, "cmd": "review_undo", "clip_id": ids[0]})
+            # review_undo MUST require expected_reviewed_at at the protocol boundary
+            with self.assertRaises(ValueError):
+                handle_request(engine, {"id": 40, "cmd": "review_undo", "clip_id": ids[0]})
+
+            # review_undo with exact revision token reopens approved clip and unrecords ONLY its learned memory
+            undone = handle_request(
+                engine,
+                {
+                    "id": 4,
+                    "cmd": "review_undo",
+                    "clip_id": ids[0],
+                    "expected_reviewed_at": batch["results"][0]["reviewed_at"],
+                },
+            )
             self.assertTrue(undone["ok"])
             self.assertEqual(undone["status"], "flagged")
             self.assertEqual(undone["remaining_flagged"], 2)
             self.assertEqual(undone["memory_count"], 0)
             self.assertEqual(mem.count(), 0)
             assert_all_snake_case_keys(self, undone)
+
+            # Undoing a decision made while memory was disabled MUST NOT delete an unrelated memory pair
+            mem.record("clot", "Claude", context_hint="abra", source="user_edit")
+            self.assertEqual(mem.count(), 1)
+            engine_nomem = Engine(
+                config=AbraConfig().as_minimal(),
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            r_nomem = handle_request(engine_nomem, {"id": 401, "cmd": "review_decide", "clip_id": ids[0], "decision": "approve"})
+            self.assertTrue(r_nomem["ok"] and r_nomem["reviewed_at"])
+            r_undo_nomem = handle_request(
+                engine,
+                {
+                    "id": 402,
+                    "cmd": "review_undo",
+                    "clip_id": ids[0],
+                    "expected_reviewed_at": r_nomem["reviewed_at"],
+                },
+            )
+            self.assertTrue(r_undo_nomem["ok"])
+            self.assertEqual(mem.count(), 1)  # unrelated pre-existing entry preserved
+            mem.unrecord("clot", "Claude", context_hint="abra")
 
             # Revision-guarded review_undo MUST NOT erase a newer History correction
             r_app = handle_request(engine, {"id": 41, "cmd": "review_decide", "clip_id": ids[0], "decision": "approve"})
@@ -1666,6 +1729,99 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
 
             store.close()
             mem.close()
+
+    def test_release_validation_safe_logging_template_and_groq_url_isolation(self):
+        import io
+        from contextlib import redirect_stderr
+        from abra.engine.config import RepairConfig, save_config_updates
+        from abra.engine.repair import FallbackRepairBackend, OpenAICompatRepairBackend, create_repair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.toml"
+
+            # 1) config_set rejects invalid Gemini primary/backup model IDs and newline-injected API keys
+            with self.assertRaises(ValueError):
+                save_config_updates(
+                    {"repair_enabled": True, "repair_provider": "gemini", "repair_model": "gemini 3.5 bad"},
+                    path=cfg_path,
+                )
+            with self.assertRaises(ValueError):
+                save_config_updates(
+                    {
+                        "repair_enabled": True,
+                        "repair_provider": "groq",
+                        "repair_fallback_provider": "gemini",
+                        "repair_fallback_model": "gemini bad model",
+                    },
+                    path=cfg_path,
+                )
+            with self.assertRaises(ValueError):
+                save_config_updates(
+                    {"repair_enabled": True, "repair_provider": "groq", "repair_api_key": "gsk_ok\nX-Injected: 1"},
+                    path=cfg_path,
+                )
+            self.assertFalse(cfg_path.exists())
+
+            # 2) Invalid hand-edited Gemini model degrades to Noop instead of blocking local engine startup
+            degraded = create_repair(
+                RepairConfig(enabled=True, provider="gemini", model="gemini bad model", api_key="AIza_test")
+            )
+            self.assertIsInstance(degraded, NoopRepairBackend)
+
+            # 3) Groq always uses official api.groq.com URL even if a stale base_url is present
+            groq_b = create_repair(
+                RepairConfig(
+                    enabled=True,
+                    provider="groq",
+                    model="qwen/qwen3.8-27b",
+                    api_key="gsk_test",
+                    base_url="https://attacker.example/v1",
+                )
+            )
+            self.assertIsInstance(groq_b, OpenAICompatRepairBackend)
+            self.assertEqual(groq_b._url, "https://api.groq.com/openai/v1/chat/completions")
+
+            # 4) Fallback and Engine error logs NEVER echo raw API keys from header exceptions
+            secret_tok = "gsk_super_secret_header_leak_12345"
+
+            class LeakingBackend:
+                provider_name = "groq"
+                model = "qwen"
+
+                def repair(self, raw_text, **kwargs):
+                    raise ValueError(f"Invalid header value b'Bearer {secret_tok}\\n'")
+
+            class OkBackend:
+                provider_name = "gemini"
+                model = "gemini-3.5-flash-lite"
+
+                def repair(self, raw_text, **kwargs):
+                    return raw_text
+
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                fb = FallbackRepairBackend(LeakingBackend(), OkBackend())
+                self.assertEqual(fb.repair("hello"), "hello")
+                eng = Engine(
+                    config=AbraConfig().as_minimal(),
+                    stt=FakeStt("hello"),
+                    dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                    context_provider=NullContextProvider(),
+                    repair=LeakingBackend(),
+                    store=None,
+                    keep_warm=False,
+                )
+                res = eng.process_clip(np.zeros(SAMPLE_RATE, dtype=np.float32), 1.0, 2.0)
+                self.assertEqual(res.text, "hello")
+            self.assertNotIn(secret_tok, buf.getvalue())
+
+            # 5) Shipping config.example.toml MUST keep repair disabled even with ambient GOOGLE_API_KEY
+            example_cfg = Path(__file__).resolve().parents[1] / "config.example.toml"
+            with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "AIza_ambient"}, clear=True):
+                loaded_ex = load_config(example_cfg)
+                self.assertFalse(loaded_ex.repair.enabled)
+                self.assertIsInstance(create_repair(loaded_ex.repair), NoopRepairBackend)
 
 
 if __name__ == "__main__":

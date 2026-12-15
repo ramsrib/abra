@@ -255,10 +255,9 @@ class Engine:
                         f"{self.repair.provider_name}:{self.repair.model}",
                     )
             except Exception as e:
+                from .repair import safe_error_summary
                 repair_ms = (time.perf_counter() - rt0) * 1000
-                import re as _re
-                safe_err = _re.sub(r"([?&](?:key|api_key|token)=)[^&\s]+", r"\1***", str(e))
-                _log(f"repair: fallback to dictionary ({type(e).__name__}: {safe_err})")
+                _log(f"repair: fallback to dictionary ({safe_error_summary(e)})")
 
         peak = float(np.abs(audio).max()) if len(audio) else 0.0
 

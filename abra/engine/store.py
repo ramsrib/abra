@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS clips (
     teacher_model     TEXT,
     status            TEXT DEFAULT 'pending',
     correction_source TEXT,
-    reviewed_at       TEXT
+    reviewed_at       TEXT,
+    review_learned_json TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id          INTEGER PRIMARY KEY,
@@ -80,6 +81,7 @@ _ADDITIVE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("status", "TEXT DEFAULT 'pending'"),
     ("correction_source", "TEXT"),
     ("reviewed_at", "TEXT"),
+    ("review_learned_json", "TEXT"),
 )
 
 
@@ -271,10 +273,11 @@ class Store:
                 """
                 UPDATE clips
                 SET corrected = ?, status = 'user_edit',
-                    correction_source = 'user_edit', reviewed_at = ?
+                    correction_source = 'user_edit', reviewed_at = ?,
+                    review_learned_json = NULL
                 WHERE id = ?
                 """,
-                (corrected_text, iso(time.time()), clip_id),
+                (corrected_text, f"{iso(time.time())}:{time.monotonic_ns()}", clip_id),
             )
             self.db.commit()
             return cur.rowcount == 1
@@ -343,7 +346,8 @@ class Store:
                 SET corrected = CASE WHEN ? IS NOT NULL THEN ? ELSE corrected END,
                     status = ?,
                     correction_source = ?,
-                    reviewed_at = ?
+                    reviewed_at = ?,
+                    review_learned_json = NULL
                 WHERE id = ? AND status = 'flagged'
                 """,
                 (corrected_text, corrected_text, decision, decision, rev, clip_id),
@@ -351,54 +355,83 @@ class Store:
             self.db.commit()
             return rev if cur.rowcount == 1 else None
 
+    def set_review_learned(
+        self,
+        clip_id: int,
+        *,
+        reviewed_at: str,
+        entries: list[tuple[str, str, str]],
+    ) -> bool:
+        """Persist exact `(heard, corrected, context_hint)` memory entries recorded by this decision."""
+        payload = json.dumps([[h, c, hint] for h, c, hint in entries], ensure_ascii=False)
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE clips SET review_learned_json = ? WHERE id = ? AND reviewed_at = ?",
+                (payload, clip_id, reviewed_at),
+            )
+            self.db.commit()
+            return cur.rowcount == 1
+
     def reopen_review(
         self,
         clip_id: int,
         *,
-        expected_reviewed_at: str | None = None,
-    ) -> ClipRow | None:
-        """Undo a review decision atomically, returning the pre-undo ClipRow if reopened.
+        expected_reviewed_at: str,
+    ) -> tuple[ClipRow, list[tuple[str, str, str]]] | None:
+        """Undo a review decision atomically, returning `(pre_undo_row, learned_entries)`.
 
-        When `expected_reviewed_at` is given, only reopens if that exact decision
-        revision is still current — preventing an old Undo toast from erasing a
-        newer History correction.
+        Requires the exact `expected_reviewed_at` revision token returned by
+        `resolve_flagged` so an old Undo action can never erase a newer History edit.
         """
+        rev = (expected_reviewed_at or "").strip()
+        if not rev:
+            raise ValueError("expected_reviewed_at is required to undo a review decision")
         with self._lock:
             where = (
                 "id = ? AND status IN ('teacher_approved', 'user_edit', 'rejected')"
-                " AND teacher_text IS NOT NULL"
+                " AND teacher_text IS NOT NULL AND reviewed_at = ?"
             )
-            params: list[object] = [clip_id]
-            if expected_reviewed_at:
-                where += " AND reviewed_at = ?"
-                params.append(expected_reviewed_at)
+            params = (clip_id, rev)
             row_t = self.db.execute(
                 f"""
                 SELECT id, file, started_at, COALESCE(duration_s, 0.0), model,
                        COALESCE(transcript, ''), COALESCE(final_text, transcript, ''),
                        corrected, temple_project, context_json,
-                       teacher_text, teacher_model, COALESCE(status, 'pending')
+                       teacher_text, teacher_model, COALESCE(status, 'pending'),
+                       review_learned_json
                 FROM clips
                 WHERE {where}
                 """,
-                tuple(params),
+                params,
             ).fetchone()
             if row_t is None:
                 return None
-            prior = ClipRow(*row_t)
+            prior = ClipRow(*row_t[:-1])
+            learned_raw = row_t[-1]
+            learned: list[tuple[str, str, str]] = []
+            if learned_raw:
+                try:
+                    parsed = json.loads(learned_raw)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if isinstance(item, list) and len(item) == 3:
+                                learned.append((str(item[0]), str(item[1]), str(item[2])))
+                except json.JSONDecodeError:
+                    learned = []
             cur = self.db.execute(
                 f"""
                 UPDATE clips
                 SET status = 'flagged',
                     corrected = NULL,
                     correction_source = NULL,
-                    reviewed_at = NULL
+                    reviewed_at = NULL,
+                    review_learned_json = NULL
                 WHERE {where}
                 """,
-                tuple(params),
+                params,
             )
             self.db.commit()
-            return prior if cur.rowcount == 1 else None
+            return (prior, learned) if cur.rowcount == 1 else None
 
     # -- queries -----------------------------------------------------------
 

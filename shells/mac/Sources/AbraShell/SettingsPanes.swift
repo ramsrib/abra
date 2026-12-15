@@ -17,7 +17,7 @@ enum SettingsSavePhase: Equatable {
 final class SettingsDraft: ObservableObject {
     @Published var minimal: Bool = false
     @Published var sttBackend: String = "cohere"
-    @Published var repairEnabled: Bool = true
+    @Published var repairEnabled: Bool = false
     @Published var repairProvider: String = "groq"
     @Published var repairModel: String = ""
     @Published var repairBaseUrl: String = ""
@@ -94,14 +94,20 @@ final class SettingsDraft: ObservableObject {
     func applyProviderDefaults(newProvider: String) {
         repairApiKeyInput = ""
         editingApiKey = false
+        if newProvider != "openai_compat" {
+            repairBaseUrl = ""
+        }
         guard let c = store?.config else { return }
-        guard newProvider != normalizedProvider(c.repairProvider) else { return }
         if newProvider == "groq" && (repairModel.isEmpty || repairModel.hasPrefix("gemini") || repairModel.hasPrefix("claude")) {
             repairModel = "qwen/qwen3.8-27b"
-        } else if newProvider == "gemini" && !repairModel.hasPrefix("gemini") {
+        } else if newProvider == "gemini" && (repairModel.isEmpty || !repairModel.hasPrefix("gemini")) {
             repairModel = "gemini-3.5-flash-lite"
-        } else if newProvider == "anthropic" && !repairModel.hasPrefix("claude") {
+        } else if newProvider == "anthropic" && (repairModel.isEmpty || !repairModel.hasPrefix("claude")) {
             repairModel = "claude-haiku-4-5-20251001"
+        } else if newProvider == "openai_compat" && newProvider != normalizedProvider(c.repairProvider) {
+            if repairModel == "qwen/qwen3.8-27b" || repairModel == "gemini-3.5-flash-lite" || repairModel == "claude-haiku-4-5-20251001" {
+                repairModel = ""
+            }
         }
     }
 
@@ -140,7 +146,8 @@ final class SettingsDraft: ObservableObject {
                 updates["repair_provider"] = repairProvider
             }
             if repairModel != c.repairModel { updates["repair_model"] = repairModel }
-            if repairBaseUrl != c.repairBaseUrl { updates["repair_base_url"] = repairBaseUrl }
+            let effBaseUrl = repairProvider == "openai_compat" ? repairBaseUrl : ""
+            if effBaseUrl != c.repairBaseUrl { updates["repair_base_url"] = effBaseUrl }
             if fallbackProvider != c.repairFallbackProvider {
                 updates["repair_fallback_provider"] = fallbackProvider
             }
@@ -323,6 +330,11 @@ struct SpeechSettingsPane: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+                .onChange(of: draft.repairEnabled) { _, enabled in
+                    if enabled && draft.repairModel.isEmpty {
+                        draft.applyProviderDefaults(newProvider: draft.repairProvider)
+                    }
+                }
 
                 if draft.repairEnabled {
                     Picker("Provider", selection: $draft.repairProvider) {
@@ -415,9 +427,20 @@ struct SpeechSettingsPane: View {
         }
     }
 
+    private var savedKeyMatchesDraft: Bool {
+        let c = store.config
+        guard c.hasRepairApiKey else { return false }
+        let savedProv = c.repairProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if draft.repairProvider != savedProv { return false }
+        if draft.repairProvider == "openai_compat" && draft.repairBaseUrl != c.repairBaseUrl {
+            return false
+        }
+        return true
+    }
+
     @ViewBuilder
     private var apiKeyRow: some View {
-        if store.config.hasRepairApiKey && !draft.editingApiKey {
+        if savedKeyMatchesDraft && !draft.editingApiKey {
             LabeledContent("API key") {
                 HStack(spacing: 10) {
                     Label("API key configured", systemImage: "checkmark.circle.fill")
@@ -436,7 +459,7 @@ struct SpeechSettingsPane: View {
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 240)
-                    if store.config.hasRepairApiKey {
+                    if savedKeyMatchesDraft {
                         Button("Cancel") {
                             draft.repairApiKeyInput = ""
                             draft.editingApiKey = false

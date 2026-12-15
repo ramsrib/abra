@@ -106,9 +106,11 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
   `{total, next_cursor, projects, items}` — flagged Shadow Teacher queue with
   bracket-safe structured `segments`, `changed_words`, and on-disk `audio_path`.
 - `review_decide {clip_id, decision, corrected_text?}` /
-  `review_decide_batch {decisions}` / `review_undo {clip_id}` — resolves single
-  or batch (up to 100) flagged items with isolated per-item results and session
-  undo (`reopen_review` + `memory.unrecord`).
+  `review_decide_batch {decisions}` /
+  `review_undo {clip_id, expected_reviewed_at}` — resolves single or batch (up
+  to 100) flagged items with isolated per-item results and optimistic-lock
+  session undo (`reopen_review` + reversing only memory pairs recorded by that
+  exact decision).
 - `config_get` / `config_set {updates}` → `{config, saved, restart_required}` —
   flock-serialized `0600` atomic updates to `~/.abra/config.toml` with redacted
   URL credentials, zero raw API key echoing, and automatic key clearing on
