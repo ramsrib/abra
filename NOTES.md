@@ -10,7 +10,7 @@ The third notebook, complementing the other two:
 
 ## Todo
 
-- [ ] **0.3: bundle the engine into Abra.app** (python-build-standalone +
+- [ ] **0.4: bundle the engine into Abra.app** (python-build-standalone +
   pre-synced deps in Resources) — removes the uv/git/`~/.abra/engine`
   dependency entirely; cask shrinks to "install app". The headline chore.
 - [ ] **Self-relaunch after upgrade** — a running instance survives
@@ -19,7 +19,8 @@ The third notebook, complementing the other two:
 - [x] **STT bench + live repair + self-improving loop (experiment 02, 2026-12-14)** — graduated `cohere-transcribe-2.0-8bit` (swappable with `parakeet`), keep-alive Groq/Gemini repair, Temple `control.sock` context, `~/.abra/memory.db`, Signal A `edit_watcher`, Signal B `abra-teacher`, and `abra-review`.
 - [x] **Milestone 3: Temple `sessions.focused` integration** — Temple's read-only `sessions.focused` (protocol 5, snake_case) returns the session whose terminal has the keyboard (`not_found` while a field, sheet or overlay has it), its engine-verified local `transcript`, and with `screen: true` the visible `screen_lines` for local and SSH tabs; abra falls back to `sessions.ls` only on `invalid` (an older Temple), and `paste_confirmed` re-checks identity with `screen: false`. Pre-paste offset + focus-verified `paste_confirmed` arming in `AbraShell`. (Was `sessions.context` with `max_lines` until 2026-12-14.)
 - [x] **Local pause-chunked streaming STT** — shipped `abra/engine/stream.py` + stdio `stream_start`/`stream_chunk`/`stream_end`/`stream_abort` + `AbraShell` chunk streaming (local STT backends only, with automatic batch WAV fallback) so long clips overlap transcription with speech while keeping STT 100% local.
-- [ ] **Bounded EngineClient I/O deadlines** — give `AbraShell`'s stdio transport per-generation pipes, reply ID checks, and request deadlines so a hung engine child can be retired and retried cleanly without stalling capture fallback.
+- [x] **0.3 native macOS UI overhaul** — shipped unified monochrome Graphite `NSSplitViewController` window (`History`, `Review` with inline WAV playback / keyboard triage / safe bulk preview / session Undo, `Dictionary`, `Memory`, and consolidated `General` / `Models` / `Personalization` settings backed by atomic `config_set`), simplified menu bar popover, optional floating recording indicator HUD, and `#if DEBUG` headless `SnapshotMode` visual verification.
+- [ ] **Bounded EngineClient I/O deadlines** — per-generation `EngineTransport` pipes and reply ID checks are shipped in `Core.swift`; add bounded per-request I/O deadlines so a wedged engine child can be retired cleanly without stalling capture fallback.
 - [x] **Milestone 4: Personal MLX QLoRA fine-tuning pipeline** — shipped `abra/engine/lora.py`, `abra/engine/eval.py`, `abra-finetune` (`make finetune`), and optional `[stt] adapter` loading in `CohereBackend`: runs natively on Apple Silicon in pure MLX with frozen encoder prefix caching, strict verified-only dataset selection (`user_edit`, `teacher_approved`, `teacher_agreed`), persistent hash-based 20% holdout split evaluated against the current incumbent adapter, strict WER improvement gate, and serialized atomic promote/rollback symlinks under `~/.abra/adapters/`.
 - [ ] **Memory watch** — engine grew to 5.9GB after ~a day of use, and to
   16GB after 15 days (2026-10-17). Not a leak: active memory flat at 1.2GB,
@@ -62,8 +63,8 @@ The third notebook, complementing the other two:
   (`gh run download <run-id>`). `make release-local` runs `release.sh` on a
   Mac that holds the Developer ID identity and a `.env` with the notary key
   (`.env.example`): the fallback, releasing the Info.plist version as is.
-- **Releasing from GitHub: secrets** (set 2026-12-05 from mac-personal, which
-  holds the Developer ID key; same certificate and notary key as temple):
+- **Releasing from GitHub: secrets** (set 2026-12-05 from a Mac holding the
+  Developer ID key; same certificate and notary key as temple):
 
   | Secret | Value |
   |---|---|

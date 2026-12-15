@@ -130,9 +130,9 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
 
 - Multilingual / code-switching dictation (parakeet is English-only; whisper handles Tamil/Hindi mixing)
 - Voice commands mixed into dictation ("new line", "send it")
-- Whole-system dictation history with search (privacy: local SQLite, encrypted?)
 - iOS companion (keyboard extension) — different beast entirely
-- Fine-tuning/LoRA on own voice if accuracy plateaus
+- ~~Whole-system dictation history with search~~ ✅ shipped in 0.3 (`History` pane with audio playback, search, and `Correct…`)
+- ~~Fine-tuning/LoRA on own voice if accuracy plateaus~~ ✅ shipped in 0.3 (`abra-finetune` / `lora.py` / `eval.py`, native Apple Silicon MLX QLoRA gated on held-out WER)
 
 ---
 

@@ -1,6 +1,7 @@
-# Copy to ~/.abra/config.toml to customize abra.
+# Copy to ~/.abra/config.toml to customize abra — or configure directly from
+# abra ▸ Settings… (⌘,).
 # Every feature below is optional — set `minimal = true` (or pass `--minimal`)
-# to disable repair, context, memory, and edit watching for lowest resource use.
+# to disable AI cleanup, context, memory, and edit watching for lowest resource use.
 
 minimal = false
 

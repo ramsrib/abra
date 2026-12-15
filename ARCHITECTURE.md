@@ -20,7 +20,7 @@ wins becomes an engine-internal choice.
 │ paste · menu bar           │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher      │
 └────────────────────────────┘      └───────────────────────────────────────────────────┘
    abra/shell (Python)                 abra/engine
-   shells/mac (Swift, daily)           abra/cli (review)
+   shells/mac (Swift, daily)           abra/cli (review, finetune)
 ```
 
 ## Product thesis: local-owned STT + cloud self-improving loop (2026-12-14)
@@ -34,7 +34,7 @@ wins becomes an engine-internal choice.
 ### Self-improving loop invariants
 
 1. **Never treat an unedited send as ground truth.** Signal A (`edit_watcher.py`) watches the focused Temple session transcript after paste: identical submissions are marked `unedited_send` (not `corrected`) so hitting Enter on a typo never poisons memory or fine-tuning. Only actual human edits write `corrected` (`user_edit`) and immediately update `~/.abra/memory.db`.
-2. **Async Shadow Teacher catches bad sends (Signal B).** `abra-teacher` re-listens to unreviewed `.wav` files off the live path: exact full-token agreement marks `teacher_agreed`; any substantive difference marks `flagged` for `abra-review` (1-key approve/edit into `memory.db` and verified ground truth; rejecting leaves `corrected = NULL`).
+2. **Async Shadow Teacher catches bad sends (Signal B).** `abra-teacher` re-listens to unreviewed `.wav` files off the live path: trivial unstressed article/filler differences (`the`/`a`/`an`) and non-negating contractions (`there is` ↔ `there's`) auto-agree as `teacher_agreed`; any substantive word substitution, negation change, or content drop marks `flagged` for `abra-review` or the in-app **Review** queue (1-key approve/edit into `memory.db` and verified ground truth; rejecting leaves `corrected = NULL`).
 3. **State-guarded DB updates.** Async teacher and review writes are guarded against `status` / `corrected IS NULL` so they can never overwrite a newer human correction.
 4. **Privacy & scoping.** Temple context is only captured when Temple is the frontmost macOS app (`lsappinfo`). Ambient provider API keys are strictly scoped to their vendor's official hostname (custom/local endpoints like Ollama never receive `OPENAI_API_KEY`). Corpus and memory directories/DBs use owner-only `0700`/`0600` permissions, and diagnostic logs never print raw correction text.
 
@@ -43,7 +43,7 @@ wins becomes an engine-internal choice.
 - `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
 - `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
-- `shells/mac/` — the Swift shell (daily driver), talks to `abra-engine` over stdio.
+- `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio: `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, hotkey tap, audio player, store), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift`, `RecordingHUD.swift`, and `#if DEBUG` `SnapshotMode.swift`.
 - `scripts/` — `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
 - `tests/` — offline unit & regression test suite (`make test`).
 - `experiments/` — disposable bench harnesses and A/B tests only.
@@ -94,6 +94,27 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
   rules come from `vocab.toml` and are read-only; writes only ever touch
   `~/.abra/vocab.local.toml`. Rejected edits come back as `ok: false` with a
   human-readable `error` to show verbatim.
+- `recent_clips {limit?, before_id?, query?}` → `{clips, total, next_cursor}` —
+  paginated dictation history with optional text search and on-disk `audio_path`
+  for inline playback.
+- `correct_clip {clip_id, corrected_text}` → `{clip_id, learned, memory_count}` —
+  idempotent human correction from History; records verified ground truth and
+  updates `~/.abra/memory.db` (unrecording prior correction diffs on re-edit).
+- `memory_list` / `memory_delete {correction_id}` → `{entries}` — lists or
+  forgets learned correction pairs in `~/.abra/memory.db`.
+- `review_list {limit?, before_id?, project?, query?}` →
+  `{total, next_cursor, projects, items}` — flagged Shadow Teacher queue with
+  bracket-safe structured `segments`, `changed_words`, and on-disk `audio_path`.
+- `review_decide {clip_id, decision, corrected_text?}` /
+  `review_decide_batch {decisions}` / `review_undo {clip_id}` — resolves single
+  or batch (up to 100) flagged items with isolated per-item results and session
+  undo (`reopen_review` + `memory.unrecord`).
+- `config_get` / `config_set {updates}` → `{config, saved, restart_required}` —
+  flock-serialized `0600` atomic updates to `~/.abra/config.toml` with redacted
+  URL credentials, zero raw API key echoing, and automatic key clearing on
+  provider switch.
+- `adapter_rollback` → `{active_adapter}` — rolls back `~/.abra/adapters/active`
+  to the previous promoted MLX LoRA adapter.
 
 ## Hard-won platform rules (do not relearn these)
 

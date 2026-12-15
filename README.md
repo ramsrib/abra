@@ -11,23 +11,27 @@ and personal LoRA adapters can fine-tune the model to your accent and vocabulary
 
 > *abracadabra* — from the Aramaic **avra kehdabra**: "I create as I speak."
 
-- **Local-first STT** — `cohere-transcribe-2.0-8bit` on Apple's MLX by default
-  (~570ms warm, ~2.5GB RAM, native filler cleanup), with pause-chunked local
-  streaming so longer dictations transcribe while you speak. Need lower memory?
-  Switch to `parakeet-tdt-0.6b-v3` (~1.2GB RAM) or `--minimal` mode at any time.
-- **Modular & optional** — every extra stage (live LLM repair, terminal context,
+- **Local-first speech recognition** — **Cohere Transcribe 2.0**
+  (`cohere-transcribe-2.0-8bit`) on Apple Silicon MLX by default (~570 ms warm,
+  ~2.5 GB RAM, native filler cleanup), with pause-chunked local streaming so
+  longer dictations transcribe while you speak. Need lower memory? Switch to
+  **Parakeet TDT v3** (~1.2 GB RAM) or Minimal mode at any time.
+- **Modular & optional** — every extra stage (AI cleanup, terminal context,
   correction memory, edit watching) can be toggled independently in
-  `~/.abra/config.toml` or turned off together via `minimal = true`.
-- **Personal dictionary** — phrase rules fix *your* recurring mishears
-  ("come in and push" → "commit and push"); edit from the menu bar
-  (**Dictionary…**) or in `~/.abra/vocab.local.toml`.
-- **Self-improving loop** — optional live repair (`groq`, `gemini`, `anthropic`,
-  or any OpenAI-compatible/local endpoint), async Shadow Teacher (`abra-teacher`),
-  1-key diff review (`abra-review` → `~/.abra/memory.db`), and on-device MLX
-  QLoRA fine-tuning (`abra-finetune`) gated on held-out WER.
-- **Native macOS shell** — menu bar app, hold-Fn (or right Option / right ⌘)
-  hotkey with combo pass-through, launch at login, and a mic indicator that only
-  lights while recording.
+  **Settings (`⌘,`)** or `~/.abra/config.toml`, or turned off together via
+  `minimal = true`.
+- **Personal dictionary & memory** — add phrase replacements in **Dictionary**
+  (`~/.abra/vocab.local.toml`) and let **Memory** (`~/.abra/memory.db`) learn
+  automatically from your edits and reviewed clips.
+- **Self-improving loop** — optional AI cleanup (`groq`, `gemini`, `anthropic`,
+  or any OpenAI-compatible/local endpoint with automatic backup provider),
+  async Shadow Teacher (`abra-teacher`), keyboard-driven **Review** queue with
+  inline audio playback and undo, and on-device MLX LoRA voice adaptation
+  (`abra-finetune`) gated on held-out WER.
+- **Native macOS app** — calm monochromatic menu bar popover, optional floating
+  recording indicator, hold-Fn (or Right ⌥ / Right ⌘) hotkey with combo
+  pass-through, unified sidebar window (**History**, **Review**, **Dictionary**,
+  **Memory**, **General**, **Models**, **Personalization**), and Open at login.
 
 ## Install
 
@@ -50,15 +54,17 @@ Requires an Apple Silicon Mac on macOS 13+.
 
 ### Configuration (optional)
 
-Copy `config.example.toml` to `~/.abra/config.toml` to customize:
+Configure everything from **abra ▸ Settings… (`⌘,`)**, or copy
+`config.example.toml` to `~/.abra/config.toml`:
 
-- **Switch STT model or low-RAM mode:** set `backend = "parakeet"` (or launch
-  with `--parakeet` / `--minimal`).
-- **Enable fast live repair:** configure `[repair]` with `groq` (fastest, with
-  optional `gemini` fallback), `gemini`, `anthropic`, or a local `openai_compat`
-  endpoint. Without an API key configured, abra runs 100% locally.
-- **Enable personal LoRA adapter:** once trained via `abra-finetune`, set
-  `adapter = "~/.abra/adapters/active"` under `[stt]`.
+- **Switch speech model or low-memory mode:** choose **Parakeet TDT v3** or
+  **Minimal mode** in Settings (or pass `--parakeet` / `--minimal`).
+- **Enable AI cleanup:** configure `[repair]` with `groq` (with optional
+  `gemini` backup), `gemini`, `anthropic`, or a local `openai_compat` endpoint
+  such as Ollama. Without an API key configured, abra runs 100% on-device.
+- **Enable voice adaptation:** once trained via `abra-finetune`, enable
+  **Use custom voice model** in Settings (or set
+  `adapter = "~/.abra/adapters/active"` under `[stt]`).
 
 ### From source (development)
 
@@ -89,7 +95,8 @@ Swift menu bar app (`shells/mac`) and a Python terminal shell (`abra/shell`).
   `eval.py`, `store.py`, and `serve.py`
 - `abra/cli/` — `abra-review` (1-key diff reviewer) and `abra-finetune`
   (on-device MLX QLoRA trainer with held-out WER promotion gate)
-- `shells/mac/` — native Swift menu bar shell (daily driver)
+- `shells/mac/` — native Swift/SwiftUI macOS app (menu bar popover, floating
+  recording indicator, unified History/Review/Dictionary/Memory/Settings window)
 - `vocab.toml` — shipped seed dictionary rules; yours live in
   `~/.abra/vocab.local.toml`
 - `config.example.toml` — documented template for `~/.abra/config.toml`
