@@ -137,7 +137,7 @@ final class RecordingHUDController {
         guard store.hudEnabled else { return }
         hideWork?.cancel()
         hideWork = nil
-        store.hudPhase = .processing(label: repairActive ? "Transcribing…" : "Transcribing…")
+        store.hudPhase = .processing(label: repairActive ? "Polishing…" : "Transcribing…")
         presentPanel()
     }
 

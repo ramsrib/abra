@@ -278,6 +278,7 @@ enum HudPhase: Equatable {
 }
 
 enum LibraryTab: String, CaseIterable, Identifiable {
+    case history = "History"
     case dictionary = "Dictionary"
     case memory = "Memory"
     case review = "Review"

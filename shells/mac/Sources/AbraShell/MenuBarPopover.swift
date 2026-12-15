@@ -1,20 +1,18 @@
-// MenuBarPopover.swift — Compact 300pt native SwiftUI menu bar popover.
-// Shows engine status, active STT/Repair badges, recent dictations with
-// 1-click Copy + inline Fix/Teach, Hotkey picker, and Library/Settings/Quit.
+// MenuBarPopover.swift — Compact 276pt native SwiftUI menu bar popover.
+// Keeps the menu bar quiet and private (no transcripts shown on screen):
+// engine status, 1-click Copy Last / History, hotkey switcher, Library, Settings, Quit.
 
 import AppKit
 import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var store: AbraStore
-    @State private var copiedClipId: Int?
-    @State private var editingClipId: Int?
-    @State private var editDraft: String = ""
-    @State private var savingEdit = false
+    @State private var copiedLast = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             headerRow
+
             if let err = store.errorMessage {
                 bannerRow(icon: "exclamationmark.triangle.fill", color: .orange, text: err)
             } else if !store.engineReady {
@@ -38,7 +36,7 @@ struct MenuBarPopoverView: View {
                 .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
             }
 
-            recentSection
+            quickActionsRow
 
             Divider().opacity(0.5)
 
@@ -49,7 +47,7 @@ struct MenuBarPopoverView: View {
             footerRow
         }
         .padding(13)
-        .frame(width: 304)
+        .frame(width: 278)
     }
 
     // MARK: Header
@@ -73,15 +71,9 @@ struct MenuBarPopoverView: View {
                     .background(Color.orange.opacity(0.14), in: Capsule())
             }
             Spacer()
-            Button {
-                store.onRefreshAll?()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Refresh status")
+            Text("Hold \(store.hotkey.shortLabel)")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -177,142 +169,54 @@ struct MenuBarPopoverView: View {
             .background(color.opacity(0.14), in: Capsule())
     }
 
-    // MARK: Recent Dictations
+    // MARK: Quick Actions (no private text exposed in popover)
 
-    private var recentSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Recent")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("Hold \(store.hotkey.shortLabel) to dictate")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-
-            if store.recentClips.isEmpty {
-                Text("No dictations yet.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 10)
-            } else {
-                VStack(spacing: 6) {
-                    ForEach(store.recentClips.prefix(3)) { clip in
-                        recentClipCard(clip)
-                    }
+    private var quickActionsRow: some View {
+        HStack(spacing: 7) {
+            Button {
+                copyLastClip()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: copiedLast ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11))
+                        .foregroundStyle(copiedLast ? .green : .primary)
+                    Text(copiedLast ? "Copied" : "Copy Last")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(store.recentClips.isEmpty)
+            .help(store.recentClips.isEmpty ? "No recent dictation" : "Copy last dictation to clipboard")
+
+            Button {
+                store.onOpenLibrary?(.history)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11))
+                    Text("History & Teach")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Browse recent dictations, copy, or fix & teach abra")
         }
     }
 
-    private func recentClipCard(_ clip: RecentClipItem) -> some View {
-        let isEditing = editingClipId == clip.clipId
-        return VStack(alignment: .leading, spacing: 5) {
-            if isEditing {
-                TextField("Corrected text", text: $editDraft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5))
-                    .lineLimit(2...4)
-                    .onSubmit { submitCorrection(clip) }
-
-                HStack(spacing: 6) {
-                    Spacer()
-                    Button("Cancel") {
-                        editingClipId = nil
-                        editDraft = ""
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-
-                    Button(savingEdit ? "Saving…" : "Teach") {
-                        submitCorrection(clip)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(savingEdit || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            } else {
-                Text(clip.displayText)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.primary.opacity(0.92))
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 6) {
-                    Text("\(clip.totalMs)ms")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                    if clip.repaired {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                            .help("Repaired by LLM")
-                    }
-                    if !clip.corrected.isEmpty {
-                        Text("taught")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.green)
-                    }
-                    if !clip.project.isEmpty {
-                        Text(clip.project)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        copyText(clip)
-                    } label: {
-                        Image(systemName: copiedClipId == clip.clipId ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(copiedClipId == clip.clipId ? .green : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy transcript")
-
-                    Button {
-                        editingClipId = clip.clipId
-                        editDraft = clip.displayText
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Fix & teach abra")
-                }
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func copyText(_ clip: RecentClipItem) {
+    private func copyLastClip() {
+        guard let last = store.recentClips.first else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(clip.displayText, forType: .string)
-        copiedClipId = clip.clipId
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if copiedClipId == clip.clipId { copiedClipId = nil }
-        }
-    }
-
-    private func submitCorrection(_ clip: RecentClipItem) {
-        let trimmed = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !savingEdit else { return }
-        savingEdit = true
-        store.onCorrectClip?(clip.clipId, trimmed) { err in
-            savingEdit = false
-            if let err {
-                store.showToast(err)
-            } else {
-                editingClipId = nil
-                editDraft = ""
-            }
+        pb.setString(last.displayText, forType: .string)
+        copiedLast = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+            copiedLast = false
         }
     }
 
@@ -332,7 +236,7 @@ struct MenuBarPopoverView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .frame(width: 196)
+            .frame(width: 184)
         }
     }
 

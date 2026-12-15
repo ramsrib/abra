@@ -284,7 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard store.engineReady else { return }
         work.async { [self] in
             let st = engineClient.request("status")
-            let rec = engineClient.request("recent_clips", ["limit": 5])
+            let rec = engineClient.request("recent_clips", ["limit": 25])
             DispatchQueue.main.async { [self] in
                 if let st, st["ok"] as? Bool == true {
                     store.status = EngineStatusInfo(st)
@@ -299,10 +299,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func refreshLibrary() {
         guard store.engineReady else { return }
         work.async { [self] in
+            let rec = engineClient.request("recent_clips", ["limit": 25])
             let dict = engineClient.request("dictionary")
             let mem = engineClient.request("memory_list")
             let rev = engineClient.request("review_list", ["limit": 25])
             DispatchQueue.main.async { [self] in
+                if let rec, rec["ok"] as? Bool == true {
+                    store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
+                }
                 if let dict, dict["ok"] as? Bool == true {
                     applyDictionaryResponse(dict)
                 }

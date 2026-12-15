@@ -7,6 +7,12 @@ import SwiftUI
 struct LibraryView: View {
     @ObservedObject var store: AbraStore
     @State private var searchText = ""
+    @State private var historySearch = ""
+    @State private var copiedClipId: Int?
+    @State private var editingClipId: Int?
+    @State private var editDraft = ""
+    @State private var savingEdit = false
+    @State private var historyBanner: String?
     @State private var newHeard = ""
     @State private var newReplacement = ""
     @State private var dictError: String?
@@ -19,6 +25,7 @@ struct LibraryView: View {
             // Top segmented tab bar
             HStack {
                 Picker("", selection: $store.selectedLibraryTab) {
+                    Text("History").tag(LibraryTab.history)
                     Text("Dictionary (\(store.dictRules.count))").tag(LibraryTab.dictionary)
                     Text("Memory (\(store.memoryEntries.count))").tag(LibraryTab.memory)
                     Text(store.reviewItems.isEmpty
@@ -27,7 +34,7 @@ struct LibraryView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 360)
+                .frame(maxWidth: 460)
 
                 Spacer()
 
@@ -64,6 +71,8 @@ struct LibraryView: View {
 
             Group {
                 switch store.selectedLibraryTab {
+                case .history:
+                    historyPane
                 case .dictionary:
                     dictionaryPane
                 case .memory:
@@ -74,7 +83,190 @@ struct LibraryView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 560, minHeight: 400)
+        .frame(minWidth: 620, minHeight: 440)
+    }
+
+    // MARK: History Tab
+
+    private var filteredHistory: [RecentClipItem] {
+        let q = historySearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.recentClips }
+        return store.recentClips.filter {
+            $0.displayText.lowercased().contains(q)
+                || $0.rawText.lowercased().contains(q)
+                || $0.project.lowercased().contains(q)
+        }
+    }
+
+    private var historyPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("Search recent dictations…", text: $historySearch)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                Spacer()
+                if let banner = historyBanner {
+                    Text(banner)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if filteredHistory.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.tertiary)
+                    Text(store.recentClips.isEmpty ? "No dictations recorded yet" : "No matching dictations")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Hold \(store.hotkey.shortLabel) to dictate. You can copy or teach corrections on any recent clip here.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(filteredHistory) { clip in
+                            historyCard(clip)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+    }
+
+    private func historyCard(_ clip: RecentClipItem) -> some View {
+        let isEditing = editingClipId == clip.clipId
+        return VStack(alignment: .leading, spacing: 6) {
+            if isEditing {
+                TextField("Corrected transcript", text: $editDraft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .lineLimit(2...5)
+                    .onSubmit { submitHistoryCorrection(clip) }
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Cancel") {
+                        editingClipId = nil
+                        editDraft = ""
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+
+                    Button(savingEdit ? "Saving…" : "Save & Teach") {
+                        submitHistoryCorrection(clip)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(savingEdit || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } else {
+                Text(clip.displayText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if clip.repaired && clip.rawText != clip.finalText {
+                    Text("Raw: \(clip.rawText)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    Text("#\(clip.clipId)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Text(String(format: "%.1fs · %dms", clip.durationS, clip.totalMs))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if clip.repaired {
+                        Label("repaired", systemImage: "sparkles")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !clip.corrected.isEmpty {
+                        Text("taught")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.green.opacity(0.12), in: Capsule())
+                    }
+                    if !clip.project.isEmpty {
+                        Text(clip.project)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.1), in: Capsule())
+                    }
+                    Spacer()
+                    Button {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(clip.displayText, forType: .string)
+                        copiedClipId = clip.clipId
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            if copiedClipId == clip.clipId { copiedClipId = nil }
+                        }
+                    } label: {
+                        Label(copiedClipId == clip.clipId ? "Copied" : "Copy",
+                              systemImage: copiedClipId == clip.clipId ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button {
+                        editingClipId = clip.clipId
+                        editDraft = clip.displayText
+                    } label: {
+                        Label("Fix & Teach", systemImage: "pencil")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .padding(11)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+        )
+    }
+
+    private func submitHistoryCorrection(_ clip: RecentClipItem) {
+        let trimmed = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !savingEdit else { return }
+        savingEdit = true
+        libraryError = nil
+        store.onCorrectClip?(clip.clipId, trimmed) { err in
+            savingEdit = false
+            if let err {
+                libraryError = err
+            } else {
+                editingClipId = nil
+                editDraft = ""
+                historyBanner = "Saved & updated memory"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    historyBanner = nil
+                }
+            }
+        }
     }
 
     // MARK: Dictionary Tab
@@ -412,7 +604,7 @@ final class LibraryWindowController {
         store.selectedLibraryTab = tab
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 600, height: 430),
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 460),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
