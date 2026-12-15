@@ -163,7 +163,6 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 10)
         .frame(width: 288)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.82))
-        .tint(Color(nsColor: .secondaryLabelColor))
     }
 
     private var menuDivider: some View {

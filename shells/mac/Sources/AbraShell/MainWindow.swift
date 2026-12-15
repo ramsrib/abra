@@ -30,7 +30,6 @@ struct DetailRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .tint(Color(nsColor: .secondaryLabelColor))
     }
 }
 

@@ -29,7 +29,6 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .listItemTint(.monochrome)
-        .tint(Color(nsColor: .secondaryLabelColor))
         .safeAreaInset(edge: .bottom, spacing: 0) {
             EngineStatusFooter(store: store)
         }

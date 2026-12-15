@@ -752,6 +752,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 MainActor.assumeIsolated {
+    // Scope app-wide macOS controls (sidebar/list/table selection, switches,
+    // prominent buttons, focus rings) to Apple's native Graphite palette.
+    UserDefaults.standard.set(-1, forKey: "AppleAccentColor")
+    UserDefaults.standard.set("0.847059 0.847059 0.862745 Graphite", forKey: "AppleHighlightColor")
+    UserDefaults.standard.set(6, forKey: "AppleAquaColorVariant")
+
     let app = NSApplication.shared
     #if DEBUG
     if SnapshotMode.runIfRequested() {
