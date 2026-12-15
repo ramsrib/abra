@@ -789,10 +789,12 @@ class Milestone3AndStreamingTests(unittest.TestCase):
             after_paste = prov.focused_session()
             t.join(timeout=2)
 
-            self.assertEqual([r["command"] for r in seen_reqs], ["sessions.focused"] * 4)
-            self.assertEqual([r["screen"] for r in seen_reqs], [True, True, True, False])
-            self.assertEqual(seen_reqs[0]["version"], 5)
-            assert_all_snake_case_keys(self, seen_reqs[0])
+            self.assertEqual(seen_reqs, [
+                {"version": 5, "command": "sessions.focused", "screen": True},
+                {"version": 5, "command": "sessions.focused", "screen": True},
+                {"version": 5, "command": "sessions.focused", "screen": True},
+                {"version": 5, "command": "sessions.focused", "screen": False},
+            ])
             self.assertIsNone(nothing)
             self.assertIsNotNone(after_paste)
             self.assertEqual((after_paste.session_id, after_paste.host), ("local-1", ""))
