@@ -64,7 +64,7 @@ TAP="${TAP:-$HOME/Projects/active/homebrew-tap}"
 sed -i '' \
     -e "s/^  version \".*\"/  version \"$VERSION\"/" \
     -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" \
-    -e 's/^  depends_on macos: :ventura/  depends_on macos: ">= :sonoma"/' \
+    -e 's/^  depends_on macos: :ventura/  depends_on macos: :sonoma/' \
     -e 's/(~700MB)/(~2.3GB)/' \
     "$TAP/Casks/abra.rb"
 (cd "$TAP" && brew style Casks/abra.rb \
