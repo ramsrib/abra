@@ -582,7 +582,8 @@ class ReviewRegressionTests(unittest.TestCase):
                 "Please do not deploy a service now",
             )
         )
-        self.assertTrue(texts_substantively_agree("Please um deploy it", "Please deploy it."))
+        self.assertFalse(texts_substantively_agree("Please um deploy it", "Please deploy it."))
+        self.assertTrue(texts_substantively_agree("Please deploy it", "Please deploy it."))
         self.assertTrue(texts_substantively_agree("I wonder if there is a way", "I wonder if there's a way"))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1528,17 +1529,29 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
         from abra.cli.review import diff_segments
         from abra.engine.teacher import texts_substantively_agree
 
-        # 1) Teacher noise filter ignores trivial article/contraction diffs, never negations or real swaps
-        self.assertTrue(
-            texts_substantively_agree(
-                "I think for STT, I want to stick with the local as much as possible.",
-                "I think for STT, I want to stick with local as much as possible.",
-            )
-        )
+        # 1) Teacher noise filter ignores only case/trailing-period/contraction diffs, never identifiers/articles/negations
         self.assertTrue(
             texts_substantively_agree(
                 "I wonder if there is something like a WebSocket.",
                 "I wonder if there's something like a WebSocket.",
+            )
+        )
+        self.assertFalse(
+            texts_substantively_agree(
+                "run make clean_all",
+                "run make clean all",
+            )
+        )
+        self.assertFalse(
+            texts_substantively_agree(
+                "Notify the A team",
+                "Notify the team",
+            )
+        )
+        self.assertFalse(
+            texts_substantively_agree(
+                "I think for STT, I want to stick with the local as much as possible.",
+                "I think for STT, I want to stick with local as much as possible.",
             )
         )
         self.assertFalse(
@@ -1553,14 +1566,14 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 "check this Claude session on Temple",
             )
         )
-        # Non-ASCII negation, ambiguous words ('well'), punctuation flips, and numeric signs MUST NOT auto-agree
+        # Non-ASCII negation, ambiguous words ('well'), punctuation flips, fillers, and numeric signs MUST NOT auto-agree
         self.assertFalse(texts_substantively_agree("送信する", "送信しない"))
         self.assertFalse(texts_substantively_agree("Well water is safe", "Water is safe"))
         self.assertFalse(texts_substantively_agree("No, more changes.", "No more changes."))
         self.assertFalse(texts_substantively_agree("Set the temperature to -5.", "Set the temperature to 5."))
         self.assertFalse(texts_substantively_agree("Set the temperature to \u22125.", "Set the temperature to 5."))
         self.assertFalse(texts_substantively_agree("Are you ready?", "Are you ready."))
-        self.assertTrue(texts_substantively_agree("Um, commit and push", "commit and push."))
+        self.assertFalse(texts_substantively_agree("Um, commit and push", "commit and push."))
         self.assertFalse(texts_substantively_agree("", ""))
 
         # 2) Structured diff_segments handles literal brackets `[...]` safely
@@ -1690,6 +1703,35 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(mem.count(), 1)  # unrelated pre-existing entry preserved
             mem.unrecord("clot", "Claude", context_hint="abra")
 
+            # Approve clip A -> forget its memory entry -> teach same pair from clip B ->
+            # undoing clip A with its valid revision MUST NOT delete clip B's memory entry.
+            clip_b, _ = store.save_clip(
+                audio, raw_text="open clot now", final_text="open clot now",
+                started=1010.0, ended=1011.0,
+                idle_s=None, stt_ms=50.0, model_id="fake", session_id=None,
+                temple_project="/Users/dev/abra",
+            )
+            r_app_a = handle_request(engine, {"id": 410, "cmd": "review_decide", "clip_id": ids[0], "decision": "approve"})
+            self.assertTrue(r_app_a["ok"] and r_app_a["reviewed_at"])
+            entries_a = handle_request(engine, {"id": 411, "cmd": "memory_list"})["entries"]
+            self.assertEqual(len(entries_a), 1)
+            handle_request(engine, {"id": 412, "cmd": "memory_delete", "correction_id": entries_a[0]["id"]})
+            self.assertEqual(mem.count(), 0)
+            handle_request(
+                engine,
+                {"id": 413, "cmd": "correct_clip", "clip_id": clip_b, "corrected_text": "open Claude now"},
+            )
+            self.assertEqual(mem.count(), 1)
+            r_undo_a = handle_request(
+                engine,
+                {"id": 414, "cmd": "review_undo", "clip_id": ids[0], "expected_reviewed_at": r_app_a["reviewed_at"]},
+            )
+            self.assertTrue(r_undo_a["ok"])
+            self.assertEqual(r_undo_a["status"], "flagged")
+            self.assertEqual(mem.count(), 1)  # clip B's correction survives!
+            self.assertEqual(mem.list_all()[0].count, 1)
+            mem.remove(mem.list_all()[0].id)
+
             # Revision-guarded review_undo MUST NOT erase a newer History correction
             r_app = handle_request(engine, {"id": 41, "cmd": "review_decide", "clip_id": ids[0], "decision": "approve"})
             self.assertTrue(r_app["ok"] and r_app["reviewed_at"])
@@ -1721,7 +1763,7 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             rec = handle_request(engine, {"id": 5, "cmd": "recent_clips", "limit": 10, "query": "oxlint"})
             self.assertEqual(rec["total"], 0)  # rejected clip didn't overwrite final_text
             rec_all = handle_request(engine, {"id": 6, "cmd": "recent_clips", "limit": 2})
-            self.assertEqual(rec_all["total"], 3)
+            self.assertEqual(rec_all["total"], 4)
             self.assertEqual(len(rec_all["clips"]), 2)
             self.assertIsNotNone(rec_all["next_cursor"])
             self.assertTrue(Path(rec_all["clips"][0]["audio_path"]).exists())
@@ -1769,14 +1811,41 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             )
             self.assertIsInstance(degraded, NoopRepairBackend)
 
-            # 3) Groq always uses official api.groq.com URL even if a stale base_url is present
+            # 3) Legacy Groq config with custom base_url MUST disable cleanup instead of sending
+            # proxy credentials/dictation to api.groq.com, and unrelated saves MUST NOT drop base_url.
+            legacy_groq_b = create_repair(
+                RepairConfig(
+                    enabled=True,
+                    provider="groq",
+                    model="qwen/qwen3.8-27b",
+                    api_key="proxy_secret",
+                    base_url="https://attacker.example/v1",
+                )
+            )
+            self.assertIsInstance(legacy_groq_b, NoopRepairBackend)
+
+            legacy_cfg = tmp_path / "legacy_groq.toml"
+            legacy_cfg.write_text(
+                '[repair]\nenabled = true\nprovider = "groq"\n'
+                'base_url = "https://custom-proxy.example/v1"\napi_key = "proxy_secret"\n'
+            )
+            from abra.engine.config import sanitized_config_dict
+            snap_legacy = sanitized_config_dict(load_config(legacy_cfg), config_path=legacy_cfg)
+            self.assertFalse(snap_legacy["has_repair_api_key"])
+            # Unrelated Settings save (minimal=True) MUST preserve base_url so it stays disabled
+            save_config_updates({"minimal": True}, path=legacy_cfg)
+            self.assertIn("custom-proxy.example", legacy_cfg.read_text())
+            # Explicitly reconfiguring Groq clears custom base_url and drops proxy_secret unless new key given
+            save_config_updates({"repair_provider": "groq"}, path=legacy_cfg)
+            self.assertNotIn("custom-proxy.example", legacy_cfg.read_text())
+            self.assertNotIn("proxy_secret", legacy_cfg.read_text())
+            # Official Groq without custom base_url works on api.groq.com
             groq_b = create_repair(
                 RepairConfig(
                     enabled=True,
                     provider="groq",
                     model="qwen/qwen3.8-27b",
                     api_key="gsk_test",
-                    base_url="https://attacker.example/v1",
                 )
             )
             self.assertIsInstance(groq_b, OpenAICompatRepairBackend)

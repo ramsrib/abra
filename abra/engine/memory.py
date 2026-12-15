@@ -25,7 +25,7 @@ from .config import MemoryConfig
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS corrections (
-    id           INTEGER PRIMARY KEY,
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
     heard        TEXT NOT NULL,
     corrected    TEXT NOT NULL,
     context_hint TEXT NOT NULL DEFAULT '',
@@ -36,6 +36,13 @@ CREATE TABLE IF NOT EXISTS corrections (
     UNIQUE(heard, corrected, context_hint)
 );
 CREATE INDEX IF NOT EXISTS idx_corrections_heard ON corrections(lower(heard));
+CREATE TABLE IF NOT EXISTS contributions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id   TEXT NOT NULL,
+    correction_id INTEGER NOT NULL REFERENCES corrections(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_contributions_decision ON contributions(decision_id);
+CREATE INDEX IF NOT EXISTS idx_contributions_correction ON contributions(correction_id);
 """
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_'-]+")
@@ -134,6 +141,7 @@ class CorrectionMemory:
             os.close(fd)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(db_path, check_same_thread=False)
+        self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
         self._db.commit()
@@ -152,6 +160,7 @@ class CorrectionMemory:
         *,
         context_hint: str = "",
         source: str = "user_edit",
+        decision_id: str | None = None,
     ) -> None:
         heard = heard.strip()
         corrected = corrected.strip()
@@ -171,6 +180,16 @@ class CorrectionMemory:
                 """,
                 (heard, corrected, context_hint, source, now, now),
             )
+            if decision_id:
+                row = self._db.execute(
+                    "SELECT id FROM corrections WHERE heard = ? AND corrected = ? AND context_hint = ?",
+                    (heard, corrected, context_hint),
+                ).fetchone()
+                if row is not None:
+                    self._db.execute(
+                        "INSERT INTO contributions (decision_id, correction_id) VALUES (?, ?)",
+                        (decision_id, int(row[0])),
+                    )
             self._db.commit()
 
     def record_diff(
@@ -180,10 +199,17 @@ class CorrectionMemory:
         *,
         context_hint: str = "",
         source: str = "user_edit",
+        decision_id: str | None = None,
     ) -> list[tuple[str, str]]:
         pairs = extract_diff_pairs(before, after)
         for heard, corrected in pairs:
-            self.record(heard, corrected, context_hint=context_hint, source=source)
+            self.record(
+                heard,
+                corrected,
+                context_hint=context_hint,
+                source=source,
+                decision_id=decision_id,
+            )
         return pairs
 
     def relevant(
@@ -255,8 +281,52 @@ class CorrectionMemory:
                 self._db.execute("UPDATE corrections SET count = count - 1 WHERE id = ?", (cid,))
             self._db.commit()
 
+    def undo_decision(self, decision_id: str) -> int:
+        """Reverse only the memory contributions recorded by `decision_id`.
+
+        If a previously learned entry was manually deleted (forgotten) and later
+        re-learned from another clip, its new row has no contribution tied to
+        `decision_id` and survives intact.
+        """
+        did = (decision_id or "").strip()
+        if not did:
+            return 0
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT correction_id, COUNT(*)
+                FROM contributions
+                WHERE decision_id = ?
+                GROUP BY correction_id
+                """,
+                (did,),
+            ).fetchall()
+            if not rows:
+                return 0
+            self._db.execute("DELETE FROM contributions WHERE decision_id = ?", (did,))
+            undone = 0
+            for corr_id, delta in rows:
+                c_row = self._db.execute(
+                    "SELECT count FROM corrections WHERE id = ?",
+                    (int(corr_id),),
+                ).fetchone()
+                if c_row is None:
+                    continue
+                cnt = int(c_row[0])
+                if cnt <= int(delta):
+                    self._db.execute("DELETE FROM corrections WHERE id = ?", (int(corr_id),))
+                else:
+                    self._db.execute(
+                        "UPDATE corrections SET count = count - ? WHERE id = ?",
+                        (int(delta), int(corr_id)),
+                    )
+                undone += int(delta)
+            self._db.commit()
+            return undone
+
     def remove(self, correction_id: int) -> bool:
         with self._lock:
+            self._db.execute("DELETE FROM contributions WHERE correction_id = ?", (correction_id,))
             cur = self._db.execute("DELETE FROM corrections WHERE id = ?", (correction_id,))
             self._db.commit()
             return cur.rowcount > 0

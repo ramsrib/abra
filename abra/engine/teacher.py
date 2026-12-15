@@ -31,15 +31,14 @@ from .store import ClipRow, Store, resolve_clips_dir
 
 USER_AGENT = "abra-teacher/0.3 (macOS)"
 
-_FILLER_STRIP_RE = re.compile(r"(?<!\w)(?:um+|uh+)(?!\w)\s*,?", flags=re.IGNORECASE)
-# Tokenizes signed numbers (including Unicode minus U+2212), Unicode words with
-# internal apostrophes, and meaning-bearing punctuation/symbols as explicit tokens.
+# Tokenizes signed numbers (including Unicode minus U+2212), Unicode words/identifiers
+# (preserving underscores like `clean_all` and internal apostrophes), and
+# meaning-bearing punctuation/symbols as explicit tokens.
 _CANON_TOKEN_RE = re.compile(
-    r"[-−+]?\d+(?:[.,]\d+)?%?|[^\W\d_]+(?:'[^\W\d_]+)*|[^\w\s]",
+    r"[-−+]?\d+(?:[.,]\d+)?%?|[^\W]+(?:'[^\W]+)*|[^\w\s]",
     flags=re.UNICODE,
 )
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
-_TRIVIAL_INS_DEL = frozenset({"the", "a", "an"})
 _CONTRACTIONS: dict[str, tuple[str, ...]] = {
     "there's": ("there", "is"),
     "here's": ("here", "is"),
@@ -72,10 +71,11 @@ _CONTRACTIONS: dict[str, tuple[str, ...]] = {
 
 
 def _canonical_tokens(text: str) -> list[str]:
-    # Strip pure vocal fillers ("um,", "uh") and an optional sentence-final period,
-    # while keeping numeric signs (-5 / −5) and meaning-bearing punctuation (commas,
-    # question marks, semicolons, etc.) so ambiguous changes go to human review.
-    cleaned = _FILLER_STRIP_RE.sub(" ", text).strip()
+    # Normalize only case, Unicode minus (U+2212 -> '-'), optional sentence-final
+    # period, and non-negating contractions ('there's' == 'there is').
+    # Preserves identifier underscores (`clean_all`), numeric signs (`-5`),
+    # articles/letters (`A team`), and internal punctuation (`No, more` vs `No more`).
+    cleaned = text.strip()
     if cleaned.endswith(".") and not cleaned.endswith(".."):
         cleaned = cleaned[:-1].rstrip()
     out: list[str] = []
@@ -89,34 +89,19 @@ def _canonical_tokens(text: str) -> list[str]:
 
 
 def texts_substantively_agree(pasted: str, teacher: str) -> bool:
-    """True when pasted and teacher match after normalizing pure vocal fillers,
-    optional trailing period, non-negating contractions ('there's' == 'there is'),
-    and at most 2 trivial unstressed article insertions or deletions ('the'/'a'/'an').
+    """True only when pasted and teacher match after normalizing case, optional
+    trailing period, Unicode minus, and non-negating contractions ('there's' == 'there is').
 
-    Preserves numeric signs (-5 vs 5) and meaning-bearing punctuation (commas,
-    question marks, etc.), requires non-empty tokens, and sends any substitution,
-    negation, sign flip, or punctuation change to human review.
+    Preserves identifier characters (`clean_all`), numeric signs (`-5` vs `5`),
+    meaning-bearing punctuation (commas, question marks, etc.), and all words
+    (including articles/fillers) so any substantive or ambiguous diff goes to
+    human review instead of auto-verifying training data.
     """
     a = _canonical_tokens(pasted)
     b = _canonical_tokens(teacher)
     if not a or not b:
         return False
-    if a == b:
-        return True
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    trivial_count = 0
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
-            continue
-        if tag == "replace":
-            return False
-        diff_tokens = a[i1:i2] if tag == "delete" else b[j1:j2]
-        if any(t not in _TRIVIAL_INS_DEL for t in diff_tokens):
-            return False
-        trivial_count += len(diff_tokens)
-        if trivial_count > 2:
-            return False
-    return True
+    return a == b
 
 
 @runtime_checkable

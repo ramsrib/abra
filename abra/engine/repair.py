@@ -24,6 +24,7 @@ from .config import (
     DEFAULT_GROQ_REPAIR_MODEL,
     DEFAULT_REPAIR_MODEL,
     RepairConfig,
+    is_official_groq_url,
     is_valid_api_key,
     resolve_api_key,
     validate_base_url,
@@ -542,7 +543,14 @@ def _build_single_backend(
         return NoopRepairBackend()
 
     if p == "groq":
-        # Groq always uses its official vendor endpoint; custom endpoints use provider='openai_compat'.
+        # Legacy configs that paired provider='groq' with a custom proxy base_url MUST NOT
+        # silently redirect that proxy credential or dictation to api.groq.com.
+        if base_url.strip() and not is_official_groq_url(base_url):
+            _log(
+                "repair: disabled (provider='groq' has a custom base_url; switch to "
+                "provider='openai_compat' for custom endpoints or reconfigure Groq in Settings)"
+            )
+            return NoopRepairBackend()
         eff_url = "https://api.groq.com/openai/v1"
         eff_model = validate_repair_model("groq", model or DEFAULT_GROQ_REPAIR_MODEL) or DEFAULT_GROQ_REPAIR_MODEL
         key = resolve_api_key("groq", api_key, base_url=eff_url)

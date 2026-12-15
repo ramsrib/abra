@@ -300,10 +300,8 @@ def handle_request(
         reopened = engine.store.reopen_review(cid, expected_reviewed_at=expected_rev)
         if reopened is None:
             raise ValueError(f"clip #{cid} cannot be reopened")
-        _, learned_entries = reopened
-        if engine.memory is not None and learned_entries:
-            for h, c, hint in learned_entries:
-                engine.memory.unrecord(h, c, context_hint=hint)
+        if engine.memory is not None:
+            engine.memory.undo_decision(expected_rev)
         remaining = engine.store.count_flagged()
         return {
             "id": rid,

@@ -63,6 +63,15 @@ def validate_repair_model(provider: str, model: str, *, field_label: str = "mode
     return clean
 
 
+def is_official_groq_url(raw_url: str) -> bool:
+    """True when empty or pointing at Groq's official HTTPS endpoint."""
+    clean = (raw_url or "").strip()
+    if not clean:
+        return True
+    parsed = urlparse(clean)
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() == "api.groq.com"
+
+
 def validate_base_url(raw_url: str) -> str:
     """Validate an optional HTTP(S) base URL for openai_compat endpoints."""
     clean = raw_url.strip()
@@ -476,11 +485,16 @@ def save_config_updates(updates: dict, path: Path | None = None) -> Path:
                 if fb_changed and "repair_fallback_api_key" not in updates:
                     rep.pop("fallback_api_key", None)
 
-                # Built-in vendor providers always use their fixed official endpoints;
-                # clear any previously saved custom base_url when switching away from openai_compat.
+                # Built-in vendor providers always use their fixed official endpoints.
+                # Only clear a saved custom base_url when repair_provider or repair_base_url
+                # is explicitly being updated (an unrelated save on a legacy Groq proxy
+                # config must NOT silently strip base_url and redirect the proxy key to Groq).
                 eff_prov = str(rep.get("provider", "none")).strip().lower()
-                if eff_prov != "openai_compat":
+                if eff_prov != "openai_compat" and ("repair_provider" in updates or "repair_base_url" in updates):
+                    had_custom_url = bool(old_base_url) and not is_official_groq_url(old_base_url)
                     rep.pop("base_url", None)
+                    if had_custom_url and "repair_api_key" not in updates:
+                        rep.pop("api_key", None)
 
                 # Validate post-merge repair settings before persisting so a typo
                 # can never brick engine startup or inject malformed HTTP headers.
@@ -568,8 +582,10 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
     else:
         default_rep_model = ""
     rep_model = str(r.get("model", default_rep_model))
-    rep_base_url = str(r.get("base_url", "")) if rep_provider == "openai_compat" else ""
-    rep_api_key = str(r.get("api_key", ""))
+    raw_base_url = str(r.get("base_url", ""))
+    legacy_groq_custom_url = rep_provider == "groq" and bool(raw_base_url.strip()) and not is_official_groq_url(raw_base_url)
+    rep_base_url = raw_base_url if rep_provider == "openai_compat" else ""
+    rep_api_key = "" if legacy_groq_custom_url else str(r.get("api_key", ""))
     rep_fb_provider = str(r.get("fallback_provider", ""))
     rep_fb_model = str(r.get("fallback_model", ""))
     rep_fb_key = str(r.get("fallback_api_key", ""))
@@ -585,7 +601,11 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
         except OSError:
             active_name = active_link.name
 
-    has_repair_key = bool(resolve_api_key(rep_provider, rep_api_key, base_url=rep_base_url))
+    has_repair_key = (
+        False
+        if legacy_groq_custom_url
+        else bool(resolve_api_key(rep_provider, rep_api_key, base_url=rep_base_url))
+    )
     has_fallback_key = bool(
         rep_fb_provider and resolve_api_key(rep_fb_provider, rep_fb_key, base_url=rep_fb_url)
     )

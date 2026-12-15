@@ -117,7 +117,11 @@ def apply_review_decision_with_revision(
         pairs: list[tuple[str, str]] = []
         if memory and corrected:
             pairs = memory.record_diff(
-                row.final_text, corrected, context_hint=proj_hint, source="teacher_approved"
+                row.final_text,
+                corrected,
+                context_hint=proj_hint,
+                source="teacher_approved",
+                decision_id=rev,
             )
         if pairs:
             store.set_review_learned(
@@ -132,7 +136,13 @@ def apply_review_decision_with_revision(
         if not rev:
             return None, []
         pairs = (
-            memory.record_diff(row.final_text, corrected, context_hint=proj_hint, source="user_edit")
+            memory.record_diff(
+                row.final_text,
+                corrected,
+                context_hint=proj_hint,
+                source="user_edit",
+                decision_id=rev,
+            )
             if memory
             else []
         )
