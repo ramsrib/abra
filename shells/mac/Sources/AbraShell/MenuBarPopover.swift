@@ -107,32 +107,29 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                PopoverActionRow(icon: "clock.arrow.circlepath", title: "History & Teach") {
+                PopoverActionRow(icon: "clock.arrow.circlepath", title: "History & Teach…") {
                     store.onOpenLibrary?(.history)
                 } trailing: {
-                    chevron
+                    EmptyView()
                 }
 
                 PopoverActionRow(
                     icon: "books.vertical",
-                    title: store.status.flaggedCount > 0 ? "Review & Library" : "Library"
+                    title: store.status.flaggedCount > 0 ? "Review & Library…" : "Library…"
                 ) {
                     store.onOpenLibrary?(store.status.flaggedCount > 0 ? .review : .dictionary)
                 } trailing: {
-                    HStack(spacing: 6) {
-                        if store.status.flaggedCount > 0 {
-                            Text("\(store.status.flaggedCount) to review")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color(red: 0.88, green: 0.44, blue: 0.05), in: Capsule())
-                        } else if store.status.memoryCount > 0 {
-                            Text("\(store.status.memoryCount) learned")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.primary.opacity(0.75))
-                        }
-                        chevron
+                    if store.status.flaggedCount > 0 {
+                        Text("\(store.status.flaggedCount) to review")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(red: 0.88, green: 0.44, blue: 0.05), in: Capsule())
+                    } else if store.status.memoryCount > 0 {
+                        Text("\(store.status.memoryCount) learned")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.75))
                     }
                 }
 
@@ -272,12 +269,6 @@ struct MenuBarPopoverView: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(bg, in: Capsule())
-    }
-
-    private var chevron: some View {
-        Image(systemName: "chevron.right")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(.primary.opacity(0.45))
     }
 
     // MARK: Hotkey Row
