@@ -49,7 +49,7 @@ struct HistoryPane: View {
                 if let msg = statusMessage {
                     Label(msg, systemImage: "checkmark.circle.fill")
                         .font(.callout)
-                        .foregroundStyle(Color(nsColor: .systemGreen))
+                        .foregroundStyle(.secondary)
                 } else {
                     let total = max(store.recentTotal, store.recentClips.count)
                     Text("\(total) \(total == 1 ? "clip" : "clips")")
@@ -65,14 +65,14 @@ struct HistoryPane: View {
             if let err = errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color(nsColor: .systemRed))
-                    Text(err).font(.callout).foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(.primary)
+                    Text(err).font(.callout).foregroundStyle(.primary)
                     Spacer()
                     Button("Dismiss") { errorMessage = nil }.buttonStyle(.borderless).font(.caption)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color(nsColor: .systemRed).opacity(0.08))
+                .background(Color.primary.opacity(0.06))
                 Divider()
             }
 
@@ -83,7 +83,7 @@ struct HistoryPane: View {
                         .foregroundStyle(.tertiary)
                     Text(searchText.isEmpty ? "No dictations recorded yet" : "No matching dictations")
                         .font(.title3.weight(.semibold))
-                    Text("Hold \(store.hotkey.shortLabel) to dictate. Every clip shows up here for playback, copy, or Fix & Teach.")
+                    Text("Hold \(store.hotkey.shortLabel) to dictate. Every clip shows up here for playback, copy, or correction.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -132,9 +132,12 @@ struct HistoryPane: View {
                         Text(String(format: "%.1fs", clip.durationS))
                         Spacer(minLength: 4)
                         if !clip.corrected.isEmpty {
-                            Text("taught")
+                            Text("corrected")
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color(nsColor: .systemGreen))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
                         } else if clip.repaired {
                             Image(systemName: "sparkles")
                                 .font(.caption2)
@@ -177,6 +180,14 @@ struct HistoryPane: View {
                         }
                         Text("·")
                         Text("Clip #\(clip.clipId)")
+                        if !clip.corrected.isEmpty {
+                            Label("Corrected", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                        }
                         Spacer()
                         Text("\(clip.totalMs) ms")
                             .font(.caption.monospacedDigit())
@@ -195,7 +206,7 @@ struct HistoryPane: View {
 
                     if isEditing {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Fix & Teach")
+                            Text(clip.corrected.isEmpty ? "Correct transcript" : "Edit correction")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             MultiLineEditor(text: $editDraft, minHeight: 96)
@@ -212,6 +223,19 @@ struct HistoryPane: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(14)
                             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+
+                        if !clip.corrected.isEmpty && clip.corrected != clip.finalText {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Original paste")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Text(clip.finalText)
+                                    .font(.body)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
 
                         if clip.repaired && clip.rawText != clip.finalText {
                             VStack(alignment: .leading, spacing: 3) {
@@ -243,7 +267,7 @@ struct HistoryPane: View {
 
                             Spacer()
 
-                            Button(savingEdit ? "Saving…" : "Save & Teach") {
+                            Button(savingEdit ? "Saving…" : "Save Correction") {
                                 submitCorrection(clip)
                             }
                             .buttonStyle(.borderedProminent)
@@ -271,7 +295,10 @@ struct HistoryPane: View {
                                 editingClipId = clip.clipId
                                 editDraft = clip.displayText
                             } label: {
-                                Label("Fix & Teach", systemImage: "pencil")
+                                Label(
+                                    clip.corrected.isEmpty ? "Correct…" : "Edit Correction…",
+                                    systemImage: "pencil"
+                                )
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -375,14 +402,14 @@ struct DictionaryPane: View {
             if let err = dictError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color(nsColor: .systemRed))
-                    Text(err).font(.callout).foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(.primary)
+                    Text(err).font(.callout).foregroundStyle(.primary)
                     Spacer()
                     Button("Dismiss") { dictError = nil }.buttonStyle(.borderless).font(.caption)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color(nsColor: .systemRed).opacity(0.08))
+                .background(Color.primary.opacity(0.06))
                 Divider()
             }
 
@@ -527,14 +554,14 @@ struct MemoryPane: View {
             if let err = errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color(nsColor: .systemRed))
-                    Text(err).font(.callout).foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(.primary)
+                    Text(err).font(.callout).foregroundStyle(.primary)
                     Spacer()
                     Button("Dismiss") { errorMessage = nil }.buttonStyle(.borderless).font(.caption)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color(nsColor: .systemRed).opacity(0.08))
+                .background(Color.primary.opacity(0.06))
                 Divider()
             }
 
@@ -545,7 +572,7 @@ struct MemoryPane: View {
                         .foregroundStyle(.tertiary)
                     Text("No learned corrections yet")
                         .font(.title3.weight(.semibold))
-                    Text("Approve items in Review, use Fix & Teach in History, or edit pasted prompts in Temple — abra learns automatically.")
+                    Text("Approve items in Review, correct clips in History, or edit pasted prompts in Temple — abra learns automatically.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -560,7 +587,7 @@ struct MemoryPane: View {
                     TableColumn("Corrected", value: \.corrected) { entry in
                         Text(entry.corrected)
                             .fontWeight(.medium)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(.primary)
                     }
                     TableColumn("Project", value: \.contextHint) { entry in
                         Text(entry.contextHint.isEmpty ? "—" : entry.contextHint)

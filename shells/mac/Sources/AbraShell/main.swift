@@ -214,7 +214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         let extra = learned.count > 1 ? " (+\(learned.count - 1))" : ""
                         store.showToast("Learned \"\(h)\" → \"\(c)\"\(extra)")
                     } else {
-                        store.showToast("Saved verified correction for LoRA")
+                        store.showToast("Saved correction for voice adaptation")
+                    }
+                    if let idx = store.recentClips.firstIndex(where: { $0.clipId == clipId }) {
+                        store.recentClips[idx] = store.recentClips[idx].withCorrected(text)
                     }
                     refreshAll()
                     done(nil)

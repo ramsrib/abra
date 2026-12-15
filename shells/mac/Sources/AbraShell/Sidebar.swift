@@ -16,8 +16,7 @@ struct SidebarView: View {
         )) {
             Section("Library") {
                 sidebarRow(.history)
-                sidebarRow(.review)
-                    .badge(store.status.flaggedCount)
+                sidebarRow(.review, badge: store.status.flaggedCount)
                 sidebarRow(.dictionary)
                 sidebarRow(.memory)
             }
@@ -30,21 +29,24 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .listItemTint(.monochrome)
+        .tint(Color(nsColor: .secondaryLabelColor))
         .safeAreaInset(edge: .bottom, spacing: 0) {
             EngineStatusFooter(store: store)
         }
     }
 
-    private func sidebarRow(_ pane: Pane, dirty: Bool = false) -> some View {
+    @ViewBuilder
+    private func sidebarRow(_ pane: Pane, badge: Int = 0, dirty: Bool = false) -> some View {
         HStack(spacing: 6) {
             Label(pane.title, systemImage: pane.icon)
             if dirty {
                 Spacer(minLength: 4)
                 Circle()
-                    .fill(Color.accentColor)
+                    .fill(Color.primary.opacity(0.55))
                     .frame(width: 6, height: 6)
             }
         }
+        .badge(badge)
         .tag(pane)
     }
 }
@@ -71,7 +73,7 @@ private struct EngineStatusFooter: View {
                 HStack(spacing: 7) {
                     Circle()
                         .fill(dotColor)
-                        .frame(width: 8, height: 8)
+                        .frame(width: 7, height: 7)
                     Text(statusText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -88,9 +90,9 @@ private struct EngineStatusFooter: View {
     }
 
     private var dotColor: Color {
-        if store.errorMessage != nil { return Color(nsColor: .systemRed) }
-        if !store.engineReady { return Color(nsColor: .systemOrange) }
-        return Color(nsColor: .systemGreen)
+        if store.errorMessage != nil { return Color.primary.opacity(0.9) }
+        if !store.engineReady { return Color.primary.opacity(0.35) }
+        return Color.primary.opacity(0.65)
     }
 
     private var statusText: String {

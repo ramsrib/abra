@@ -16,9 +16,8 @@ struct RecordingHUDView: View {
             case .recording:
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(Color(red: 1.0, green: 0.30, blue: 0.28))
-                        .frame(width: 8, height: 8)
-                        .shadow(color: Color.red.opacity(0.65), radius: 4)
+                        .fill(Color.primary.opacity(0.85))
+                        .frame(width: 7, height: 7)
 
                     HStack(spacing: 3) {
                         ForEach(0..<5, id: \.self) { idx in
@@ -53,7 +52,7 @@ struct RecordingHUDView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.green)
+                        .foregroundStyle(.primary.opacity(0.8))
                     Text(summary)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.primary.opacity(0.9))
@@ -65,7 +64,7 @@ struct RecordingHUDView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(.primary.opacity(0.85))
                     Text(message)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)

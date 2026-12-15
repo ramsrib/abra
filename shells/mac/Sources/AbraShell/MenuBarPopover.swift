@@ -41,8 +41,7 @@ private struct PopoverActionRow<Trailing: View>: View {
                 trailing()
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(hovered && !disabled ? Color.primary.opacity(0.11) : Color.clear)
@@ -67,10 +66,10 @@ struct MenuBarPopoverView: View {
                 .padding(.bottom, 9)
 
             if let err = store.errorMessage {
-                bannerRow(icon: "exclamationmark.triangle.fill", color: .red, text: err)
+                bannerRow(icon: "exclamationmark.triangle.fill", text: err)
                     .padding(.bottom, 8)
             } else if !store.engineReady {
-                bannerRow(icon: "hourglass", color: .accentColor, text: store.engineStateLabel)
+                bannerRow(icon: "hourglass", text: store.engineStateLabel)
                     .padding(.bottom, 8)
             }
 
@@ -81,7 +80,7 @@ struct MenuBarPopoverView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(.primary.opacity(0.75))
                     Text(toast)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
@@ -90,7 +89,7 @@ struct MenuBarPopoverView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
                 .padding(.bottom, 8)
             }
 
@@ -108,14 +107,10 @@ struct MenuBarPopoverView: View {
                 ) {
                     copyLastClip()
                 } trailing: {
-                    if copiedLast {
-                        Text("✓")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.green)
-                    }
+                    EmptyView()
                 }
 
-                PopoverActionRow(icon: "clock.arrow.circlepath", title: "History & Teach…") {
+                PopoverActionRow(icon: "clock.arrow.circlepath", title: "History…") {
                     store.onOpenPane?(.history)
                 } trailing: {
                     EmptyView()
@@ -129,15 +124,15 @@ struct MenuBarPopoverView: View {
                 } trailing: {
                     if store.status.flaggedCount > 0 {
                         Text("\(store.status.flaggedCount) to review")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color(nsColor: .windowBackgroundColor))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(Color(red: 0.88, green: 0.44, blue: 0.05), in: Capsule())
+                            .background(Color.primary.opacity(0.84), in: Capsule())
                     } else if store.status.memoryCount > 0 {
                         Text("\(store.status.memoryCount) learned")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.primary.opacity(0.75))
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.primary.opacity(0.72))
                     }
                 }
 
@@ -168,6 +163,7 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 10)
         .frame(width: 288)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.82))
+        .tint(Color(nsColor: .secondaryLabelColor))
     }
 
     private var menuDivider: some View {
@@ -193,11 +189,11 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(.primary.opacity(0.68))
             if store.isDevBuild {
                 Text("DEV")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.78))
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1.5)
-                    .background(Color(red: 0.85, green: 0.42, blue: 0.05), in: Capsule())
+                    .background(Color.primary.opacity(0.10), in: Capsule())
             }
             Spacer()
             Text("Hold \(store.hotkey.shortLabel)")
@@ -207,17 +203,17 @@ struct MenuBarPopoverView: View {
     }
 
     private var statusDotColor: Color {
-        if store.errorMessage != nil { return Color(red: 0.90, green: 0.25, blue: 0.22) }
-        if !store.engineReady { return Color(red: 0.88, green: 0.55, blue: 0.05) }
-        if case .recording = store.hudPhase { return .red }
-        return Color(red: 0.16, green: 0.72, blue: 0.34)
+        if store.errorMessage != nil { return Color.primary.opacity(0.95) }
+        if !store.engineReady { return Color.primary.opacity(0.32) }
+        if case .recording = store.hudPhase { return Color.primary }
+        return Color.primary.opacity(0.62)
     }
 
-    private func bannerRow(icon: String, color: Color, text: String) -> some View {
+    private func bannerRow(icon: String, text: String) -> some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(color)
+                .foregroundStyle(.primary.opacity(0.78))
             Text(text)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.primary)
@@ -226,10 +222,10 @@ struct MenuBarPopoverView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
+        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
         .overlay(
             RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(color.opacity(0.35), lineWidth: 0.75)
+                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
         )
     }
 
@@ -247,11 +243,11 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 if !store.status.sttAdapter.isEmpty {
-                    solidBadge("Adapted", bg: Color.purple)
+                    monochromeBadge("Adapted")
                 }
                 Spacer()
                 if store.streamingEnabled && store.status.sttBackend != "http" {
-                    solidBadge("Stream", bg: Color.accentColor)
+                    monochromeBadge("Stream")
                 }
             }
 
@@ -277,13 +273,13 @@ struct MenuBarPopoverView: View {
         )
     }
 
-    private func solidBadge(_ text: String, bg: Color) -> some View {
+    private func monochromeBadge(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(.primary.opacity(0.78))
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(bg, in: Capsule())
+            .background(Color.primary.opacity(0.09), in: Capsule())
     }
 
     // MARK: Hotkey Row

@@ -391,7 +391,7 @@ struct SpeechSettingsPane: View {
                 HStack(spacing: 10) {
                     Label("Saved in config.toml", systemImage: "checkmark.circle.fill")
                         .font(.callout)
-                        .foregroundStyle(Color(nsColor: .systemGreen))
+                        .foregroundStyle(.secondary)
                     Button("Replace…") {
                         draft.editingApiKey = true
                     }
@@ -510,7 +510,7 @@ struct LearningSettingsPane: View {
                     if let rollbackNote {
                         Text(rollbackNote)
                             .font(.subheadline)
-                            .foregroundStyle(Color(nsColor: .systemOrange))
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -591,14 +591,14 @@ private struct FloatingSaveBar: View {
 
             case .saved:
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Color(nsColor: .systemGreen))
+                    .foregroundStyle(.primary)
                 Text("Saved — engine restarting")
                     .font(.callout)
                 Spacer(minLength: 12)
 
             case .error(let msg):
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Color(nsColor: .systemRed))
+                    .foregroundStyle(.primary)
                 Text(msg)
                     .font(.callout)
                     .lineLimit(1)
@@ -630,7 +630,7 @@ private struct FloatingSaveBar: View {
                 .fill(.regularMaterial)
                 .overlay {
                     if case .error = draft.phase {
-                        Capsule().fill(Color(nsColor: .systemRed).opacity(0.12))
+                        Capsule().fill(Color.primary.opacity(0.08))
                     }
                 }
         }

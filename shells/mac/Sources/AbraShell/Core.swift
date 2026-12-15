@@ -173,10 +173,10 @@ private func buildDiffAttributed(segments: [ReviewSegment], fallback: String) ->
         switch seg.kind {
         case "delete":
             piece.strikethroughStyle = .single
-            piece.foregroundColor = Color(nsColor: .systemRed)
+            piece.foregroundColor = Color.secondary
         case "insert":
-            piece.foregroundColor = Color(nsColor: .systemGreen)
-            piece.backgroundColor = Color(nsColor: .systemGreen).opacity(0.14)
+            piece.foregroundColor = Color.primary
+            piece.backgroundColor = Color.primary.opacity(0.12)
             piece.inlinePresentationIntent = .stronglyEmphasized
         default:
             break
@@ -294,6 +294,37 @@ struct RecentClipItem: Identifiable, Equatable {
 
     var totalMs: Int {
         Int((sttMs + repairMs).rounded())
+    }
+
+    func withCorrected(_ newText: String) -> RecentClipItem {
+        RecentClipItem(
+            clipId: clipId, file: file, audioPath: audioPath,
+            startedAt: startedAt, relativeAge: relativeAge, durationS: durationS,
+            sttMs: sttMs, repairMs: repairMs, rawText: rawText,
+            finalText: finalText, corrected: newText, status: "user_edit",
+            repaired: repaired, project: project
+        )
+    }
+
+    init(
+        clipId: Int, file: String, audioPath: String, startedAt: String, relativeAge: String,
+        durationS: Double, sttMs: Double, repairMs: Double, rawText: String,
+        finalText: String, corrected: String, status: String, repaired: Bool, project: String
+    ) {
+        self.clipId = clipId
+        self.file = file
+        self.audioPath = audioPath
+        self.startedAt = startedAt
+        self.relativeAge = relativeAge
+        self.durationS = durationS
+        self.sttMs = sttMs
+        self.repairMs = repairMs
+        self.rawText = rawText
+        self.finalText = finalText
+        self.corrected = corrected
+        self.status = status
+        self.repaired = repaired
+        self.project = project
     }
 
     init?(_ obj: Any) {

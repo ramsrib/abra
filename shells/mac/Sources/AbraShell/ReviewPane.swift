@@ -102,9 +102,9 @@ struct ClipAudioPlayerBar: View {
             } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
                     .frame(width: 28, height: 28)
-                    .background(Color.accentColor, in: Circle())
+                    .background(Color.primary, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -116,7 +116,7 @@ struct ClipAudioPlayerBar: View {
                         .fill(Color.primary.opacity(0.12))
                         .frame(height: 5)
                     Capsule()
-                        .fill(Color.accentColor)
+                        .fill(Color.primary.opacity(0.75))
                         .frame(width: max(5, geo.size.width * fraction), height: 5)
                 }
                 .frame(maxHeight: .infinity)
@@ -261,10 +261,10 @@ struct ReviewPane: View {
             if let err = errorBanner {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(.primary)
                     Text(err)
                         .font(.callout)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(.primary)
                     Spacer()
                     Button("Dismiss") { errorBanner = nil }
                         .buttonStyle(.borderless)
@@ -272,7 +272,7 @@ struct ReviewPane: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color(nsColor: .systemRed).opacity(0.08))
+                .background(Color.primary.opacity(0.06))
                 Divider()
             }
 
@@ -371,7 +371,7 @@ struct ReviewPane: View {
                     Rectangle().fill(Color.primary.opacity(0.08))
                     if sessionProgress > 0 {
                         Rectangle()
-                            .fill(Color.accentColor)
+                            .fill(Color.primary.opacity(0.65))
                             .frame(width: geo.size.width * sessionProgress)
                             .animation(.easeOut(duration: 0.2), value: sessionProgress)
                     }
@@ -646,7 +646,7 @@ struct ReviewPane: View {
                 if items.count > 100 {
                     Text("Batch actions apply to the first 100 selected clips at a time.")
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(20)
@@ -735,7 +735,7 @@ struct ReviewPane: View {
             Image(systemName: "checkmark.seal")
                 .font(.system(size: 40))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color(nsColor: .systemGreen))
+                .foregroundStyle(.secondary)
             Text("All caught up")
                 .font(.title3.weight(.semibold))
             Text("\(store.status.verifiedClipCount) verified clips · Approved clips teach memory and improve voice adaptation.")
