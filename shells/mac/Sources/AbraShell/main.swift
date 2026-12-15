@@ -844,6 +844,7 @@ final class StatusTooltip: NSObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var versionLine: NSMenuItem!
     private var statusLine: NSMenuItem!  // visible only while starting or on error
     private let engineClient = EngineClient()
     private let audio = AudioCapture()
@@ -868,6 +869,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         tooltip = StatusTooltip(statusItem.button!)
         let menu = NSMenu()
+        versionLine = NSMenuItem(title: versionLabel(), action: nil, keyEquivalent: "")
+        versionLine.isEnabled = false
+        menu.addItem(versionLine)
         statusLine = NSMenuItem(title: "starting…", action: nil, keyEquivalent: "")
         menu.addItem(statusLine)
         menu.addItem(.separator())
@@ -926,9 +930,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Engine needs no permissions — start it now so the model loads (or
         // downloads, on first run) while the permission prompts play out.
         statusLine.title = "setting up…"
-        engineClient.onReady = { [self] _ in
+        engineClient.onReady = { [self] model in
             engineReady = true
             statusLine.isHidden = true
+            versionLine.title = versionLabel(model: model)
             setIcon("mic", help: "abra: ready")
         }
         engineClient.onRestarting = { [self] in
@@ -1192,6 +1197,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    private func versionLabel(model: String? = nil) -> String {
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let isDev = ProcessInfo.processInfo.environment["ABRA_ENGINE_DIR"] != nil || ver == nil
+        var head = ver.map { "abra \($0)" } ?? "abra"
+        if isDev { head += " (dev)" }
+        if let model, !model.isEmpty, model != "?" {
+            let shortModel = model.split(separator: "/").last.map(String.init) ?? model
+            return "\(head) · \(shortModel)"
+        }
+        return head
     }
 
     private func setIcon(_ symbol: String, help: String) {
