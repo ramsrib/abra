@@ -1,11 +1,10 @@
 // MenuBarPopover.swift — High-contrast, native macOS Control-Center-style popover.
-// Uses crisp solid badges, full-width hoverable action rows with icons + chevrons/shortcuts,
-// and an opaque-backed surface so text stays sharp over bright wallpapers.
+// Uses explicit vertical spacing, aligned edges, crisp solid badges, and full-width
+// hoverable action rows.
 
 import AppKit
 import SwiftUI
 
-/// Full-width macOS menu row with crisp hover highlight, icon, title, and optional trailing badge/chevron.
 private struct PopoverActionRow<Trailing: View>: View {
     let icon: String
     let title: String
@@ -33,22 +32,22 @@ private struct PopoverActionRow<Trailing: View>: View {
             HStack(spacing: 9) {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(disabled ? 0.32 : 0.88))
-                    .frame(width: 18, alignment: .center)
+                    .foregroundStyle(Color.primary.opacity(disabled ? 0.32 : 0.85))
+                    .frame(width: 16, alignment: .center)
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Color.primary.opacity(disabled ? 0.38 : 1.0))
                 Spacer()
                 trailing()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 6)
                     .fill(hovered && !disabled ? Color.primary.opacity(0.11) : Color.clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -61,16 +60,22 @@ struct MenuBarPopoverView: View {
     @State private var copiedLast = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             headerRow
+                .padding(.horizontal, 8)
+                .padding(.top, 2)
+                .padding(.bottom, 9)
 
             if let err = store.errorMessage {
                 bannerRow(icon: "exclamationmark.triangle.fill", color: .red, text: err)
+                    .padding(.bottom, 8)
             } else if !store.engineReady {
                 bannerRow(icon: "hourglass", color: .accentColor, text: store.engineStateLabel)
+                    .padding(.bottom, 8)
             }
 
             engineCard
+                .padding(.bottom, 10)
 
             if let toast = store.toastMessage {
                 HStack(spacing: 6) {
@@ -82,17 +87,20 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
+                .padding(.bottom, 8)
             }
 
             hotkeyRow
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
 
-            Divider().opacity(0.35)
+            menuDivider
 
-            VStack(spacing: 2) {
+            VStack(spacing: 1) {
                 PopoverActionRow(
                     icon: copiedLast ? "checkmark" : "doc.on.doc",
                     title: copiedLast ? "Copied to Clipboard" : "Copy Last Dictation",
@@ -142,8 +150,9 @@ struct MenuBarPopoverView: View {
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+            .padding(.vertical, 4)
 
-            Divider().opacity(0.35)
+            menuDivider
 
             PopoverActionRow(icon: "power", title: "Quit abra") {
                 store.onQuit?()
@@ -153,33 +162,41 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.primary.opacity(0.55))
             }
             .keyboardShortcut("q", modifiers: .command)
+            .padding(.top, 4)
         }
-        .padding(12)
-        .frame(width: 292)
-        // Subtle opaque backing prevents vibrant glass from washing out over bright wallpapers
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.78))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .frame(width: 288)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.82))
+    }
+
+    private var menuDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.14))
+            .frame(height: 1)
+            .padding(.horizontal, 4)
     }
 
     // MARK: Header
 
     private var headerRow: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             Circle()
                 .fill(statusDotColor)
-                .frame(width: 9, height: 9)
+                .frame(width: 8, height: 8)
                 .overlay(Circle().strokeBorder(Color.black.opacity(0.15), lineWidth: 0.5))
             Text("abra")
-                .font(.system(size: 14.5, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
             Text(store.appVersion)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(.primary.opacity(0.68))
             if store.isDevBuild {
                 Text("DEV")
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
                     .background(Color(red: 0.85, green: 0.42, blue: 0.05), in: Capsule())
             }
             Spacer()
@@ -187,8 +204,6 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.primary.opacity(0.65))
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
     }
 
     private var statusDotColor: Color {
@@ -208,12 +223,12 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+        .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 7)
                 .strokeBorder(color.opacity(0.35), lineWidth: 0.75)
         )
     }
@@ -221,7 +236,7 @@ struct MenuBarPopoverView: View {
     // MARK: Engine Status Card
 
     private var engineCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
                 Image(systemName: "waveform")
                     .font(.system(size: 12, weight: .semibold))
@@ -253,11 +268,11 @@ struct MenuBarPopoverView: View {
                 Spacer()
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
         .overlay(
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
         )
     }
@@ -287,9 +302,8 @@ struct MenuBarPopoverView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .frame(width: 186)
+            .frame(width: 184)
         }
-        .padding(.horizontal, 4)
     }
 
     private func copyLastClip() {

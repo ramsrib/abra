@@ -653,6 +653,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
+    #if DEBUG
+    if SnapshotMode.runIfRequested() {
+        exit(0)
+    }
+    #endif
     app.setActivationPolicy(.accessory)
     let delegate = AppDelegate()
     app.delegate = delegate

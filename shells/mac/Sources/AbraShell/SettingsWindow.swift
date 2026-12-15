@@ -5,7 +5,7 @@
 import AppKit
 import SwiftUI
 
-private enum SettingsTab: String, CaseIterable, Identifiable {
+enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
     case speech = "Speech & Repair"
     case learning = "Learning"
@@ -53,7 +53,12 @@ private struct SettingsTabButton: View {
 
 struct SettingsView: View {
     @ObservedObject var store: AbraStore
-    @State private var tab: SettingsTab = .general
+    @State private var tab: SettingsTab
+
+    init(store: AbraStore, initialTab: SettingsTab = .general) {
+        self.store = store
+        self._tab = State(initialValue: initialTab)
+    }
 
     // Draft engine settings (committed via config_set)
     @State private var minimal = false
@@ -62,7 +67,6 @@ struct SettingsView: View {
     @State private var repairProvider = "groq"
     @State private var repairModel = ""
     @State private var repairBaseUrl = ""
-    @State private var repairBaseUrlEdited = false
     @State private var repairApiKeyInput = ""
     @State private var fallbackProvider = ""
     @State private var fallbackModel = ""
@@ -72,11 +76,12 @@ struct SettingsView: View {
     @State private var editWatcherEnabled = true
     @State private var useActiveAdapter = false
 
-    @State private var dirty = false
     @State private var saving = false
     @State private var needsRestartBanner = false
     @State private var statusBanner: String?
     @State private var isErrorBanner = false
+
+    private var isDirty: Bool { !pendingUpdates.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -130,7 +135,7 @@ struct SettingsView: View {
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
-                if needsRestartBanner && !dirty {
+                if needsRestartBanner && !isDirty {
                     Button("Restart Engine") {
                         needsRestartBanner = false
                         statusBanner = "Restarting engine…"
@@ -139,7 +144,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                if dirty {
+                if isDirty {
                     Button("Revert") {
                         syncFromStore()
                     }
@@ -154,10 +159,10 @@ struct SettingsView: View {
             .padding(.vertical, 11)
             .background(Color.primary.opacity(0.02))
         }
-        .frame(minWidth: 620, idealWidth: 640, minHeight: 580, idealHeight: 610)
+        .frame(minWidth: 620, idealWidth: 640, minHeight: 620, idealHeight: 660)
         .onAppear { syncFromStore() }
         .onChange(of: store.config) { _ in
-            if !dirty { syncFromStore() }
+            if !isDirty { syncFromStore() }
         }
     }
 
@@ -213,7 +218,6 @@ struct SettingsView: View {
                     subtitle: "Disables live repair, session context, memory, and watchers for lowest RAM/CPU. Requires engine restart.",
                     isOn: $minimal
                 )
-                .onChange(of: minimal) { _ in dirty = true }
             }
         }
     }
@@ -221,7 +225,7 @@ struct SettingsView: View {
     // MARK: Speech & Repair Tab
 
     private var speechPane: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             settingsGroup("Local Speech-to-Text (Apple Silicon MLX)") {
                 settingsRow(
                     title: "Acoustic model",
@@ -235,7 +239,6 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                     .frame(width: 178)
-                    .onChange(of: sttBackend) { _ in dirty = true }
                 }
 
                 rowDivider
@@ -253,7 +256,6 @@ struct SettingsView: View {
                     subtitle: "Fixes proper nouns, technical jargon, and punctuation right after local STT.",
                     isOn: $repairEnabled
                 )
-                .onChange(of: repairEnabled) { _ in dirty = true }
 
                 if repairEnabled {
                     rowDivider
@@ -272,7 +274,8 @@ struct SettingsView: View {
                         .labelsHidden()
                         .frame(width: 210)
                         .onChange(of: repairProvider) { newVal in
-                            dirty = true
+                            let orig = store.config.repairProvider.isEmpty ? "none" : store.config.repairProvider
+                            guard newVal != orig else { return }
                             if newVal == "groq" && (repairModel.isEmpty || repairModel.hasPrefix("gemini") || repairModel.hasPrefix("claude")) {
                                 repairModel = "qwen/qwen3.8-27b"
                             } else if newVal == "gemini" && !repairModel.hasPrefix("gemini") {
@@ -290,7 +293,6 @@ struct SettingsView: View {
                             TextField("Model ID", text: $repairModel)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 260)
-                                .onChange(of: repairModel) { _ in dirty = true }
                         }
 
                         if repairProvider == "openai_compat" {
@@ -299,10 +301,6 @@ struct SettingsView: View {
                                 TextField("http://127.0.0.1:11434/v1", text: $repairBaseUrl)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 260)
-                                    .onChange(of: repairBaseUrl) { _ in
-                                        repairBaseUrlEdited = true
-                                        dirty = true
-                                    }
                             }
                         }
 
@@ -320,7 +318,6 @@ struct SettingsView: View {
                             )
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 260)
-                            .onChange(of: repairApiKeyInput) { _ in dirty = true }
                         }
 
                         rowDivider
@@ -339,7 +336,7 @@ struct SettingsView: View {
                                 .labelsHidden()
                                 .frame(width: 96)
                                 .onChange(of: fallbackProvider) { newVal in
-                                    dirty = true
+                                    guard newVal != store.config.repairFallbackProvider else { return }
                                     if newVal == "gemini" && fallbackModel.isEmpty {
                                         fallbackModel = "gemini-3.5-flash-lite"
                                     }
@@ -348,7 +345,6 @@ struct SettingsView: View {
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 176)
                                     .disabled(fallbackProvider.isEmpty)
-                                    .onChange(of: fallbackModel) { _ in dirty = true }
                             }
                         }
                     }
@@ -367,7 +363,6 @@ struct SettingsView: View {
                     subtitle: "Stores learned phrases in ~/.abra/memory.db and feeds relevant hints to live repair.",
                     isOn: $memoryEnabled
                 )
-                .onChange(of: memoryEnabled) { _ in dirty = true }
 
                 rowDivider
 
@@ -376,7 +371,6 @@ struct SettingsView: View {
                     subtitle: "Learns when you edit a pasted prompt before sending; unedited sends are never trusted as truth.",
                     isOn: $editWatcherEnabled
                 )
-                .onChange(of: editWatcherEnabled) { _ in dirty = true }
 
                 rowDivider
 
@@ -385,7 +379,6 @@ struct SettingsView: View {
                     subtitle: "Reads focused project & git files only when Temple is frontmost (zero cost if not installed).",
                     isOn: $contextEnabled
                 )
-                .onChange(of: contextEnabled) { _ in dirty = true }
 
                 if contextEnabled {
                     rowDivider
@@ -394,7 +387,6 @@ struct SettingsView: View {
                         subtitle: "Sends recent viewport lines to live repair for stronger technical accuracy. Never persisted to clips.db.",
                         isOn: $includeScreenLines
                     )
-                    .onChange(of: includeScreenLines) { _ in dirty = true }
                 }
             }
 
@@ -405,7 +397,7 @@ struct SettingsView: View {
                              ? "Active adapter: \(store.config.activeAdapterName)"
                              : "No personal LoRA adapter promoted yet")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text("Run `abra-finetune` (or `make finetune`) on verified clips to adapt Cohere 2.0 locally on Apple Silicon.")
+                        Text(verbatim: "Run abra-finetune (or make finetune) on verified clips to adapt Cohere 2.0 locally on Apple Silicon.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -431,7 +423,6 @@ struct SettingsView: View {
                         subtitle: "Loads ~/.abra/adapters/active into Cohere 2.0.",
                         isOn: $useActiveAdapter
                     )
-                    .onChange(of: useActiveAdapter) { _ in dirty = true }
                 }
             }
         }
@@ -476,7 +467,7 @@ struct SettingsView: View {
             control()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8.5)
+        .padding(.vertical, 7.5)
     }
 
     private func settingsToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
@@ -511,7 +502,6 @@ struct SettingsView: View {
         repairProvider = c.repairProvider.isEmpty ? "none" : c.repairProvider
         repairModel = c.repairModel
         repairBaseUrl = c.repairBaseUrl
-        repairBaseUrlEdited = false
         repairApiKeyInput = ""
         fallbackProvider = c.repairFallbackProvider
         fallbackModel = c.repairFallbackModel
@@ -520,10 +510,9 @@ struct SettingsView: View {
         memoryEnabled = c.memoryEnabled
         editWatcherEnabled = c.editWatcherEnabled
         useActiveAdapter = !c.sttAdapter.isEmpty
-        dirty = false
     }
 
-    private func saveEngineSettings() {
+    private var pendingUpdates: [String: Any] {
         let c = store.config
         var updates: [String: Any] = [:]
         if minimal != c.minimal { updates["minimal"] = minimal }
@@ -536,7 +525,7 @@ struct SettingsView: View {
         let origProvider = c.repairProvider.isEmpty ? "none" : c.repairProvider
         if repairProvider != origProvider { updates["repair_provider"] = repairProvider }
         if repairModel != c.repairModel { updates["repair_model"] = repairModel }
-        if repairBaseUrlEdited && repairBaseUrl != c.repairBaseUrl {
+        if repairBaseUrl != c.repairBaseUrl {
             updates["repair_base_url"] = repairBaseUrl
         }
         if fallbackProvider != c.repairFallbackProvider {
@@ -557,10 +546,12 @@ struct SettingsView: View {
         if !keyTrimmed.isEmpty {
             updates["repair_api_key"] = keyTrimmed
         }
-        guard !updates.isEmpty else {
-            dirty = false
-            return
-        }
+        return updates
+    }
+
+    private func saveEngineSettings() {
+        let updates = pendingUpdates
+        guard !updates.isEmpty else { return }
         saving = true
         statusBanner = nil
         store.onSaveConfig?(updates, true) { err in
@@ -570,8 +561,6 @@ struct SettingsView: View {
                 isErrorBanner = true
             } else {
                 repairApiKeyInput = ""
-                repairBaseUrlEdited = false
-                dirty = false
                 needsRestartBanner = false
                 statusBanner = "Saved — restarting engine…"
                 isErrorBanner = false
@@ -595,13 +584,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show() {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 640, height: 610),
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 660),
                 styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             w.title = "abra Settings"
-            w.minSize = NSSize(width: 620, height: 580)
+            w.minSize = NSSize(width: 620, height: 620)
             w.isReleasedWhenClosed = false
             w.delegate = self
             w.center()
