@@ -122,7 +122,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         refreshQuick()
     }
 
+    private func syncActivationPolicy(activate: Bool = false) {
+        let anyWindowOpen = libraryWindow.isVisible || settingsWindow.isVisible
+        let target: NSApplication.ActivationPolicy = anyWindowOpen ? .regular : .accessory
+        if NSApp.activationPolicy() != target {
+            NSApp.setActivationPolicy(target)
+        }
+        if activate && anyWindowOpen {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     private func wireStoreCallbacks() {
+        libraryWindow.onVisibilityChanged = { [self] in
+            syncActivationPolicy()
+        }
+        settingsWindow.onVisibilityChanged = { [self] in
+            syncActivationPolicy()
+        }
         hotkey.hotkey = store.hotkey
         store.onHotkeyChanged = { [self] choice in
             hotkey.hotkey = choice
@@ -134,13 +151,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             refreshAll()
         }
         store.onOpenLibrary = { [self] tab in
-            popover.performClose(nil)
+            popover.close()
             refreshLibrary()
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
             libraryWindow.show(tab: tab)
         }
         store.onOpenSettings = { [self] in
-            popover.performClose(nil)
+            popover.close()
             refreshConfig()
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
             settingsWindow.show()
         }
         store.onToggleLoginItem = { [self] enable in
@@ -617,6 +638,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func quit() {
         engineClient.stop()
         exit(0)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if settingsWindow.isVisible { settingsWindow.show() }
+        if libraryWindow.isVisible { libraryWindow.show(tab: store.selectedLibraryTab) }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {

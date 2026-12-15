@@ -1,7 +1,6 @@
-// SettingsWindow.swift — Native tabbed macOS Preferences window for abra.
-// Shell preferences (hotkey, HUD, sounds, streaming, login item) apply live;
-// engine preferences write atomically to ~/.abra/config.toml (0600) and restart
-// abra-engine cleanly in-place.
+// SettingsWindow.swift — Native macOS Preferences window for abra.
+// Uses clean icon tabs, macOS-style grouped preference rows with dividers,
+// proper generous window sizing, and delta-only atomic ~/.abra/config.toml saves.
 
 import AppKit
 import SwiftUI
@@ -10,7 +9,16 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
     case speech = "Speech & Repair"
     case learning = "Learning"
+
     var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .general: return "slider.horizontal.3"
+        case .speech: return "waveform.badge.mic"
+        case .learning: return "sparkles"
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -42,21 +50,39 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $tab) {
-                ForEach(SettingsTab.allCases) { t in
-                    Text(t.rawValue).tag(t)
+            // Native macOS Preferences icon tab bar
+            HStack(spacing: 8) {
+                ForEach(SettingsTab.allCases) { item in
+                    let active = tab == item
+                    Button {
+                        tab = item
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 16, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? Color.accentColor : .secondary)
+                            Text(item.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .primary : .secondary)
+                        }
+                        .frame(width: 112, height: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(active ? Color.accentColor.opacity(0.12) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 340)
-            .padding(.top, 14)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.025))
 
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 18) {
                     switch tab {
                     case .general:
                         generalPane
@@ -66,20 +92,26 @@ struct SettingsView: View {
                         learningPane
                     }
                 }
-                .padding(18)
+                .padding(20)
             }
 
             Divider()
 
+            // Footer bar
             HStack(spacing: 10) {
                 if let banner = statusBanner {
-                    Text(banner)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(isErrorBanner ? .red : .secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Image(systemName: isErrorBanner ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(isErrorBanner ? .red : .green)
+                        Text(banner)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(isErrorBanner ? .red : .secondary)
+                            .lineLimit(1)
+                    }
                 } else {
                     Text(store.config.configPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
@@ -96,8 +128,6 @@ struct SettingsView: View {
                     Button("Revert") {
                         syncFromStore()
                     }
-                    .controlSize(.regular)
-
                     Button(saving ? "Applying…" : "Save & Restart Engine") {
                         saveEngineSettings()
                     }
@@ -105,10 +135,11 @@ struct SettingsView: View {
                     .disabled(saving)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(Color.primary.opacity(0.02))
         }
-        .frame(width: 520, height: 430)
+        .frame(minWidth: 560, idealWidth: 590, minHeight: 470, idealHeight: 510)
         .onAppear { syncFromStore() }
         .onChange(of: store.config) { _ in
             if !dirty { syncFromStore() }
@@ -118,79 +149,113 @@ struct SettingsView: View {
     // MARK: General Tab
 
     private var generalPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader("Controls & Feedback")
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Push-to-talk hotkey")
-                    Spacer()
+        VStack(alignment: .leading, spacing: 18) {
+            settingsGroup("Controls & Feedback") {
+                settingsRow(
+                    title: "Push-to-talk hotkey",
+                    subtitle: "Hold to speak, release to transcribe. Combos like Fn+arrows pass through."
+                ) {
                     Picker("", selection: $store.hotkey) {
                         ForEach(Hotkey.allCases) { choice in
                             Text(choice.rawValue).tag(choice)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 190)
+                    .frame(width: 178)
                 }
 
-                Toggle("Show floating recording pill HUD", isOn: $store.hudEnabled)
-                Toggle("Play start / stop sound cues", isOn: $store.soundsEnabled)
-                Toggle("Launch abra at login", isOn: Binding(
-                    get: { store.launchAtLogin },
-                    set: { store.onToggleLoginItem?($0) }
-                ))
-            }
-            .padding(12)
-            .background(cardBg)
+                rowDivider
 
-            sectionHeader("Performance Profile")
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Minimal mode (100% local, disables repair, context & watchers)", isOn: $minimal)
-                    .onChange(of: minimal) { _ in dirty = true }
-                Text("Use Minimal mode on tight memory or completely offline environments. Takes effect after restarting the engine.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                settingsToggleRow(
+                    title: "Floating recording pill HUD",
+                    subtitle: "Shows a compact waveform capsule while listening and transcribing.",
+                    isOn: $store.hudEnabled
+                )
+
+                rowDivider
+
+                settingsToggleRow(
+                    title: "Start / stop sound cues",
+                    subtitle: "Play subtle audio chimes when recording begins and ends.",
+                    isOn: $store.soundsEnabled
+                )
+
+                rowDivider
+
+                settingsToggleRow(
+                    title: "Launch abra at login",
+                    subtitle: "Start automatically in the menu bar when you sign in to macOS.",
+                    isOn: Binding(
+                        get: { store.launchAtLogin },
+                        set: { store.onToggleLoginItem?($0) }
+                    )
+                )
             }
-            .padding(12)
-            .background(cardBg)
+
+            settingsGroup("Performance Profile") {
+                settingsToggleRow(
+                    title: "Minimal mode (100% local)",
+                    subtitle: "Disables live repair, session context, memory, and watchers for lowest RAM/CPU. Requires engine restart.",
+                    isOn: $minimal
+                )
+                .onChange(of: minimal) { _ in dirty = true }
+            }
         }
     }
 
     // MARK: Speech & Repair Tab
 
     private var speechPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader("Local Speech-to-Text (Apple Silicon MLX)")
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("Model", selection: $sttBackend) {
-                    Text("Cohere 2.0 (8-bit · Best accuracy, ~2.5 GB RAM)").tag("cohere")
-                    Text("Parakeet v3 (Low RAM fallback, ~1.2 GB RAM)").tag("parakeet")
+        VStack(alignment: .leading, spacing: 18) {
+            settingsGroup("Local Speech-to-Text (Apple Silicon MLX)") {
+                settingsRow(
+                    title: "Acoustic model",
+                    subtitle: sttBackend == "cohere"
+                        ? "Best accuracy, native clean mode, ~2.5 GB RAM. Supports personal LoRA."
+                        : "Lowest memory footprint (~1.2 GB RAM) for older or busy Macs."
+                ) {
+                    Picker("", selection: $sttBackend) {
+                        Text("Cohere 2.0 (8-bit)").tag("cohere")
+                        Text("Parakeet v3 (Low RAM)").tag("parakeet")
+                    }
+                    .labelsHidden()
+                    .frame(width: 178)
+                    .onChange(of: sttBackend) { _ in dirty = true }
                 }
-                .onChange(of: sttBackend) { _ in dirty = true }
 
-                Toggle("Local pause-chunked streaming (faster on 10–30s dictations)", isOn: $store.streamingEnabled)
+                rowDivider
+
+                settingsToggleRow(
+                    title: "Local pause-chunked streaming",
+                    subtitle: "Transcribes completed speech segments while you keep talking for faster 10–30s dictations.",
+                    isOn: $store.streamingEnabled
+                )
             }
-            .padding(12)
-            .background(cardBg)
 
-            sectionHeader("Live Repair LLM (Optional)")
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Enable live repair pass", isOn: $repairEnabled)
-                    .onChange(of: repairEnabled) { _ in dirty = true }
+            settingsGroup("Live Repair LLM (Optional)") {
+                settingsToggleRow(
+                    title: "Enable live repair pass",
+                    subtitle: "Fixes proper nouns, technical jargon, and punctuation right after local STT.",
+                    isOn: $repairEnabled
+                )
+                .onChange(of: repairEnabled) { _ in dirty = true }
 
                 if repairEnabled {
-                    HStack {
-                        Text("Provider")
-                        Spacer()
+                    rowDivider
+
+                    settingsRow(
+                        title: "Provider",
+                        subtitle: "Groq is fastest (~200ms); None keeps everything 100% offline."
+                    ) {
                         Picker("", selection: $repairProvider) {
-                            Text("Groq (fastest, ~200ms)").tag("groq")
-                            Text("Gemini (3.5 Flash Lite)").tag("gemini")
-                            Text("Anthropic (Claude Haiku)").tag("anthropic")
+                            Text("Groq").tag("groq")
+                            Text("Gemini").tag("gemini")
+                            Text("Anthropic").tag("anthropic")
                             Text("OpenAI-compatible / Ollama").tag("openai_compat")
                             Text("None (local only)").tag("none")
                         }
                         .labelsHidden()
-                        .frame(width: 220)
+                        .frame(width: 210)
                         .onChange(of: repairProvider) { newVal in
                             dirty = true
                             if newVal == "groq" && (repairModel.isEmpty || repairModel.hasPrefix("gemini") || repairModel.hasPrefix("claude")) {
@@ -204,22 +269,21 @@ struct SettingsView: View {
                     }
 
                     if repairProvider != "none" {
-                        HStack {
-                            Text("Model")
-                            Spacer()
+                        rowDivider
+
+                        settingsRow(title: "Model", subtitle: nil) {
                             TextField("Model ID", text: $repairModel)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 220)
+                                .frame(width: 230)
                                 .onChange(of: repairModel) { _ in dirty = true }
                         }
 
                         if repairProvider == "openai_compat" {
-                            HStack {
-                                Text("Base URL")
-                                Spacer()
+                            rowDivider
+                            settingsRow(title: "Base URL", subtitle: "Local Ollama, vLLM, or custom OpenAI-compatible server.") {
                                 TextField("http://127.0.0.1:11434/v1", text: $repairBaseUrl)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(width: 220)
+                                    .frame(width: 230)
                                     .onChange(of: repairBaseUrl) { _ in
                                         repairBaseUrlEdited = true
                                         dirty = true
@@ -227,94 +291,112 @@ struct SettingsView: View {
                             }
                         }
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("API Key")
-                                Text(store.config.hasRepairApiKey ? "Configured ✓" : "Not set (or set via env)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(store.config.hasRepairApiKey ? .green : .secondary)
-                            }
-                            Spacer()
-                            SecureField(store.config.hasRepairApiKey ? "Leave blank to keep existing" : "Paste API key",
-                                        text: $repairApiKeyInput)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 220)
-                                .onChange(of: repairApiKeyInput) { _ in dirty = true }
+                        rowDivider
+
+                        settingsRow(
+                            title: "API key",
+                            subtitle: store.config.hasRepairApiKey
+                                ? "Configured (stored safely in config.toml or env)."
+                                : "Not configured — paste key or export provider env var."
+                        ) {
+                            SecureField(
+                                store.config.hasRepairApiKey ? "Configured ✓  (type to replace)" : "Paste API key",
+                                text: $repairApiKeyInput
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 230)
+                            .onChange(of: repairApiKeyInput) { _ in dirty = true }
                         }
 
-                        HStack {
-                            Text("Fallback")
-                            Spacer()
-                            Picker("", selection: $fallbackProvider) {
-                                Text("None").tag("")
-                                Text("Gemini").tag("gemini")
-                                Text("Groq").tag("groq")
-                                Text("Anthropic").tag("anthropic")
-                            }
-                            .labelsHidden()
-                            .frame(width: 100)
-                            .onChange(of: fallbackProvider) { newVal in
-                                dirty = true
-                                if newVal == "gemini" && fallbackModel.isEmpty {
-                                    fallbackModel = "gemini-3.5-flash-lite"
+                        rowDivider
+
+                        settingsRow(
+                            title: "Fallback provider",
+                            subtitle: "Used automatically if the primary provider rate-limits or times out."
+                        ) {
+                            HStack(spacing: 6) {
+                                Picker("", selection: $fallbackProvider) {
+                                    Text("None").tag("")
+                                    Text("Gemini").tag("gemini")
+                                    Text("Groq").tag("groq")
+                                    Text("Anthropic").tag("anthropic")
                                 }
+                                .labelsHidden()
+                                .frame(width: 96)
+                                .onChange(of: fallbackProvider) { newVal in
+                                    dirty = true
+                                    if newVal == "gemini" && fallbackModel.isEmpty {
+                                        fallbackModel = "gemini-3.5-flash-lite"
+                                    }
+                                }
+                                TextField("Fallback model", text: $fallbackModel)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 128)
+                                    .disabled(fallbackProvider.isEmpty)
+                                    .onChange(of: fallbackModel) { _ in dirty = true }
                             }
-                            TextField("Fallback model", text: $fallbackModel)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 112)
-                                .disabled(fallbackProvider.isEmpty)
-                                .onChange(of: fallbackModel) { _ in dirty = true }
                         }
                     }
                 }
             }
-            .padding(12)
-            .background(cardBg)
         }
     }
 
     // MARK: Learning Tab
 
     private var learningPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader("Context & Self-Improving Loop")
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Personal correction memory (~/.abra/memory.db)", isOn: $memoryEnabled)
-                    .onChange(of: memoryEnabled) { _ in dirty = true }
-                Toggle("Signal A edit watcher (learns when you edit pasted prompts)", isOn: $editWatcherEnabled)
-                    .onChange(of: editWatcherEnabled) { _ in dirty = true }
-                Toggle("Temple terminal context (only when Temple is frontmost)", isOn: $contextEnabled)
-                    .onChange(of: contextEnabled) { _ in dirty = true }
+        VStack(alignment: .leading, spacing: 18) {
+            settingsGroup("Context & Self-Improving Loop") {
+                settingsToggleRow(
+                    title: "Personal correction memory",
+                    subtitle: "Stores learned phrases in ~/.abra/memory.db and feeds relevant hints to live repair.",
+                    isOn: $memoryEnabled
+                )
+                .onChange(of: memoryEnabled) { _ in dirty = true }
+
+                rowDivider
+
+                settingsToggleRow(
+                    title: "Automatic edit watcher (Signal A)",
+                    subtitle: "Learns when you edit a pasted prompt before sending; unedited sends are never trusted as truth.",
+                    isOn: $editWatcherEnabled
+                )
+                .onChange(of: editWatcherEnabled) { _ in dirty = true }
+
+                rowDivider
+
+                settingsToggleRow(
+                    title: "Temple terminal context",
+                    subtitle: "Reads focused project & git files only when Temple is frontmost (zero cost if not installed).",
+                    isOn: $contextEnabled
+                )
+                .onChange(of: contextEnabled) { _ in dirty = true }
+
                 if contextEnabled {
-                    Toggle("Include live visible terminal screen lines (opt-in, never stored)", isOn: $includeScreenLines)
-                        .padding(.leading, 16)
-                        .onChange(of: includeScreenLines) { _ in dirty = true }
+                    rowDivider
+                    settingsToggleRow(
+                        title: "Include visible terminal screen lines (opt-in)",
+                        subtitle: "Sends recent viewport lines to live repair for stronger technical accuracy. Never persisted to clips.db.",
+                        isOn: $includeScreenLines
+                    )
+                    .onChange(of: includeScreenLines) { _ in dirty = true }
                 }
             }
-            .padding(12)
-            .background(cardBg)
 
-            sectionHeader("Personal LoRA Adapter (On-Device MLX)")
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+            settingsGroup("Personal LoRA Adapter (On-Device MLX)") {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(store.config.activeAdapterExists
                              ? "Active adapter: \(store.config.activeAdapterName)"
                              : "No personal LoRA adapter promoted yet")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("Train locally anytime with `abra-finetune` (or `make finetune`) once verified clips accumulate.")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Run `abra-finetune` (or `make finetune`) on verified clips to adapt Cohere 2.0 locally on Apple Silicon.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                }
-
-                if store.config.activeAdapterExists {
-                    Toggle("Load ~/.abra/adapters/active on startup", isOn: $useActiveAdapter)
-                        .onChange(of: useActiveAdapter) { _ in dirty = true }
-
-                    if store.config.previousAdapterExists {
-                        Button("Rollback to Previous Adapter") {
+                    if store.config.activeAdapterExists && store.config.previousAdapterExists {
+                        Button("Rollback") {
                             store.onRollbackAdapter? { msg in
                                 statusBanner = msg
                                 isErrorBanner = false
@@ -324,28 +406,80 @@ struct SettingsView: View {
                         .controlSize(.small)
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                if store.config.activeAdapterExists {
+                    rowDivider
+                    settingsToggleRow(
+                        title: "Load personal LoRA adapter on startup",
+                        subtitle: "Loads ~/.abra/adapters/active into Cohere 2.0.",
+                        isOn: $useActiveAdapter
+                    )
+                    .onChange(of: useActiveAdapter) { _ in dirty = true }
+                }
             }
-            .padding(12)
-            .background(cardBg)
         }
     }
 
-    // MARK: Helpers
+    // MARK: Native Grouped Form Components
 
-    private var cardBg: some View {
-        RoundedRectangle(cornerRadius: 9)
-            .fill(Color.primary.opacity(0.045))
+    private func settingsGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
             .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
+        }
     }
 
-    private func sectionHeader(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(.secondary)
+    private func settingsRow<Control: View>(
+        title: String,
+        subtitle: String?,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            control()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
+
+    private func settingsToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        settingsRow(title: title, subtitle: subtitle) {
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+    }
+
+    private var rowDivider: some View {
+        Divider()
+            .opacity(0.55)
+            .padding(.leading, 14)
+    }
+
+    // MARK: State sync & delta-only save
 
     private func initialBackendSelection(for c: EngineConfigInfo) -> String {
         if c.sttBackend == "parakeet" || c.sttModel.lowercased().contains("parakeet") {
@@ -432,29 +566,40 @@ struct SettingsView: View {
 }
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let store: AbraStore
     private var window: NSWindow?
+    var onVisibilityChanged: (() -> Void)?
 
     init(store: AbraStore) {
         self.store = store
     }
 
+    var isVisible: Bool { window?.isVisible == true }
+
     func show() {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 430),
-                styleMask: [.titled, .closable, .miniaturizable],
+                contentRect: NSRect(x: 0, y: 0, width: 590, height: 510),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             w.title = "abra Settings"
+            w.minSize = NSSize(width: 560, height: 470)
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             w.contentView = NSHostingView(rootView: SettingsView(store: store))
             window = w
         }
-        NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        onVisibilityChanged?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onVisibilityChanged?()
+        }
     }
 }

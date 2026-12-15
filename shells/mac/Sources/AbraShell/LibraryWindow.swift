@@ -1,8 +1,72 @@
-// LibraryWindow.swift — Native 3-tab window for Dictionary, Correction Memory,
-// and Shadow Teacher Review queue.
+// LibraryWindow.swift — Native 4-tab window for History, Dictionary,
+// Correction Memory, and Shadow Teacher Review queue.
+// Uses proper multi-line wrapping TextEditor (never single-line horizontal scroll)
+// and colored inline diffs for fast scanning.
 
 import AppKit
 import SwiftUI
+
+/// Multi-line wrapping text editor styled like a crisp native macOS rounded field.
+private struct MultiLineEditor: View {
+    @Binding var text: String
+    var minHeight: CGFloat = 68
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.system(size: 12.5))
+            .scrollContentBackground(.hidden)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(minHeight: minHeight, maxHeight: 120)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
+            )
+    }
+}
+
+/// Render `abra-review` inline diff markers (`[old -> new]`, `[-del]`, `[+add]`)
+/// into a clean color-coded AttributedString for quick visual scanning.
+private func styledDiffText(_ diff: String) -> Text {
+    let pattern = try? NSRegularExpression(pattern: #"\[([^\[\]]+)\]"#)
+    let ns = diff as NSString
+    let fullRange = NSRange(location: 0, length: ns.length)
+    guard let matches = pattern?.matches(in: diff, range: fullRange), !matches.isEmpty else {
+        return Text(diff)
+    }
+
+    var result = Text("")
+    var cursor = 0
+    for m in matches {
+        if m.range.location > cursor {
+            let plain = ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            result = result + Text(plain)
+        }
+        let inner = ns.substring(with: m.range(at: 1))
+        if let arrow = inner.range(of: " -> ") {
+            let oldPart = String(inner[..<arrow.lowerBound])
+            let newPart = String(inner[arrow.upperBound...])
+            result = result
+                + Text(oldPart).strikethrough().foregroundColor(.red.opacity(0.85))
+                + Text(" ")
+                + Text(newPart).bold().foregroundColor(.green)
+        } else if inner.hasPrefix("-") {
+            let del = String(inner.dropFirst())
+            result = result + Text(del).strikethrough().foregroundColor(.red.opacity(0.85))
+        } else if inner.hasPrefix("+") {
+            let add = String(inner.dropFirst())
+            result = result + Text(add).bold().foregroundColor(.green)
+        } else {
+            result = result + Text("[\(inner)]")
+        }
+        cursor = m.range.location + m.range.length
+    }
+    if cursor < ns.length {
+        result = result + Text(ns.substring(from: cursor))
+    }
+    return result
+}
 
 struct LibraryView: View {
     @ObservedObject var store: AbraStore
@@ -17,13 +81,14 @@ struct LibraryView: View {
     @State private var newReplacement = ""
     @State private var dictError: String?
     @State private var libraryError: String?
+    @State private var editingReviewIds: Set<Int> = []
     @State private var reviewEdits: [Int: String] = [:]
     @State private var busyReviewIds: Set<Int> = []
 
     var body: some View {
         VStack(spacing: 0) {
             // Top segmented tab bar
-            HStack {
+            HStack(spacing: 12) {
                 Picker("", selection: $store.selectedLibraryTab) {
                     Text("History").tag(LibraryTab.history)
                     Text("Dictionary (\(store.dictRules.count))").tag(LibraryTab.dictionary)
@@ -34,7 +99,7 @@ struct LibraryView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 480)
 
                 Spacer()
 
@@ -47,8 +112,9 @@ struct LibraryView: View {
                 .controlSize(.small)
                 .help("Refresh")
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.vertical, 12)
+            .background(Color.primary.opacity(0.025))
 
             Divider()
 
@@ -64,7 +130,7 @@ struct LibraryView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 7)
                 .background(Color.orange.opacity(0.12))
             }
@@ -83,7 +149,7 @@ struct LibraryView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 620, minHeight: 440)
+        .frame(minWidth: 640, idealWidth: 700, minHeight: 460, idealHeight: 540)
     }
 
     // MARK: History Tab
@@ -102,19 +168,19 @@ struct LibraryView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                 TextField("Search recent dictations…", text: $historySearch)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                 Spacer()
                 if let banner = historyBanner {
                     Text(banner)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.vertical, 10)
 
             Divider()
@@ -122,23 +188,23 @@ struct LibraryView: View {
             if filteredHistory.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 26))
+                        .font(.system(size: 28))
                         .foregroundStyle(.tertiary)
                     Text(store.recentClips.isEmpty ? "No dictations recorded yet" : "No matching dictations")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("Hold \(store.hotkey.shortLabel) to dictate. You can copy or teach corrections on any recent clip here.")
+                        .font(.system(size: 13.5, weight: .medium))
+                    Text("Hold \(store.hotkey.shortLabel) to dictate. You can copy or fix & teach any recent clip here.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         ForEach(filteredHistory) { clip in
                             historyCard(clip)
                         }
                     }
-                    .padding(14)
+                    .padding(16)
                 }
             }
         }
@@ -146,13 +212,67 @@ struct LibraryView: View {
 
     private func historyCard(_ clip: RecentClipItem) -> some View {
         let isEditing = editingClipId == clip.clipId
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("#\(clip.clipId)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(String(format: "%.1fs · %dms", clip.durationS, clip.totalMs))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                if clip.repaired {
+                    Label("repaired", systemImage: "sparkles")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                if !clip.corrected.isEmpty {
+                    Text("taught")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                }
+                if !clip.project.isEmpty {
+                    Text(clip.project)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                }
+                Spacer()
+                if !isEditing {
+                    Button {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(clip.displayText, forType: .string)
+                        copiedClipId = clip.clipId
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            if copiedClipId == clip.clipId { copiedClipId = nil }
+                        }
+                    } label: {
+                        Label(copiedClipId == clip.clipId ? "Copied" : "Copy",
+                              systemImage: copiedClipId == clip.clipId ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        editingClipId = clip.clipId
+                        editDraft = clip.displayText
+                    } label: {
+                        Label("Fix & Teach", systemImage: "pencil")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
             if isEditing {
-                TextField("Corrected transcript", text: $editDraft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
-                    .lineLimit(2...5)
-                    .onSubmit { submitHistoryCorrection(clip) }
+                MultiLineEditor(text: $editDraft, minHeight: 68)
 
                 HStack(spacing: 8) {
                     Spacer()
@@ -172,80 +292,25 @@ struct LibraryView: View {
                 }
             } else {
                 Text(clip.displayText)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if clip.repaired && clip.rawText != clip.finalText {
-                    Text("Raw: \(clip.rawText)")
-                        .font(.system(size: 11))
+                    Text("Raw STT: \(clip.rawText)")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                HStack(spacing: 8) {
-                    Text("#\(clip.clipId)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                    Text(String(format: "%.1fs · %dms", clip.durationS, clip.totalMs))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if clip.repaired {
-                        Label("repaired", systemImage: "sparkles")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    if !clip.corrected.isEmpty {
-                        Text("taught")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.12), in: Capsule())
-                    }
-                    if !clip.project.isEmpty {
-                        Text(clip.project)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.1), in: Capsule())
-                    }
-                    Spacer()
-                    Button {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(clip.displayText, forType: .string)
-                        copiedClipId = clip.clipId
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            if copiedClipId == clip.clipId { copiedClipId = nil }
-                        }
-                    } label: {
-                        Label(copiedClipId == clip.clipId ? "Copied" : "Copy",
-                              systemImage: copiedClipId == clip.clipId ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Button {
-                        editingClipId = clip.clipId
-                        editDraft = clip.displayText
-                    } label: {
-                        Label("Fix & Teach", systemImage: "pencil")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .padding(11)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+        .padding(14)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
         )
     }
 
@@ -281,7 +346,6 @@ struct LibraryView: View {
 
     private var dictionaryPane: some View {
         VStack(spacing: 0) {
-            // Inline add bar
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     TextField("Heard (e.g. ctu)", text: $newHeard)
@@ -292,9 +356,8 @@ struct LibraryView: View {
                     TextField("Should be (e.g. CPU)", text: $newReplacement)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { addRule() }
-                    Button("Add") { addRule() }
+                    Button("Add Rule") { addRule() }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
                         .disabled(newHeard.trimmingCharacters(in: .whitespaces).isEmpty
                                   || newReplacement.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -304,33 +367,33 @@ struct LibraryView: View {
                         .foregroundStyle(.red)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                 TextField("Filter rules…", text: $searchText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                 Spacer()
                 Text(store.dictPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.bottom, 8)
 
             Divider()
 
             List {
                 ForEach(filteredRules) { rule in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Text(rule.heard)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(rule.builtin ? .secondary : .primary)
-                            .frame(minWidth: 140, alignment: .leading)
+                            .frame(minWidth: 160, alignment: .leading)
                         Image(systemName: "arrow.right")
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
@@ -342,7 +405,7 @@ struct LibraryView: View {
                             Text("built-in")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(Color.secondary.opacity(0.12), in: Capsule())
                         } else {
@@ -352,14 +415,14 @@ struct LibraryView: View {
                                 }
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
                             .help("Remove rule")
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 3)
                 }
             }
             .listStyle(.inset)
@@ -386,12 +449,12 @@ struct LibraryView: View {
     private var memoryPane: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Corrections learned automatically from your edits and reviews. Used as context hints for live repair.")
-                    .font(.system(size: 11.5))
+                Text("Corrections learned automatically from your edits and reviews. Fed dynamically into live repair.")
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.vertical, 10)
 
             Divider()
@@ -399,15 +462,15 @@ struct LibraryView: View {
             if store.memoryEntries.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "brain")
-                        .font(.system(size: 26))
+                        .font(.system(size: 28))
                         .foregroundStyle(.tertiary)
                     Text("No learned corrections yet")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("Edit a recent dictation from the menu bar popover, or edit pasted text in Temple — abra learns automatically.")
+                        .font(.system(size: 13.5, weight: .medium))
+                    Text("Use Fix & Teach in History or edit pasted prompts in Temple — abra learns automatically.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
+                        .frame(maxWidth: 360)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -432,7 +495,7 @@ struct LibraryView: View {
                                     .background(Color.secondary.opacity(0.1), in: Capsule())
                             }
                             Text("×\(entry.count)")
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.secondary)
                             Button {
                                 libraryError = nil
@@ -441,13 +504,13 @@ struct LibraryView: View {
                                 }
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
                             .help("Forget this correction")
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                     }
                 }
                 .listStyle(.inset)
@@ -461,11 +524,11 @@ struct LibraryView: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Clips where the Shadow Teacher heard something different. Approving teaches memory.db and adds verified data for LoRA.")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.vertical, 10)
 
             Divider()
@@ -473,10 +536,10 @@ struct LibraryView: View {
             if store.reviewItems.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "checkmark.seal")
-                        .font(.system(size: 26))
+                        .font(.system(size: 28))
                         .foregroundStyle(.green.opacity(0.8))
                     Text("Review queue is clear")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                     Text("Run `make teacher` (or `abra-teacher`) anytime to audit recent unreviewed clips.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -484,73 +547,77 @@ struct LibraryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         ForEach(store.reviewItems) { item in
                             reviewCard(item)
                         }
                     }
-                    .padding(14)
+                    .padding(16)
                 }
             }
         }
     }
 
     private func reviewCard(_ item: ReviewItem) -> some View {
+        let isEditing = editingReviewIds.contains(item.clipId)
+        let isBusy = busyReviewIds.contains(item.clipId)
         let draftBinding = Binding<String>(
             get: { reviewEdits[item.clipId] ?? item.teacherText },
             set: { reviewEdits[item.clipId] = $0 }
         )
-        let isBusy = busyReviewIds.contains(item.clipId)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 10) {
+            // Card header
+            HStack(spacing: 8) {
                 Text("Clip #\(item.clipId)")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                 Text(String(format: "%.1fs", item.durationS))
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                 if !item.project.isEmpty {
                     Text(item.project)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
+                        .padding(.vertical, 1.5)
                         .background(Color.secondary.opacity(0.1), in: Capsule())
                 }
                 Spacer()
                 if !item.teacherModel.isEmpty {
                     Text(item.teacherModel)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 6) {
-                    Text("Pasted:")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 56, alignment: .trailing)
-                    Text(item.finalText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                HStack(alignment: .top, spacing: 6) {
-                    Text("Diff:")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 56, alignment: .trailing)
-                    Text(item.diff)
-                        .font(.system(size: 12, weight: .medium))
-                }
+            // Color-coded inline diff (scans in half a second)
+            styledDiffText(item.diff)
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+
+            if isEditing {
+                MultiLineEditor(text: draftBinding, minHeight: 72)
             }
 
-            TextField("Approved transcript", text: draftBinding, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
-                .lineLimit(1...3)
-
+            // Action bar
             HStack(spacing: 8) {
+                Button(isEditing ? "Cancel Edit" : "Edit…") {
+                    if isEditing {
+                        editingReviewIds.remove(item.clipId)
+                        reviewEdits.removeValue(forKey: item.clipId)
+                    } else {
+                        reviewEdits[item.clipId] = item.teacherText
+                        editingReviewIds.insert(item.clipId)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(isBusy)
+
                 Spacer()
+
                 Button("Reject") {
                     decide(item, decision: "reject", custom: nil)
                 }
@@ -558,20 +625,22 @@ struct LibraryView: View {
                 .buttonStyle(.bordered)
                 .disabled(isBusy)
 
-                let edited = (reviewEdits[item.clipId] ?? item.teacherText).trimmingCharacters(in: .whitespacesAndNewlines)
-                let isCustom = !edited.isEmpty && edited != item.teacherText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let edited = (reviewEdits[item.clipId] ?? item.teacherText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let isCustom = isEditing && !edited.isEmpty
+                    && edited != item.teacherText.trimmingCharacters(in: .whitespacesAndNewlines)
                 Button(isCustom ? "Save Edit" : "Approve") {
                     decide(item, decision: isCustom ? "edit" : "approve", custom: isCustom ? edited : nil)
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
-                .disabled(isBusy || edited.isEmpty)
+                .disabled(isBusy || (isEditing && edited.isEmpty))
             }
         }
-        .padding(12)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+        .padding(14)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 11)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
         )
     }
@@ -585,6 +654,7 @@ struct LibraryView: View {
             if let err {
                 libraryError = err
             } else {
+                editingReviewIds.remove(item.clipId)
                 reviewEdits.removeValue(forKey: item.clipId)
             }
         }
@@ -592,30 +662,41 @@ struct LibraryView: View {
 }
 
 @MainActor
-final class LibraryWindowController {
+final class LibraryWindowController: NSObject, NSWindowDelegate {
     private let store: AbraStore
     private var window: NSWindow?
+    var onVisibilityChanged: (() -> Void)?
 
     init(store: AbraStore) {
         self.store = store
     }
 
+    var isVisible: Bool { window?.isVisible == true }
+
     func show(tab: LibraryTab) {
         store.selectedLibraryTab = tab
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 640, height: 460),
+                contentRect: NSRect(x: 0, y: 0, width: 700, height: 540),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             w.title = "abra Library"
+            w.minSize = NSSize(width: 640, height: 460)
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             w.contentView = NSHostingView(rootView: LibraryView(store: store))
             window = w
         }
-        NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        onVisibilityChanged?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onVisibilityChanged?()
+        }
     }
 }
