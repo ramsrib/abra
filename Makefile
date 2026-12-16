@@ -21,7 +21,7 @@ print: # dictation without pasting — transcripts print to terminal only
 engine: # engine alone on the stdio JSON protocol (for shell development)
 	uv run abra-engine
 
-dev: # relaunch Abra.app using this checkout's engine and wait until warm
+dev: app # build, sign, install /Applications/Abra.app and relaunch on this checkout's engine
 	@./scripts/dev.sh
 
 dev-status: # one-shot telemetry snapshot (engine, config, recent clips, errors)
@@ -45,12 +45,12 @@ teacher: # run async shadow teacher on recent unreviewed clips
 finetune: # train & evaluate personal MLX LoRA adapter on verified clips (dry-run: ARGS=--dry-run)
 	uv run abra-finetune --clips-dir clips $(ARGS)
 
-mac: # build + run the native Swift shell from the terminal (dev loop)
-	cd shells/mac && swift run
+mac: dev # alias for `make dev` (always uses single signed /Applications/Abra.app)
 
 app: # bundle Abra.app, sign with Developer ID, install to /Applications
 	@./scripts/check-install.sh "$(SIGN_ID)"
 	cd shells/mac && swift build -c release
+	@pkill -x AbraShell 2>/dev/null || true
 	rm -rf /Applications/Abra.app
 	mkdir -p /Applications/Abra.app/Contents/MacOS
 	cp shells/mac/.build/release/AbraShell /Applications/Abra.app/Contents/MacOS/AbraShell

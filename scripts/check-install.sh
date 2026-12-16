@@ -30,8 +30,8 @@ refuse() {
     if brew list --cask abra >/dev/null 2>&1; then
         echo "   It is the Homebrew release (abra $(brew list --cask --versions abra | awk '{print $2}'))." >&2
     fi
-    echo "   Use 'make mac' to run a dev build from the terminal, release from a Mac with" >&2
-    echo "   the Developer ID, or override with ALLOW_RESIGN=1 make app." >&2
+    echo "   Sign with the matching Developer ID (never launch an ad-hoc preview bundle under" >&2
+    echo "   the same bundle ID, which trips macOS TCC), or override with ALLOW_RESIGN=1 make app." >&2
     exit 1
 }
 

@@ -107,8 +107,10 @@ The third notebook, complementing the other two:
 - **`make app` guards the installed app**: it refuses to replace
   `/Applications/Abra.app` with a build signed by another team or ad-hoc
   (no Developer ID on that Mac), since macOS would re-ask for mic,
-  Accessibility and Input Monitoring. Dev builds: `make mac`.
-  Override: `ALLOW_RESIGN=1 make app`.
+  Accessibility and Input Monitoring. Always use the single signed
+  `/Applications/Abra.app` install via `make dev` (builds, signs, and
+  relaunches on this checkout's engine) — never launch an ad-hoc preview
+  bundle under the same bundle ID. Override: `ALLOW_RESIGN=1 make app`.
 - **After any upgrade/release, quit and relaunch the app** — see zombie
   instance above.
 - **Shell log**: `~/Library/Logs/abra-shell.log` — engine lifecycle, engine
@@ -121,7 +123,7 @@ The third notebook, complementing the other two:
 - **The cask pins the engine to the release tag** — breaking `main` never
   affects users; things reach brew users only via `make release`.
 - **Dev live loop (no install/re-sign needed):**
-  - `make dev` — relaunches `/Applications/Abra.app` pointed at this checkout (`ABRA_ENGINE_DIR=$PWD`), waits for warmup, and prints status.
+  - `make dev` — builds, Developer-ID signs, installs `/Applications/Abra.app`, relaunches it pointed at this checkout (`ABRA_ENGINE_DIR=$PWD`), waits for warmup, and prints status.
   - `make dev-status` / `make dev-watch` — one-shot or live-streaming telemetry (engine RSS, latency, raw → final diffs, Signal A status transitions).
   - `make prod` — switches `/Applications/Abra.app` back to `~/.abra/engine`.
   - `make test` — offline unit + regression suite (<0.1s, no MLX weights needed).
