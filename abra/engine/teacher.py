@@ -24,9 +24,11 @@ import http.client
 import json
 import math
 import re
+import socket
 import ssl
 import sys
 import threading
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -119,6 +121,10 @@ def texts_substantively_agree(pasted: str, teacher: str) -> bool:
     if not a or not b:
         return False
     return a == b
+
+
+class TeacherConfigError(ValueError):
+    """Secret-free user-facing configuration error for `abra-teacher`."""
 
 
 @runtime_checkable
@@ -282,9 +288,9 @@ class GeminiDecisionGate:
     ):
         clean_model = model.strip()
         if not _MODEL_ID_RE.fullmatch(clean_model):
-            raise ValueError(f"invalid Gemini decision gate model id: {model!r}")
+            raise TeacherConfigError("invalid Gemini decision gate model id")
         if not is_valid_api_key(api_key):
-            raise ValueError("invalid Gemini decision gate API key format")
+            raise TeacherConfigError("invalid Gemini decision gate API key format")
         self._api_key = api_key
         self.model = clean_model
         self._timeout_s = max(5, int(timeout_s))
@@ -433,9 +439,9 @@ class GeminiAudioTeacher:
     def __init__(self, api_key: str, model: str = DEFAULT_TEACHER_MODEL, timeout_s: int = 60):
         clean_model = model.strip()
         if not _MODEL_ID_RE.fullmatch(clean_model):
-            raise ValueError(f"invalid Gemini teacher model id: {model!r}")
+            raise TeacherConfigError("invalid Gemini teacher model id")
         if not is_valid_api_key(api_key):
-            raise ValueError("invalid Gemini teacher API key format")
+            raise TeacherConfigError("invalid Gemini teacher API key format")
         self._api_key = api_key
         self.model = clean_model
         self._timeout_s = timeout_s
@@ -526,6 +532,23 @@ class TeacherRunItem:
         if d["substantive_prob"] is None:
             d.pop("substantive_prob")
         return d
+
+
+_TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _is_transient_teacher_error(exc: Exception) -> bool:
+    """True only for recoverable transport/timeout/rate-limit/5xx errors."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _TRANSIENT_HTTP_CODES
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLError):
+            return isinstance(reason, TimeoutError)
+        return isinstance(reason, (TimeoutError, ConnectionError, socket.gaierror, OSError))
+    if isinstance(exc, ssl.SSLError):
+        return isinstance(exc, TimeoutError)
+    return isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException))
 
 
 def _log(msg: str) -> None:
@@ -626,11 +649,15 @@ def run_teacher_batch(
                 wav_path, context_summary=ctx_summary, vocab_terms=vocab_terms
             )
         except Exception as e:
-            _log(f"teacher: clip #{row.id} skipped ({safe_error_summary(e)})")
-            results.append(
-                TeacherRunItem(row.id, "skipped", row.final_text, "", [], clean_prob=clean_prob)
-            )
-            continue
+            if _is_transient_teacher_error(e):
+                _log(f"teacher: clip #{row.id} skipped ({safe_error_summary(e)})")
+                results.append(
+                    TeacherRunItem(row.id, "skipped", row.final_text, "", [], clean_prob=clean_prob)
+                )
+                continue
+            raise RuntimeError(
+                f"teacher failed on clip #{row.id} ({safe_error_summary(e)})"
+            ) from None
         if not teacher_text:
             results.append(
                 TeacherRunItem(row.id, "skipped", row.final_text, "", [], clean_prob=clean_prob)
@@ -728,23 +755,23 @@ def create_decision_gate(config: LearningConfig) -> DecisionGate | None:
         return GeminiDecisionGate(
             api_key, model=gate_model, timeout_s=min(30, max(5, config.teacher_timeout_s))
         )
-    except ValueError as e:
-        _log(f"teacher gate: disabled invalid configuration ({e})")
+    except TeacherConfigError as e:
+        _log(f"teacher gate: disabled ({e})")
         return None
 
 
 def create_teacher(config: LearningConfig) -> TeacherBackend:
     api_key = resolve_api_key(config.teacher_provider, config.teacher_api_key)
     if not api_key:
-        raise ValueError(
-            f"no API key found for teacher provider={config.teacher_provider!r} "
+        raise TeacherConfigError(
+            "no API key found for teacher "
             "(set GEMINI_API_KEY / ABRA_GEMINI_API_KEY or learning.teacher_api_key in ~/.abra/config.toml)"
         )
     if config.teacher_provider == "gemini":
         return GeminiAudioTeacher(
             api_key, model=config.teacher_model, timeout_s=config.teacher_timeout_s
         )
-    raise ValueError(f"unsupported teacher provider: {config.teacher_provider!r}")
+    raise TeacherConfigError("unsupported teacher provider (expected 'gemini')")
 
 
 def _resolve_clips_dir(explicit: Path | None) -> Path:
@@ -799,21 +826,28 @@ def main() -> None:
             )
         return
 
-    teacher = create_teacher(lcfg)
-    gate = create_decision_gate(lcfg)
     try:
-        items = run_teacher_batch(
-            store,
-            teacher,
-            gate=gate,
-            limit=args.limit,
-            include_pending=not args.unedited_only,
-            vocab_terms=vocab,
-        )
-    finally:
-        close_fn = getattr(gate, "close", None)
-        if callable(close_fn):
-            close_fn()
+        teacher = create_teacher(lcfg)
+        gate = create_decision_gate(lcfg)
+        try:
+            items = run_teacher_batch(
+                store,
+                teacher,
+                gate=gate,
+                limit=args.limit,
+                include_pending=not args.unedited_only,
+                vocab_terms=vocab,
+            )
+        finally:
+            close_fn = getattr(gate, "close", None)
+            if callable(close_fn):
+                close_fn()
+    except TeacherConfigError as e:
+        _log(f"abra-teacher: {e}")
+        sys.exit(1)
+    except Exception as e:
+        _log(f"abra-teacher: {safe_error_summary(e)}")
+        sys.exit(1)
 
     agreed = sum(1 for i in items if i.status == "teacher_agreed")
     flagged = sum(1 for i in items if i.status == "flagged")

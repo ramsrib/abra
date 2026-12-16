@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import threading
+import urllib.error
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
 
@@ -53,6 +54,8 @@ def safe_error_summary(exc: Exception) -> str:
     name = type(exc).__name__
     if isinstance(exc, TimeoutError):
         return "TimeoutError"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"{name} (HTTP {exc.code})"
     if isinstance(exc, OSError):
         return f"{name} (errno={exc.errno})" if exc.errno else name
     m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))

@@ -127,7 +127,7 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
 | Run 1 | `rank=16, alpha=32, enc=4, lr=1e-4, 3 ep` | 2,658,304 | 56.5 s | `12.82%` (25 edits) | **REJECT** (overfit; loss `0.65 → 0.19`) |
 | Run 2 | `rank=4, alpha=32, enc=2, lr=3e-5, 2 ep` | 582,656 | 37.5 s | **`6.67%` (13 edits, −35% relative)** | **PASS → promoted** |
 
-- **Takeaway:** On small early personal datasets (50–200 clips), `rank=16` across 4 encoder layers overfits quickly and the held-out WER promotion gate catches it. Lower capacity (`rank=4`, top 2 encoder layers, `lr=3e-5`, 2 epochs) reduced held-out WER by **35% relative** in **37.5 s** on Apple Silicon. Updated `abra-finetune` defaults accordingly.
+- **Takeaway:** On this 84-clip corpus (69 train / 15 held-out val), comparing the two full configurations shows the higher-capacity Run 1 setup overfit and was caught by the held-out WER promotion gate, while the more regularized Run 2 configuration (`rank=4`, top 2 encoder layers, `lr=3e-5`, 2 epochs) reduced held-out WER by **35% relative** in **37.5 s** on Apple Silicon. Individual factors (rank, layer count, LR, epochs) were not ablated separately; `abra-finetune` defaults were updated to Run 2 as a safer starting point, still protected by the held-out WER gate on every corpus.
 
 ## Phase 4 — become a real app
 

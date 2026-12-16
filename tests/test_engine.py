@@ -1905,11 +1905,13 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             run_teacher_batch,
         )
 
-        # Validation + opt-out factory tests
-        with self.assertRaises(ValueError):
-            GeminiDecisionGate("AIza_ok", model="gemini bad model")
-        with self.assertRaises(ValueError):
+        # Validation + opt-out factory tests (error messages must NEVER echo raw model/key values)
+        with self.assertRaises(ValueError) as ctx_gm:
+            GeminiDecisionGate("AIza_ok", model="secret_model_tok bad")
+        self.assertNotIn("secret_model_tok", str(ctx_gm.exception))
+        with self.assertRaises(ValueError) as ctx_gk:
             GeminiDecisionGate("AIza_bad\nX-Inject: 1", model="gemini-decision-2")
+        self.assertNotIn("AIza_bad", str(ctx_gk.exception))
         self.assertIsNone(create_decision_gate(LearningConfig(teacher_gate_enabled=False, teacher_api_key="AIza_ok")))
         self.assertIsNone(create_decision_gate(LearningConfig(teacher_provider="other", teacher_api_key="AIza_ok")))
         gate_inst = create_decision_gate(LearningConfig(teacher_api_key="AIza_ok"))
@@ -2133,7 +2135,9 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual({it.clip_id: it.status for it in retry_items}[c_gate_err_agree], "teacher_agreed")
             self.assertEqual(store.get_clip(c_gate_err_agree).status, "teacher_agreed")
 
-            # A Stage-2 timeout on one clip skips that clip without aborting the rest of the batch
+            # A transient Stage-2 error (TimeoutError / HTTP 503) skips that clip without aborting the batch,
+            # while permanent API errors (HTTP 401/404) abort with a sanitized RuntimeError.
+            import urllib.error
             c_t1, _ = store.save_clip(
                 audio, raw_text="clip timeout one", final_text="clip timeout one",
                 started=1040.0, ended=1042.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
@@ -2157,6 +2161,34 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual(flaky_by_id[c_t2], "skipped")
             self.assertEqual(flaky_by_id[c_t1], "flagged")
             self.assertEqual(store.get_clip(c_t2).status, "pending")
+
+            class PermanentErrorTeacher:
+                model = "gemini-4-neon"
+
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    raise urllib.error.HTTPError(
+                        "https://generativelanguage.googleapis.com/v1beta/models/bad?key=AIza_perm_secret",
+                        401,
+                        "Unauthorized",
+                        {},
+                        None,
+                    )
+
+            with self.assertRaises(RuntimeError) as ctx_perm:
+                run_teacher_batch(store, PermanentErrorTeacher(), gate=None, limit=10)
+            self.assertNotIn("AIza_perm_secret", str(ctx_perm.exception))
+            self.assertIn("HTTP 401", str(ctx_perm.exception))
+
+            import ssl as _ssl
+
+            class CertErrorTeacher:
+                model = "gemini-4-neon"
+
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    raise urllib.error.URLError(_ssl.SSLCertVerificationError("certificate verify failed"))
+
+            with self.assertRaises(RuntimeError):
+                run_teacher_batch(store, CertErrorTeacher(), gate=None, limit=10)
 
             # Both write orders between noise and human edit: human edit ALWAYS wins!
             self.assertTrue(store.mark_user_edit(c_noise, "actually I spoke"))
