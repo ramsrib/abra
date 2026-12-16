@@ -69,7 +69,7 @@ enum SnapshotMode {
             renderUnifiedWindow(
                 store: store,
                 draft: draft,
-                size: NSSize(width: 960, height: 660),
+                size: NSSize(width: 1080, height: 720),
                 to: outDir.appendingPathComponent(name),
                 appearance: app
             )
@@ -82,14 +82,14 @@ enum SnapshotMode {
         renderUnifiedWindow(
             store: store,
             draft: dirtyDraft,
-            size: NSSize(width: 960, height: 660),
+            size: NSSize(width: 1080, height: 720),
             to: outDir.appendingPathComponent("window-learning-dirty-light.png"),
             appearance: .aqua
         )
         renderUnifiedWindow(
             store: store,
             draft: dirtyDraft,
-            size: NSSize(width: 960, height: 660),
+            size: NSSize(width: 1080, height: 720),
             to: outDir.appendingPathComponent("window-learning-dirty-dark.png"),
             appearance: .darkAqua
         )
@@ -258,44 +258,17 @@ enum SnapshotMode {
         return s
     }
 
-    private final class SnapshotToolbarDelegate: NSObject, NSToolbarDelegate {
-        private static let refreshId = NSToolbarItem.Identifier("snap.refresh")
-        var showRefresh: Bool = true
-        var store: AbraStore?
-        func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            showRefresh
-                ? [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
-                : [.sidebarTrackingSeparator, .flexibleSpace]
-        }
-        func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
-        }
-        func toolbar(
-            _ toolbar: NSToolbar,
-            itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-            willBeInsertedIntoToolbar flag: Bool
-        ) -> NSToolbarItem? {
-            guard itemIdentifier == Self.refreshId, let store else { return nil }
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let host = NSHostingView(rootView: AbraRefreshToolbarButton(store: store) {})
-            host.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
-            item.view = host
-            return item
-        }
+    private final class SnapshotSplitView: NSSplitView {
+        override var dividerColor: NSColor { NSColor(AbraTheme.hairline) }
+        override var dividerThickness: CGFloat { 1 }
     }
 
-    private static func subtitle(for store: AbraStore) -> String {
-        switch store.selectedPane {
-        case .review:
-            return "\(store.reviewTotal) to review · \(store.reviewedThisSession) done"
-        case .history:
-            return "\(store.recentTotal) clips"
-        case .dictionary:
-            return "\(store.dictRules.count) rules"
-        case .memory:
-            return "\(store.memoryEntries.count) learned"
-        default:
-            return ""
+    private final class SnapshotToolbarDelegate: NSObject, NSToolbarDelegate {
+        func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+            [.flexibleSpace]
+        }
+        func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+            [.flexibleSpace]
         }
     }
 
@@ -307,19 +280,22 @@ enum SnapshotMode {
         appearance: NSAppearance.Name
     ) {
         let split = NSSplitViewController()
+        let customSplit = SnapshotSplitView()
+        customSplit.isVertical = true
+        customSplit.dividerStyle = .thin
+        split.splitView = customSplit
+
         let sideVC = NSHostingController(rootView: SidebarView(store: store, draft: draft).tint(AbraTheme.ink))
         sideVC.sizingOptions = []
-        let side = NSSplitViewItem(sidebarWithViewController: sideVC)
-        side.minimumThickness = 212
-        side.maximumThickness = 212
-        side.allowsFullHeightLayout = true
-        side.titlebarSeparatorStyle = .none
+        let side = NSSplitViewItem(viewController: sideVC)
+        side.minimumThickness = 220
+        side.maximumThickness = 220
+        side.canCollapse = false
 
         let detailVC = NSHostingController(rootView: DetailRootView(store: store, draft: draft))
         detailVC.sizingOptions = []
         let detail = NSSplitViewItem(viewController: detailVC)
-        detail.minimumThickness = 600
-        detail.titlebarSeparatorStyle = .automatic
+        detail.minimumThickness = 640
 
         split.addSplitViewItem(side)
         split.addSplitViewItem(detail)
@@ -331,26 +307,28 @@ enum SnapshotMode {
             defer: false
         )
         win.appearance = NSAppearance(named: appearance)
-        win.contentViewController = split
-        win.setContentSize(size)
         win.titlebarAppearsTransparent = true
-        win.titleVisibility = .visible
+        win.titleVisibility = .hidden
         win.toolbarStyle = .unified
-        win.title = store.selectedPane.isSettings ? "" : store.selectedPane.title
-        win.subtitle = subtitle(for: store)
+        win.titlebarSeparatorStyle = .automatic
+        win.title = "abra — \(store.selectedPane.title)"
 
         let tbDel = SnapshotToolbarDelegate()
-        tbDel.showRefresh = !store.selectedPane.isSettings
-        tbDel.store = store
         let tb = NSToolbar(identifier: "snapshot.\(store.selectedPane.rawValue)")
         tb.delegate = tbDel
         tb.displayMode = .iconOnly
         win.toolbar = tb
-        split.splitView.setPosition(212, ofDividerAt: 0)
+        win.contentViewController = split
+        win.setFrame(NSRect(origin: .zero, size: size), display: false)
         win.layoutIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         win.layoutIfNeeded()
         win.displayIfNeeded()
+        if let closeBtn = win.standardWindowButton(.closeButton),
+           url.lastPathComponent == "window-review-light.png" {
+            let f = closeBtn.convert(closeBtn.bounds, to: nil)
+            print("snapshot geometry: closeBtn=\(f), contentLayoutRect=\(win.contentLayoutRect), frame=\(win.frame)")
+        }
 
         guard let content = win.contentView?.superview ?? win.contentView else { return }
         content.layoutSubtreeIfNeeded()

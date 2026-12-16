@@ -288,11 +288,6 @@ struct GeneralSettingsPane: View {
 
     var body: some View {
         SettingsScrollShell(draft: draft) {
-            AbraPageHeader(
-                title: "General",
-                subtitle: "Push-to-talk hotkey, recording feedback, and system behavior."
-            )
-
             AbraSection(label: "Dictation") {
                 AbraSettingsRow(
                     icon: "command",
@@ -389,11 +384,6 @@ struct SpeechSettingsPane: View {
 
     var body: some View {
         SettingsScrollShell(draft: draft) {
-            AbraPageHeader(
-                title: "Models",
-                subtitle: "Local speech recognition on Apple Silicon and optional AI transcript cleanup."
-            )
-
             AbraSection(
                 label: "On-device transcription",
                 footer: "Audio is transcribed locally on Apple Silicon and never leaves your Mac for speech recognition."
@@ -405,13 +395,14 @@ struct SpeechSettingsPane: View {
                         ? "Best accuracy, ~2.5 GB memory. Supports voice adaptation."
                         : "Lighter footprint (~1.2 GB memory) for older or busy Macs."
                 ) {
-                    Picker("Speech model", selection: $draft.sttBackend) {
-                        Text("Cohere Transcribe 2.0").tag("cohere")
-                        Text("Parakeet TDT v3").tag("parakeet")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 210)
+                    AbraMenuPicker(
+                        title: "Speech model",
+                        options: ["cohere", "parakeet"],
+                        selection: $draft.sttBackend,
+                        label: { $0 == "cohere" ? "Cohere Transcribe 2.0" : "Parakeet TDT v3" },
+                        fillWidth: true
+                    )
+                    .frame(width: 224)
                 }
 
                 AbraSettingsRow(
@@ -445,14 +436,13 @@ struct SpeechSettingsPane: View {
 
                 if draft.repairEnabled {
                     AbraSettingsRow(icon: "server.rack", title: "Provider") {
-                        Picker("Provider", selection: $draft.repairProvider) {
-                            Text("Groq").tag("groq")
-                            Text("Gemini").tag("gemini")
-                            Text("Anthropic").tag("anthropic")
-                            Text("OpenAI-compatible / Ollama").tag("openai_compat")
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
+                        AbraMenuPicker(
+                            title: "Provider",
+                            options: ["groq", "gemini", "anthropic", "openai_compat"],
+                            selection: $draft.repairProvider,
+                            label: { providerPickerLabel($0) },
+                            fillWidth: true
+                        )
                         .frame(width: 224)
                         .onChange(of: draft.repairProvider) { _, newVal in
                             draft.applyProviderDefaults(newProvider: newVal)
@@ -460,20 +450,30 @@ struct SpeechSettingsPane: View {
                     }
 
                     AbraSettingsRow(icon: "cpu", title: "Model") {
-                        TextField("", text: $draft.repairModel, prompt: Text("qwen/qwen3.8-27b"))
+                        TextField("", text: $draft.repairModel, prompt: Text("qwen/qwen3.8-27b").foregroundStyle(AbraTheme.ink3))
                             .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(.plain)
                             .font(.system(size: 12.5, design: .monospaced))
-                            .frame(width: 224)
+                            .foregroundStyle(AbraTheme.ink)
+                            .padding(.horizontal, 10)
+                            .frame(width: 224, height: 28)
+                            .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                            .accessibilityLabel("Model")
                     }
 
                     if draft.repairProvider == "openai_compat" {
                         AbraSettingsRow(icon: "link", title: "Base URL") {
-                            TextField("", text: $draft.repairBaseUrl, prompt: Text("http://127.0.0.1:11434/v1"))
+                            TextField("", text: $draft.repairBaseUrl, prompt: Text("http://127.0.0.1:11434/v1").foregroundStyle(AbraTheme.ink3))
                                 .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, design: .monospaced))
-                                .frame(width: 224)
+                                .foregroundStyle(AbraTheme.ink)
+                                .padding(.horizontal, 10)
+                                .frame(width: 224, height: 28)
+                                .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                                .accessibilityLabel("Base URL")
                                 .onChange(of: draft.repairBaseUrl) {
                                     draft.repairApiKeyInput = ""
                                 }
@@ -487,14 +487,13 @@ struct SpeechSettingsPane: View {
                         title: "Backup provider",
                         showDivider: !draft.fallbackProvider.isEmpty
                     ) {
-                        Picker("Backup provider", selection: $draft.fallbackProvider) {
-                            Text("None").tag("")
-                            Text("Gemini").tag("gemini")
-                            Text("Groq").tag("groq")
-                            Text("Anthropic").tag("anthropic")
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
+                        AbraMenuPicker(
+                            title: "Backup provider",
+                            options: ["", "gemini", "groq", "anthropic"],
+                            selection: $draft.fallbackProvider,
+                            label: { fallbackPickerLabel($0) },
+                            fillWidth: true
+                        )
                         .frame(width: 224)
                         .onChange(of: draft.fallbackProvider) { _, newVal in
                             draft.applyFallbackDefaults(newProvider: newVal)
@@ -503,11 +502,16 @@ struct SpeechSettingsPane: View {
 
                     if !draft.fallbackProvider.isEmpty {
                         AbraSettingsRow(icon: "cpu", title: "Backup model", showDivider: false) {
-                            TextField("", text: $draft.fallbackModel, prompt: Text("gemini-3.5-flash-lite"))
+                            TextField("", text: $draft.fallbackModel, prompt: Text("gemini-3.5-flash-lite").foregroundStyle(AbraTheme.ink3))
                                 .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, design: .monospaced))
-                                .frame(width: 224)
+                                .foregroundStyle(AbraTheme.ink)
+                                .padding(.horizontal, 10)
+                                .frame(width: 224, height: 28)
+                                .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                                .accessibilityLabel("Backup model")
                         }
                     }
                 }
@@ -534,6 +538,26 @@ struct SpeechSettingsPane: View {
             line += " \(displayProviderName(draft.fallbackProvider)) is used if unavailable."
         }
         return line
+    }
+
+    private func providerPickerLabel(_ raw: String) -> String {
+        switch raw {
+        case "groq": return "Groq"
+        case "gemini": return "Gemini"
+        case "anthropic": return "Anthropic"
+        case "openai_compat": return "OpenAI-compatible / Ollama"
+        default: return raw.capitalized
+        }
+    }
+
+    private func fallbackPickerLabel(_ raw: String) -> String {
+        switch raw {
+        case "": return "None"
+        case "gemini": return "Gemini"
+        case "groq": return "Groq"
+        case "anthropic": return "Anthropic"
+        default: return raw.capitalized
+        }
     }
 
     private func displayProviderName(_ raw: String) -> String {
@@ -575,10 +599,16 @@ struct SpeechSettingsPane: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    SecureField("", text: $draft.repairApiKeyInput, prompt: Text("Paste API key"))
+                    SecureField("", text: $draft.repairApiKeyInput, prompt: Text("Paste API key").foregroundStyle(AbraTheme.ink3))
                         .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 224)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(AbraTheme.ink)
+                        .padding(.horizontal, 10)
+                        .frame(width: 224, height: 28)
+                        .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                        .accessibilityLabel("API key")
                     if savedKeyMatchesDraft {
                         Button("Cancel") {
                             draft.repairApiKeyInput = ""
@@ -612,11 +642,6 @@ struct LearningSettingsPane: View {
 
     var body: some View {
         SettingsScrollShell(draft: draft) {
-            AbraPageHeader(
-                title: "Personalization",
-                subtitle: "Hands-free background review, on-device voice adaptation, and correction memory."
-            )
-
             voiceAdaptationSection
                 .disabled(draft.minimal)
                 .opacity(draft.minimal ? 0.55 : 1)
@@ -754,12 +779,17 @@ struct LearningSettingsPane: View {
                             Text(String(format: "%.1f%% → %.1f%%", bPct, aPct))
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(AbraTheme.invInk)
+                                .foregroundStyle(AbraTheme.ink)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .background(AbraTheme.invFill, in: Capsule())
+                                .background {
+                                    let pill = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    pill
+                                        .fill(AbraTheme.cardRaised)
+                                        .overlay(pill.strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                                }
                             if diff < -0.05 {
-                                Text(String(format: "%.1f pts", diff))
+                                Text(String(format: "\u{2212}%.1f pts", abs(diff)))
                                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(AbraTheme.ink2)
@@ -772,7 +802,11 @@ struct LearningSettingsPane: View {
                 VStack(alignment: .leading, spacing: 6) {
                     AbraSegmentedProgressBar(current: verifiedCount, target: minClipsTarget, segments: 25)
                     HStack {
-                        Text("\(verifiedCount) / \(minClipsTarget) verified clips")
+                        Text(
+                            verifiedCount >= minClipsTarget
+                                ? "\(verifiedCount) verified clips"
+                                : "\(verifiedCount) of \(minClipsTarget) verified clips"
+                        )
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(AbraTheme.ink2)
@@ -848,7 +882,7 @@ struct LearningSettingsPane: View {
                             actionNotice = msg
                         }
                     }
-                    .buttonStyle(AbraGhostButtonStyle(compact: true))
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                     .disabled(lrn.finetuneRunning)
                 }
 
@@ -927,12 +961,14 @@ struct LearningSettingsPane: View {
                 icon: "checkmark.bubble",
                 title: "Review recordings automatically",
                 subtitle: "Sends recent recordings to Gemini every 6 hours while idle and queues real word mismatches in Review.",
-                showDivider: true
+                showDivider: false
             ) {
                 Toggle("Review recordings automatically", isOn: $draft.autoTeacherEnabled)
                     .labelsHidden()
                     .toggleStyle(AbraToggleStyle())
             }
+
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
             HStack(spacing: 10) {
                 if lrn.teacherRunning {
@@ -1004,14 +1040,20 @@ private struct SettingsScrollShell<Content: View>: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                content()
+        GeometryReader { geo in
+            let colWidth = min(640, max(320, geo.size.width - 56))
+            let leading = max(28, floor((geo.size.width - colWidth) / 2))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    content()
+                }
+                .frame(width: colWidth, alignment: .leading)
+                .padding(.leading, leading)
+                .padding(.top, 16)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: 640, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 24)
-            .frame(maxWidth: .infinity)
+            .scrollIndicators(.never)
         }
         .background(AbraTheme.canvas)
         .disabled(draft.phase == .saving)

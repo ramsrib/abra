@@ -30,11 +30,12 @@ enum AbraTheme {
     static let ink3 = dynamic(light: hex(0x636368), dark: hex(0x909096))
 
     // Elevation surfaces
-    static let sidebar = dynamic(light: hex(0xECECE7), dark: hex(0x121215))
+    static let sidebar = dynamic(light: hex(0xECECE9), dark: hex(0x121215))
+    static let sidebarSelection = dynamic(light: hex(0xFFFFFF), dark: hex(0x212126))
     static let canvas = dynamic(light: hex(0xF4F4F1), dark: hex(0x0D0D0F))
-    static let listTrack = dynamic(light: hex(0xEFEFEA), dark: hex(0x111114))
+    static let listTrack = dynamic(light: hex(0xF4F4F1), dark: hex(0x0D0D0F))
     static let card = dynamic(light: hex(0xFFFFFF), dark: hex(0x18181C))
-    static let cardRaised = dynamic(light: hex(0xFAFAF8), dark: hex(0x212126))
+    static let cardRaised = dynamic(light: hex(0xFAFAF8), dark: hex(0x161619))
     static let surfaceInset = dynamic(light: hex(0xE8E8E3), dark: hex(0x151519))
 
     // Hairline borders & interactive fills
@@ -100,7 +101,7 @@ struct AbraPrimaryButtonStyle: ButtonStyle {
                 .foregroundStyle(isEnabled ? AbraTheme.invInk : AbraTheme.ink3)
                 .environment(\.abraOnInverted, isEnabled)
                 .padding(.horizontal, compact ? 11 : 14)
-                .padding(.vertical, compact ? 5 : 7)
+                .frame(height: compact ? 28 : 30)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(
@@ -138,7 +139,7 @@ struct AbraSecondaryButtonStyle: ButtonStyle {
                 .font(.system(size: compact ? 12 : 13, weight: .medium))
                 .foregroundStyle(isEnabled ? AbraTheme.ink : AbraTheme.ink3)
                 .padding(.horizontal, compact ? 10 : 12)
-                .padding(.vertical, compact ? 5 : 7)
+                .frame(height: compact ? 28 : 30)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(hovered && isEnabled ? AbraTheme.cardRaised : AbraTheme.card)
@@ -493,7 +494,7 @@ struct AbraMonochromeSegmentedPicker<Option: Hashable & Identifiable>: View {
     }
 }
 
-// MARK: - Monochrome Search Field (Zero Blue Focus Ring, Fixed 30pt Height)
+// MARK: - Monochrome Search Field (Zero Blue Focus Ring, Fixed 28pt Height)
 
 struct AbraSearchField: View {
     @Binding var text: String
@@ -526,7 +527,7 @@ struct AbraSearchField: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 30)
+        .frame(height: 28)
         .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -542,7 +543,70 @@ struct AbraSearchField: View {
     }
 }
 
-// MARK: - Animated Monochrome Refresh Toolbar Button
+// MARK: - Uniform 28pt Monochrome Menu Picker (Exact Height & Right-Edge Alignment)
+
+private struct AbraMenuButtonStyle: ButtonStyle {
+    var fillWidth: Bool
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 10)
+            .frame(maxWidth: fillWidth ? .infinity : nil, minHeight: 28, maxHeight: 28, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hovered || configuration.isPressed ? AbraTheme.cardRaised : AbraTheme.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onHover { hovered = $0 }
+            .animation(.snappy(duration: 0.14), value: hovered)
+    }
+}
+
+struct AbraMenuPicker<Option: Hashable>: View {
+    let title: String
+    let options: [Option]
+    @Binding var selection: Option
+    let label: (Option) -> String
+    var fillWidth: Bool = false
+
+    var body: some View {
+        Menu {
+            Picker(title, selection: $selection) {
+                ForEach(options, id: \.self) { opt in
+                    Text(label(opt)).tag(opt)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 8) {
+                Text(label(selection))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(AbraTheme.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if fillWidth {
+                    Spacer(minLength: 4)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(AbraTheme.ink3)
+            }
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(AbraMenuButtonStyle(fillWidth: fillWidth))
+        .accessibilityLabel(title)
+        .accessibilityValue(label(selection))
+    }
+}
+
+// MARK: - Animated Monochrome Refresh Toolbar Button (Exact 32x32 Square)
 
 struct AbraRefreshToolbarButton: View {
     @ObservedObject var store: AbraStore
@@ -571,16 +635,16 @@ struct AbraRefreshToolbarButton: View {
                         .transition(.scale(scale: 0.8).combined(with: .opacity))
                 }
             }
-            .frame(width: 28, height: 28)
+            .frame(width: 32, height: 32)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(hovered ? AbraTheme.fillSubtle : Color.clear)
+                Circle()
+                    .fill(hovered ? AbraTheme.fillSubtle : AbraTheme.card.opacity(0.001))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(hovered ? AbraTheme.hairline : Color.clear, lineWidth: 1)
+                Circle()
+                    .strokeBorder(hovered ? AbraTheme.hairlineStrong : AbraTheme.hairline, lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(!store.engineReady)

@@ -6,36 +6,130 @@ import AppKit
 import Combine
 import SwiftUI
 
+private struct DetailTopInsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 52
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct DetailRootView: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
+    @State private var topInset: CGFloat = 52
 
-    var body: some View {
-        Group {
-            switch store.selectedPane {
-            case .history:
-                HistoryPane(store: store)
-            case .review:
-                ReviewPane(store: store)
-            case .dictionary:
-                DictionaryPane(store: store)
-            case .memory:
-                MemoryPane(store: store)
-            case .general:
-                GeneralSettingsPane(store: store, draft: draft)
-            case .speech:
-                SpeechSettingsPane(store: store, draft: draft)
-            case .learning:
-                LearningSettingsPane(store: store, draft: draft)
+    private var detailSubtitle: String {
+        switch store.selectedPane {
+        case .review:
+            let n = max(store.status.flaggedCount, store.reviewTotal)
+            if n == 0 { return "All caught up" }
+            if store.reviewedThisSession > 0 {
+                return "\(n) to review · \(store.reviewedThisSession) done"
+            }
+            return "\(n) to review"
+        case .history:
+            let n = max(store.recentTotal, store.recentClips.count)
+            return n > 0 ? "\(n) clips" : ""
+        case .dictionary:
+            return "\(store.dictRules.count) rules"
+        case .memory:
+            return "\(store.memoryEntries.count) learned"
+        case .general:
+            return "Push-to-talk hotkey, recording feedback, and system behavior"
+        case .speech:
+            return "Local speech recognition and optional AI transcript cleanup"
+        case .learning:
+            return "Background review, on-device voice adaptation, and memory"
+        }
+    }
+
+    private var usesTitlebarStrip: Bool { topInset >= 44 }
+
+    @ViewBuilder
+    private var detailHeaderBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(store.selectedPane.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(AbraTheme.ink)
+                    .lineLimit(1)
+                if !detailSubtitle.isEmpty {
+                    Text(detailSubtitle)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(AbraTheme.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .allowsHitTesting(false)
+
+            Spacer(minLength: 12)
+
+            if !store.selectedPane.isSettings {
+                AbraRefreshToolbarButton(store: store) {
+                    store.onRefreshAll?()
+                }
             }
         }
-        .id(store.selectedPane)
-        .transition(.opacity)
-        .animation(.easeOut(duration: 0.14), value: store.selectedPane)
+        .padding(.horizontal, 16)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !usesTitlebarStrip {
+                detailHeaderBar
+                    .frame(height: 44)
+                    .background(AbraTheme.canvas)
+                Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+            }
+
+            Group {
+                switch store.selectedPane {
+                case .history:
+                    HistoryPane(store: store)
+                case .review:
+                    ReviewPane(store: store)
+                case .dictionary:
+                    DictionaryPane(store: store)
+                case .memory:
+                    MemoryPane(store: store)
+                case .general:
+                    GeneralSettingsPane(store: store, draft: draft)
+                case .speech:
+                    SpeechSettingsPane(store: store, draft: draft)
+                case .learning:
+                    LearningSettingsPane(store: store, draft: draft)
+                }
+            }
+            .id(store.selectedPane)
+            .transition(.opacity)
+            .animation(.easeOut(duration: 0.14), value: store.selectedPane)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AbraTheme.canvas)
+        .background(AbraTheme.canvas.ignoresSafeArea())
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: DetailTopInsetKey.self, value: geo.safeAreaInsets.top)
+            }
+        )
+        .onPreferenceChange(DetailTopInsetKey.self) { inset in
+            topInset = inset
+        }
+        .overlay(alignment: .top) {
+            if usesTitlebarStrip {
+                detailHeaderBar
+                    .frame(height: topInset)
+                    .ignoresSafeArea(.container, edges: .top)
+            }
+        }
         .tint(AbraTheme.ink)
     }
+}
+
+private final class HairlineSplitView: NSSplitView {
+    override var dividerColor: NSColor { NSColor(AbraTheme.hairline) }
+    override var dividerThickness: CGFloat { 1 }
 }
 
 @MainActor
@@ -49,7 +143,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     var onVisibilityChanged: (() -> Void)?
 
     private static let toolbarId = NSToolbar.Identifier("abra.main.toolbar")
-    private static let refreshItemId = NSToolbarItem.Identifier("abra.main.refresh")
+    private static let frameAutosaveName = "abra.main.window.v2"
 
     init(store: AbraStore) {
         self.store = store
@@ -72,53 +166,72 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         onVisibilityChanged?()
     }
 
+    func focusIfVisible() {
+        guard let w = window, w.isVisible else { return }
+        w.makeKeyAndOrderFront(nil)
+    }
+
     private func makeWindow() -> NSWindow {
         let split = NSSplitViewController()
+        let customSplit = HairlineSplitView()
+        customSplit.isVertical = true
+        customSplit.dividerStyle = .thin
+        split.splitView = customSplit
 
         let sidebarVC = NSHostingController(rootView: SidebarView(store: store, draft: draft).tint(AbraTheme.ink))
         sidebarVC.sizingOptions = []
-        let sideItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
-        sideItem.minimumThickness = 206
-        sideItem.maximumThickness = 250
+        let sideItem = NSSplitViewItem(viewController: sidebarVC)
+        sideItem.minimumThickness = 220
+        sideItem.maximumThickness = 220
         sideItem.canCollapse = false
-        sideItem.allowsFullHeightLayout = true
-        sideItem.titlebarSeparatorStyle = .none
 
         let detailVC = NSHostingController(rootView: DetailRootView(store: store, draft: draft))
         detailVC.sizingOptions = []
         let detailItem = NSSplitViewItem(viewController: detailVC)
-        detailItem.minimumThickness = 600
-        detailItem.titlebarSeparatorStyle = .automatic
+        detailItem.minimumThickness = 640
 
         split.addSplitViewItem(sideItem)
         split.addSplitViewItem(detailItem)
-        split.splitView.autosaveName = "abra.main.split"
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        w.contentViewController = split
-        w.setContentSize(NSSize(width: 960, height: 640))
+        w.isReleasedWhenClosed = false
+        w.tabbingMode = .disallowed
         w.titlebarAppearsTransparent = true
-        w.titleVisibility = .visible
+        w.titleVisibility = .hidden
         w.toolbarStyle = .unified
+        w.titlebarSeparatorStyle = .automatic
 
+        // 1. Attach toolbar before contentViewController & final frame sizing so
+        // the unified titlebar height is fixed before the window frame is applied.
         let tb = NSToolbar(identifier: Self.toolbarId)
         tb.delegate = self
         tb.displayMode = .iconOnly
         w.toolbar = tb
         self.toolbar = tb
 
-        w.minSize = NSSize(width: 820, height: 540)
-        w.setFrameAutosaveName("abra.main.window")
-        w.tabbingMode = .disallowed
-        w.isReleasedWhenClosed = false
+        // 2. Attach split controller and minimum content dimensions.
+        w.contentViewController = split
+        w.contentMinSize = NSSize(width: 860, height: 560)
         w.delegate = self
-        split.splitView.setPosition(212, ofDividerAt: 0)
-        w.center()
+
+        // 3. Clean up legacy v1 frame/split keys once, restore v2 if present,
+        // otherwise default to a balanced 3:2 frame (1080x720 clamped to screen).
+        UserDefaults.standard.removeObject(forKey: "NSWindow Frame abra.main.window")
+        UserDefaults.standard.removeObject(forKey: "NSSplitView Subview Frames abra.main.split")
+        if !w.setFrameUsingName(Self.frameAutosaveName) {
+            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let width = max(860, min(1080, visible.width - 80))
+            let height = max(560, min(720, visible.height - 80))
+            w.setFrame(NSRect(origin: .zero, size: NSSize(width: width, height: height)), display: false)
+            w.center()
+        }
+        w.setFrameAutosaveName(Self.frameAutosaveName)
         return w
     }
 
@@ -154,70 +267,18 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
 
     private func updateWindowChrome() {
         guard let w = window else { return }
-        w.title = store.selectedPane.isSettings ? "" : store.selectedPane.title
-        switch store.selectedPane {
-        case .review:
-            let n = max(store.status.flaggedCount, store.reviewTotal)
-            if n == 0 {
-                w.subtitle = "All caught up"
-            } else if store.reviewedThisSession > 0 {
-                w.subtitle = "\(n) to review · \(store.reviewedThisSession) done"
-            } else {
-                w.subtitle = "\(n) to review"
-            }
-        case .history:
-            let n = max(store.recentTotal, store.recentClips.count)
-            w.subtitle = n > 0 ? "\(n) clips" : ""
-        case .dictionary:
-            w.subtitle = "\(store.dictRules.count) rules"
-        case .memory:
-            w.subtitle = "\(store.memoryEntries.count) learned"
-        default:
-            w.subtitle = ""
-        }
-        syncRefreshToolbarItem()
-    }
-
-    private func syncRefreshToolbarItem() {
-        guard let tb = toolbar else { return }
-        let wantRefresh = !store.selectedPane.isSettings
-        let idx = tb.items.firstIndex { $0.itemIdentifier == Self.refreshItemId }
-        if wantRefresh && idx == nil {
-            tb.insertItem(withItemIdentifier: Self.refreshItemId, at: tb.items.count)
-        } else if !wantRefresh, let idx {
-            tb.removeItem(at: idx)
-        }
+        w.title = "abra — \(store.selectedPane.title)"
+        w.subtitle = ""
     }
 
     // MARK: NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        store.selectedPane.isSettings
-            ? [.sidebarTrackingSeparator, .flexibleSpace]
-            : [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemId]
+        [.flexibleSpace]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemId]
-    }
-
-    func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        guard itemIdentifier == Self.refreshItemId else { return nil }
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.label = "Refresh"
-        item.toolTip = "Refresh (⌘R)"
-        let host = NSHostingView(
-            rootView: AbraRefreshToolbarButton(store: store) { [weak self] in
-                self?.refreshAction(nil)
-            }
-        )
-        host.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
-        item.view = host
-        return item
+        [.flexibleSpace]
     }
 
     // MARK: NSWindowDelegate

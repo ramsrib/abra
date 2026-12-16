@@ -336,26 +336,25 @@ struct ReviewPane: View {
                 )
                 .frame(maxWidth: 240)
 
-                Picker("Project", selection: $selectedProject) {
-                    Text("All projects").tag("")
-                    ForEach(store.reviewProjects.filter { !$0.name.isEmpty }) { p in
-                        Text("\(p.name) (\(p.count))").tag(p.name)
+                AbraMenuPicker(
+                    title: "Project",
+                    options: [""] + store.reviewProjects.filter { !$0.name.isEmpty }.map(\.name),
+                    selection: $selectedProject,
+                    label: { proj in
+                        if proj.isEmpty { return "All projects" }
+                        if let match = store.reviewProjects.first(where: { $0.name == proj }) {
+                            return "\(match.name) (\(match.count))"
+                        }
+                        return proj
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                )
 
-                Picker("Sort", selection: $sortMode) {
-                    ForEach(ReviewSortMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                AbraMenuPicker(
+                    title: "Sort",
+                    options: ReviewSortMode.allCases,
+                    selection: $sortMode,
+                    label: { $0.rawValue }
+                )
 
                 Spacer(minLength: 8)
             }
@@ -641,7 +640,7 @@ struct ReviewPane: View {
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                .frame(height: 54)
                 .background(AbraTheme.cardRaised)
             }
         }
@@ -1035,40 +1034,33 @@ private struct ReviewQueueRow: View {
 
     var body: some View {
         Button(action: onSelect) {
-            HStack(spacing: 9) {
-                Capsule()
-                    .fill(selected ? AbraTheme.ink : Color.clear)
-                    .frame(width: 3, height: 34)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.snippetAttributed(isDark: scheme == .dark))
+                    .font(.system(size: 13, weight: .regular))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(item.snippetAttributed(isDark: scheme == .dark))
-                        .font(.system(size: 13, weight: selected ? .medium : .regular))
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 5) {
-                        if !item.project.isEmpty {
-                            Text(item.project)
-                                .fontWeight(.medium)
-                                .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
-                        }
-                        if !item.project.isEmpty && !item.relativeAge.isEmpty {
-                            Text("·")
-                        }
-                        if !item.relativeAge.isEmpty {
-                            Text(item.relativeAge)
-                        }
-                        Text("·")
-                        Text(String(format: "%.1fs", item.durationS))
-                        Spacer(minLength: 0)
+                HStack(spacing: 5) {
+                    if !item.project.isEmpty {
+                        Text(item.project)
+                            .fontWeight(.medium)
+                            .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
                     }
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(AbraTheme.ink3)
+                    if !item.project.isEmpty && !item.relativeAge.isEmpty {
+                        Text("·")
+                    }
+                    if !item.relativeAge.isEmpty {
+                        Text(item.relativeAge)
+                    }
+                    Text("·")
+                    Text(String(format: "%.1fs", item.durationS))
+                    Spacer(minLength: 0)
                 }
+                .font(.system(size: 11.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(AbraTheme.ink3)
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 12)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
             .background(
@@ -1076,7 +1068,7 @@ private struct ReviewQueueRow: View {
                     .fill(
                         selected
                             ? AbraTheme.card
-                            : (hovered ? AbraTheme.card.opacity(0.65) : Color.clear)
+                            : (hovered ? AbraTheme.fillSubtle : Color.clear)
                     )
             )
             .overlay(
@@ -1089,16 +1081,15 @@ private struct ReviewQueueRow: View {
                     )
             )
             .shadow(
-                color: selected && scheme == .light ? Color.black.opacity(0.055) : Color.clear,
-                radius: 3,
+                color: selected && scheme == .light ? Color.black.opacity(0.045) : Color.clear,
+                radius: 2,
                 y: 1
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .animation(.snappy(duration: 0.14), value: hovered)
-        .animation(.snappy(duration: 0.15), value: selected)
+        .animation(.easeOut(duration: 0.12), value: hovered)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }

@@ -46,6 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastAdapterSwapSeq: Int = -1
     private var historyQuery: String = ""
     private var historyQueryGen: Int = 0
+    private var pendingOpenPane: Pane?
+    private var pendingActivateMainWindow = false
     nonisolated(unsafe) private var activeStreamId: String?  // work-queue-only
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -140,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            pendingActivateMainWindow = false
             refreshQuick()
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             if !recording {
@@ -152,6 +155,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         refreshQuick()
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        guard let pane = pendingOpenPane else { return }
+        pendingOpenPane = nil
+        openMainWindowAndActivate(pane: pane)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard pendingActivateMainWindow && !popover.isShown else { return }
+        pendingActivateMainWindow = false
+        mainWindow.focusIfVisible()
+    }
+
+    private func openMainWindowAndActivate(pane: Pane) {
+        pendingActivateMainWindow = true
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        mainWindow.show(pane: pane)
+        NSApp.activate()
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        DispatchQueue.main.async { [self] in
+            guard pendingActivateMainWindow && !popover.isShown else { return }
+            NSApp.activate()
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            mainWindow.focusIfVisible()
+            if NSApp.isActive {
+                pendingActivateMainWindow = false
+            }
+        }
+    }
+
     private func syncActivationPolicy(activate: Bool = false) {
         let anyWindowOpen = mainWindow.isVisible
         let target: NSApplication.ActivationPolicy = anyWindowOpen ? .regular : .accessory
@@ -159,12 +193,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             NSApp.setActivationPolicy(target)
         }
         if activate && anyWindowOpen {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
         }
     }
 
     private func wireStoreCallbacks() {
         mainWindow.onVisibilityChanged = { [self] in
+            if !mainWindow.isVisible {
+                pendingActivateMainWindow = false
+            }
             syncActivationPolicy()
         }
         hotkey.hotkey = store.hotkey
@@ -178,11 +216,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             triggerManualRefresh()
         }
         store.onOpenPane = { [self] pane in
-            popover.close()
             refreshAll()
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            mainWindow.show(pane: pane)
+            if popover.isShown {
+                pendingOpenPane = pane
+                popover.performClose(nil)
+            } else {
+                openMainWindowAndActivate(pane: pane)
+            }
         }
         store.onLoadMoreReview = { [self] in
             guard store.engineReady, let cursor = store.reviewNextCursor else { return }
@@ -1127,6 +1167,7 @@ MainActor.assumeIsolated {
     UserDefaults.standard.removeObject(forKey: "AppleAccentColor")
     UserDefaults.standard.removeObject(forKey: "AppleHighlightColor")
     UserDefaults.standard.removeObject(forKey: "AppleAquaColorVariant")
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
 
     let app = NSApplication.shared
     #if DEBUG

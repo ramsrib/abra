@@ -1,6 +1,7 @@
-// Sidebar.swift — Crisp high-contrast monochrome sidebar matching the creamy
-// "Ink & Paper / Obsidian & Chalk" content surface, with elevated card-pill
-// active selection, left ink indicator bar, and smooth hover highlights.
+// Sidebar.swift — Crisp, top-aligned monochrome sidebar on a single x=20 rail
+// matching the creamy "Ink & Paper / Obsidian & Chalk" content surface.
+// Uses a plain VStack (never ScrollView) so visual layout and mouse hit-testing
+// remain pixel-locked under a full-size content view window.
 
 import AppKit
 import SwiftUI
@@ -10,74 +11,68 @@ struct SidebarView: View {
     @ObservedObject var draft: SettingsDraft
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        sectionLabel("Library")
-                        SidebarItemRow(
-                            pane: .history,
-                            selected: store.selectedPane == .history,
-                            badge: 0,
-                            dirty: false
-                        ) { select(.history) }
+        VStack(alignment: .leading, spacing: 0) {
+            section("Library") {
+                SidebarItemRow(
+                    pane: .history,
+                    selected: store.selectedPane == .history,
+                    badge: 0,
+                    dirty: false
+                ) { select(.history) }
 
-                        SidebarItemRow(
-                            pane: .review,
-                            selected: store.selectedPane == .review,
-                            badge: store.status.flaggedCount,
-                            dirty: false
-                        ) { select(.review) }
+                SidebarItemRow(
+                    pane: .review,
+                    selected: store.selectedPane == .review,
+                    badge: store.status.flaggedCount,
+                    dirty: false
+                ) { select(.review) }
 
-                        SidebarItemRow(
-                            pane: .dictionary,
-                            selected: store.selectedPane == .dictionary,
-                            badge: 0,
-                            dirty: false
-                        ) { select(.dictionary) }
+                SidebarItemRow(
+                    pane: .dictionary,
+                    selected: store.selectedPane == .dictionary,
+                    badge: 0,
+                    dirty: false
+                ) { select(.dictionary) }
 
-                        SidebarItemRow(
-                            pane: .memory,
-                            selected: store.selectedPane == .memory,
-                            badge: 0,
-                            dirty: false
-                        ) { select(.memory) }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        sectionLabel("Settings")
-                        SidebarItemRow(
-                            pane: .general,
-                            selected: store.selectedPane == .general,
-                            badge: 0,
-                            dirty: draft.isDirty(for: .general)
-                        ) { select(.general) }
-
-                        SidebarItemRow(
-                            pane: .speech,
-                            selected: store.selectedPane == .speech,
-                            badge: 0,
-                            dirty: draft.isDirty(for: .speech)
-                        ) { select(.speech) }
-
-                        SidebarItemRow(
-                            pane: .learning,
-                            selected: store.selectedPane == .learning,
-                            badge: 0,
-                            dirty: draft.isDirty(for: .learning)
-                        ) { select(.learning) }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 20) // crisp clearance below native macOS traffic lights
-                .padding(.bottom, 12)
+                SidebarItemRow(
+                    pane: .memory,
+                    selected: store.selectedPane == .memory,
+                    badge: 0,
+                    dirty: false
+                ) { select(.memory) }
             }
-            .scrollIndicators(.hidden)
+
+            section("Settings") {
+                SidebarItemRow(
+                    pane: .general,
+                    selected: store.selectedPane == .general,
+                    badge: 0,
+                    dirty: draft.isDirty(for: .general)
+                ) { select(.general) }
+
+                SidebarItemRow(
+                    pane: .speech,
+                    selected: store.selectedPane == .speech,
+                    badge: 0,
+                    dirty: draft.isDirty(for: .speech)
+                ) { select(.speech) }
+
+                SidebarItemRow(
+                    pane: .learning,
+                    selected: store.selectedPane == .learning,
+                    badge: 0,
+                    dirty: draft.isDirty(for: .learning)
+                ) { select(.learning) }
+            }
+            .padding(.top, 18)
+
+            Spacer(minLength: 0)
 
             EngineStatusFooter(store: store)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AbraTheme.sidebar)
+        .padding(.top, 10) // safe area already clears the unified toolbar / traffic lights
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AbraTheme.sidebar.ignoresSafeArea())
         .focusable()
         .focusEffectDisabled()
         .onKeyPress(.upArrow) {
@@ -88,10 +83,21 @@ struct SidebarView: View {
             movePane(delta: 1)
             return .handled
         }
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(AbraTheme.hairline)
-                .frame(width: 1)
+    }
+
+    @ViewBuilder
+    private func section<Content: View>(_ title: String, @ViewBuilder _ rows: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink3)
+                .frame(height: 22, alignment: .leading)
+                .padding(.leading, 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                rows()
+            }
+            .padding(.horizontal, 10)
         }
     }
 
@@ -103,18 +109,7 @@ struct SidebarView: View {
     }
 
     private func select(_ pane: Pane) {
-        withAnimation(.snappy(duration: 0.16)) {
-            store.selectedPane = pane
-        }
-    }
-
-    private func sectionLabel(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.system(size: 10.5, weight: .semibold))
-            .tracking(0.85)
-            .foregroundStyle(AbraTheme.ink3)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
+        store.selectedPane = pane
     }
 }
 
@@ -125,67 +120,65 @@ private struct SidebarItemRow: View {
     let dirty: Bool
     let action: () -> Void
 
+    @Environment(\.controlActiveState) private var activeState
     @State private var hovered = false
-    @Environment(\.colorScheme) private var scheme
+
+    private var isActiveWindow: Bool { activeState != .inactive }
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                Capsule()
-                    .fill(selected ? AbraTheme.ink : Color.clear)
-                    .frame(width: 3, height: 15)
-
+            HStack(spacing: 8) {
                 Image(systemName: pane.icon)
-                    .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected || hovered ? AbraTheme.ink : AbraTheme.ink2)
+                    .font(.system(size: 13.5, weight: selected ? .medium : .regular))
+                    .foregroundStyle(
+                        selected
+                            ? (isActiveWindow ? AbraTheme.ink : AbraTheme.ink2)
+                            : (hovered ? AbraTheme.ink2 : AbraTheme.ink3)
+                    )
                     .frame(width: 18, alignment: .center)
 
                 Text(pane.title)
-                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected || hovered ? AbraTheme.ink : AbraTheme.ink2)
+                    .font(.system(size: 13, weight: selected ? .medium : .regular))
+                    .foregroundStyle(
+                        selected && isActiveWindow ? AbraTheme.ink : AbraTheme.ink2
+                    )
+                    .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if badge > 0 {
-                    AbraCountBadge(count: badge)
+                    Text("\(badge)")
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(
+                            selected && isActiveWindow ? AbraTheme.ink2 : AbraTheme.ink3
+                        )
                 } else if dirty {
                     Circle()
-                        .fill(AbraTheme.ink)
-                        .frame(width: 6, height: 6)
+                        .fill(isActiveWindow ? AbraTheme.ink : AbraTheme.ink3)
+                        .frame(width: 5.5, height: 5.5)
                         .accessibilityLabel("Unsaved changes")
                 }
             }
-            .padding(.leading, 5)
-            .padding(.trailing, 10)
-            .frame(maxWidth: .infinity, minHeight: 33, maxHeight: 33, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        selected
-                            ? AbraTheme.card
-                            : (hovered ? AbraTheme.fillSubtle : Color.clear)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        selected
-                            ? AbraTheme.hairlineStrong
-                            : (hovered ? AbraTheme.hairline : Color.clear),
-                        lineWidth: 1
-                    )
-            )
-            .shadow(
-                color: selected && scheme == .light ? Color.black.opacity(0.055) : Color.clear,
-                radius: 3,
-                y: 1
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .padding(.horizontal, 10) // 10pt outer + 10pt inner = x=20 rail
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                if selected {
+                    shape
+                        .fill(AbraTheme.sidebarSelection)
+                        .overlay(shape.strokeBorder(AbraTheme.hairline, lineWidth: 1))
+                } else if hovered {
+                    shape.fill(AbraTheme.fillSubtle)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .animation(.snappy(duration: 0.15), value: hovered)
-        .animation(.snappy(duration: 0.16), value: selected)
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hovered = h
+            }
+        }
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }
@@ -208,36 +201,48 @@ private struct EngineStatusFooter: View {
                 .padding(.vertical, 10)
             } else {
                 HStack(spacing: 8) {
-                    if store.errorMessage != nil {
-                        AbraStatusDot(style: .warning, size: 7)
-                        Text("Engine error")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(AbraTheme.ink)
-                            .lineLimit(1)
-                    } else if !store.engineReady {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(store.engineStateLabel)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(AbraTheme.ink2)
-                            .lineLimit(1)
-                    } else {
-                        AbraStatusDot(style: .solid, size: 6.5)
-                        Text("abra")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(AbraTheme.ink)
-                    }
-                    Spacer(minLength: 4)
+                    statusGlyph
+                        .frame(width: 18, alignment: .center)
+
+                    Text(statusText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
                     Text(store.isDevBuild ? "\(store.appVersion) dev" : "v\(store.appVersion)")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(AbraTheme.ink3)
+                        .monospacedDigit()
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .abraCard(radius: 9)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(AbraTheme.ink3)
+                .padding(.horizontal, 20)
+                .frame(height: 40)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var statusGlyph: some View {
+        if store.errorMessage != nil {
+            AbraStatusDot(style: .warning, size: 6)
+        } else if !store.engineReady {
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.75)
+        } else {
+            Circle()
+                .fill(AbraTheme.ink2.opacity(0.85))
+                .frame(width: 5.5, height: 5.5)
+        }
+    }
+
+    private var statusText: String {
+        if store.errorMessage != nil {
+            return "Engine error"
+        } else if !store.engineReady {
+            return store.engineStateLabel
+        } else {
+            return "Ready"
         }
     }
 }

@@ -47,9 +47,15 @@ finetune: # train & evaluate personal MLX LoRA adapter on verified clips (dry-ru
 
 mac: dev # alias for `make dev` (always uses single signed /Applications/Abra.app)
 
+# Auto-detect the host macOS SDK so binaries link against the current OS chrome
+# (e.g. macOS 26/27 Tahoe native traffic lights & toolbar geometry) while keeping
+# macOS 14.0 as the minimum deployment target.
+SDK_VER ?= $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null)
+PLATFORM_LDFLAGS := $(if $(strip $(SDK_VER)),-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker $(strip $(SDK_VER)),)
+
 app: # bundle Abra.app, sign with Developer ID, install to /Applications
 	@./scripts/check-install.sh "$(SIGN_ID)"
-	cd shells/mac && swift build -c release
+	cd shells/mac && swift build -c release $(PLATFORM_LDFLAGS)
 	@pkill -x AbraShell 2>/dev/null || true
 	rm -rf /Applications/Abra.app
 	mkdir -p /Applications/Abra.app/Contents/MacOS

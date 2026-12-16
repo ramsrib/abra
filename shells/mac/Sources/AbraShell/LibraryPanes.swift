@@ -342,7 +342,7 @@ struct HistoryPane: View {
                         }
                     }
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
+                    .frame(height: 54)
                     .background(AbraTheme.cardRaised)
                 }
             }
@@ -385,47 +385,40 @@ private struct HistoryListRow: View {
 
     var body: some View {
         Button(action: onSelect) {
-            HStack(spacing: 9) {
-                Capsule()
-                    .fill(selected ? AbraTheme.ink : Color.clear)
-                    .frame(width: 3, height: 34)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(clip.displayText)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(AbraTheme.ink)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(clip.displayText)
-                        .font(.system(size: 13, weight: selected ? .medium : .regular))
-                        .foregroundStyle(AbraTheme.ink)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 5) {
-                        if !clip.project.isEmpty {
-                            Text(clip.project)
-                                .fontWeight(.medium)
-                                .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
-                            Text("·")
-                        }
-                        if !clip.relativeAge.isEmpty {
-                            Text(clip.relativeAge)
-                            Text("·")
-                        }
-                        Text(String(format: "%.1fs", clip.durationS))
-                        Spacer(minLength: 4)
-                        if !clip.corrected.isEmpty {
-                            Text("EDITED")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(AbraTheme.ink2)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 4))
-                        }
+                HStack(spacing: 5) {
+                    if !clip.project.isEmpty {
+                        Text(clip.project)
+                            .fontWeight(.medium)
+                            .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
+                        Text("·")
                     }
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(AbraTheme.ink3)
+                    if !clip.relativeAge.isEmpty {
+                        Text(clip.relativeAge)
+                        Text("·")
+                    }
+                    Text(String(format: "%.1fs", clip.durationS))
+                    Spacer(minLength: 4)
+                    if !clip.corrected.isEmpty {
+                        Text("EDITED")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(AbraTheme.ink2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 4))
+                    }
                 }
+                .font(.system(size: 11.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(AbraTheme.ink3)
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 12)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
             .background(
@@ -433,7 +426,7 @@ private struct HistoryListRow: View {
                     .fill(
                         selected
                             ? AbraTheme.card
-                            : (hovered ? AbraTheme.card.opacity(0.65) : Color.clear)
+                            : (hovered ? AbraTheme.fillSubtle : Color.clear)
                     )
             )
             .overlay(
@@ -446,16 +439,15 @@ private struct HistoryListRow: View {
                     )
             )
             .shadow(
-                color: selected && scheme == .light ? Color.black.opacity(0.055) : Color.clear,
-                radius: 3,
+                color: selected && scheme == .light ? Color.black.opacity(0.045) : Color.clear,
+                radius: 2,
                 y: 1
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .animation(.snappy(duration: 0.14), value: hovered)
-        .animation(.snappy(duration: 0.15), value: selected)
+        .animation(.easeOut(duration: 0.12), value: hovered)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }
@@ -610,9 +602,9 @@ struct DictionaryPane: View {
                 .background(AbraTheme.canvas)
             } else {
                 VStack(spacing: 0) {
-                    // Fixed 36pt column header bar
+                    // Fixed 36pt column header bar (padding 14 + spacer 3 matches row padding 6+8 + capsule 3)
                     HStack(spacing: 12) {
-                        Spacer().frame(width: 11)
+                        Spacer().frame(width: 3)
                         SortableColumnHeader(
                             title: "Heard",
                             active: sortField == .heard,
@@ -838,8 +830,8 @@ private struct DictTableRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(rule.builtin ? "Built-in" : "You")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(selected ? AbraTheme.ink2 : (rule.builtin ? AbraTheme.ink3 : AbraTheme.ink2))
+                    .font(.system(size: 12))
+                    .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
                     .frame(width: 96, alignment: .trailing)
             }
             .padding(.horizontal, 8)
@@ -1002,7 +994,7 @@ struct MemoryPane: View {
                 VStack(spacing: 0) {
                     // Exact same 36pt header bar as DictionaryPane (zero jump when switching!)
                     HStack(spacing: 12) {
-                        Spacer().frame(width: 11)
+                        Spacer().frame(width: 3)
                         SortableColumnHeader(
                             title: "Heard",
                             active: sortField == .heard,

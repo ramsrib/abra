@@ -2803,6 +2803,15 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 text,
                 f"{sf.name} sets AppleAccentColor=-1 which turns native macOS traffic lights gray",
             )
+        sidebar_code = "\n".join(
+            line for line in (shell_dir / "Sidebar.swift").read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        self.assertNotIn(
+            "ScrollView",
+            sidebar_code,
+            "Sidebar.swift must not wrap fixed navigation items in ScrollView (causes vertical centering and hit-test desync in full-size-content-view split items)",
+        )
 
 
 if __name__ == "__main__":

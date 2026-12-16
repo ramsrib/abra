@@ -63,7 +63,7 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerRow
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 9)
                 .padding(.top, 2)
                 .padding(.bottom, 10)
 
@@ -133,7 +133,6 @@ struct MenuBarPopoverView: View {
         Rectangle()
             .fill(AbraTheme.hairline)
             .frame(height: 1)
-            .padding(.horizontal, 4)
     }
 
     // MARK: Header
