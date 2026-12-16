@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS clips (
     status            TEXT DEFAULT 'pending',
     correction_source TEXT,
     reviewed_at       TEXT,
-    review_learned_json TEXT
+    review_learned_json TEXT,
+    teacher_confidence REAL
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id          INTEGER PRIMARY KEY,
@@ -82,6 +83,7 @@ _ADDITIVE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("correction_source", "TEXT"),
     ("reviewed_at", "TEXT"),
     ("review_learned_json", "TEXT"),
+    ("teacher_confidence", "REAL"),
 )
 
 
@@ -256,7 +258,7 @@ class Store:
                 UPDATE clips
                 SET corrected = ?, status = 'user_edit',
                     correction_source = 'user_edit', reviewed_at = ?
-                WHERE id = ? AND COALESCE(status, 'pending') IN ('pending', 'unedited_send', 'flagged', 'teacher_agreed')
+                WHERE id = ? AND COALESCE(status, 'pending') IN ('pending', 'unedited_send', 'flagged', 'teacher_agreed', 'noise', 'low_quality')
                 """,
                 (corrected_text, iso(time.time()), clip_id),
             )
@@ -307,19 +309,46 @@ class Store:
         teacher_text: str,
         teacher_model: str,
         agreed: bool,
+        confidence: float | None = None,
+        low_quality: bool = False,
     ) -> bool:
         """Record teacher output ONLY if no human correction has landed meanwhile."""
-        status = "teacher_agreed" if agreed else "flagged"
+        if agreed:
+            status = "low_quality" if low_quality else "teacher_agreed"
+        else:
+            status = "flagged"
         with self._lock:
             cur = self.db.execute(
                 """
                 UPDATE clips
-                SET teacher_text = ?, teacher_model = ?, status = ?
+                SET teacher_text = ?, teacher_model = ?, status = ?, teacher_confidence = ?
                 WHERE id = ?
                   AND corrected IS NULL
                   AND COALESCE(status, 'pending') IN ('pending', 'unedited_send')
                 """,
-                (teacher_text, teacher_model, status, clip_id),
+                (teacher_text, teacher_model, status, confidence, clip_id),
+            )
+            self.db.commit()
+            return cur.rowcount == 1
+
+    def mark_noise(
+        self,
+        clip_id: int,
+        *,
+        teacher_model: str,
+        clean_prob: float | None = None,
+    ) -> bool:
+        """Mark an unreviewed clip as non-speech noise (excluded from LoRA training)."""
+        with self._lock:
+            cur = self.db.execute(
+                """
+                UPDATE clips
+                SET teacher_model = ?, status = 'noise', teacher_confidence = ?
+                WHERE id = ?
+                  AND corrected IS NULL
+                  AND COALESCE(status, 'pending') IN ('pending', 'unedited_send')
+                """,
+                (teacher_model, clean_prob, clip_id),
             )
             self.db.commit()
             return cur.rowcount == 1

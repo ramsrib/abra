@@ -1892,6 +1892,379 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 self.assertFalse(loaded_ex.repair.enabled)
                 self.assertIsInstance(create_repair(loaded_ex.repair), NoopRepairBackend)
 
+    def test_two_stage_decision_gate_triage_judge_noise_and_fallback(self):
+        import io
+        from contextlib import redirect_stderr
+        from abra.engine.config import LearningConfig
+        from abra.engine.eval import export_verified_dataset
+        from abra.engine.teacher import (
+            GeminiDecisionGate,
+            JudgeVerdict,
+            TriageVerdict,
+            create_decision_gate,
+            run_teacher_batch,
+        )
+
+        # Validation + opt-out factory tests
+        with self.assertRaises(ValueError):
+            GeminiDecisionGate("AIza_ok", model="gemini bad model")
+        with self.assertRaises(ValueError):
+            GeminiDecisionGate("AIza_bad\nX-Inject: 1", model="gemini-decision-2")
+        self.assertIsNone(create_decision_gate(LearningConfig(teacher_gate_enabled=False, teacher_api_key="AIza_ok")))
+        self.assertIsNone(create_decision_gate(LearningConfig(teacher_provider="other", teacher_api_key="AIza_ok")))
+        gate_inst = create_decision_gate(LearningConfig(teacher_api_key="AIza_ok"))
+        self.assertIsInstance(gate_inst, GeminiDecisionGate)
+        gate_inst.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = Store(tmp_path / "clips")
+            audio = np.zeros(SAMPLE_RATE * 2, dtype=np.float32)
+
+            # Save 8 clips covering every Stage-1, Stage-2, quality, and judge branch
+            c_noise, _ = store.save_clip(
+                audio, raw_text="", final_text="",
+                started=1000.0, ended=1002.0, idle_s=None, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_clean, _ = store.save_clip(
+                audio, raw_text="looks great", final_text="looks great",
+                started=1003.0, ended=1005.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_err, _ = store.save_clip(
+                audio, raw_text="send a US build", final_text="send a US build",
+                started=1006.0, ended=1008.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_cosmetic, _ = store.save_clip(
+                audio, raw_text="stick with the local", final_text="stick with the local",
+                started=1009.0, ended=1011.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_halluc, _ = store.save_clip(
+                audio, raw_text="open Temple now", final_text="open Temple now",
+                started=1012.0, ended=1014.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_rel_win, _ = store.save_clip(
+                audio, raw_text="deploy service", final_text="deploy service",
+                started=1015.0, ended=1017.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_clipped_err, _ = store.save_clip(
+                audio, raw_text="run aux lint", final_text="run aux lint",
+                started=1018.0, ended=1020.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_low_q, _ = store.save_clip(
+                audio, raw_text="check status", final_text="check status",
+                started=1021.0, ended=1023.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_uncertain_noise, _ = store.save_clip(
+                audio, raw_text="deploy foo", final_text="deploy foo",
+                started=1022.0, ended=1023.5, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_gate_err, _ = store.save_clip(
+                audio, raw_text="use cloud opus", final_text="use cloud opus",
+                started=1024.0, ended=1026.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_gate_err_agree, _ = store.save_clip(
+                audio, raw_text="all good now", final_text="all good now",
+                started=1027.0, ended=1029.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+
+            stage2_calls: list[str] = []
+            secret_tok = "AIza_secret_gate_err_999"
+
+            class FakeGate:
+                model = "gemini-decision-2"
+
+                def triage(self, wav_path, candidate_text, *, context_summary=""):
+                    if candidate_text == "":
+                        return TriageVerdict(
+                            "no_speech", 0.30, 0.05,
+                            {"exact": 0.01, "minor_style": 0.02, "substantive_error": 0.05, "no_speech": 0.92},
+                        )
+                    if candidate_text == "looks great":
+                        return TriageVerdict(
+                            "exact", 0.04, 0.93,
+                            {"exact": 0.92, "minor_style": 0.05, "substantive_error": 0.02, "no_speech": 0.01},
+                        )
+                    if candidate_text == "run aux lint":
+                        # Clipped audio with a real error MUST NOT be marked noise -> must reach Review!
+                        return TriageVerdict(
+                            "substantive_error", 0.90, 0.25,
+                            {"exact": 0.02, "minor_style": 0.03, "substantive_error": 0.90, "no_speech": 0.05},
+                        )
+                    if candidate_text == "check status":
+                        # Raw score 0.6996 rounds to 0.700 -> MUST still stay low_quality (not LoRA)!
+                        return TriageVerdict(
+                            "exact", 0.10, 0.6996,
+                            {"exact": 0.90, "minor_style": 0.05, "substantive_error": 0.03, "no_speech": 0.02},
+                        )
+                    if candidate_text == "deploy foo":
+                        # Contradictory/uncertain no_speech (clean_prob=0.80, no_speech=0.40) -> MUST reach Stage 2!
+                        return TriageVerdict(
+                            "no_speech", 0.50, 0.80,
+                            {"exact": 0.20, "minor_style": 0.10, "substantive_error": 0.30, "no_speech": 0.40},
+                        )
+                    if candidate_text in ("use cloud opus", "all good now"):
+                        raise RuntimeError(f"HTTP 503 with leaked {secret_tok}")
+                    return TriageVerdict(
+                        "substantive_error", 0.88, 0.85,
+                        {"exact": 0.03, "minor_style": 0.04, "substantive_error": 0.91, "no_speech": 0.02},
+                    )
+
+                def judge(self, wav_path, pasted_text, teacher_text, *, context_summary=""):
+                    if pasted_text == "stick with the local":
+                        return JudgeVerdict(
+                            "both_equal", 0.03, 0.94,
+                            {"transcript_a": 0.41, "transcript_b": 0.16, "both_equal": 0.43},
+                        )
+                    if pasted_text == "open Temple now":
+                        return JudgeVerdict(
+                            "transcript_a", 0.85, 0.93,
+                            {"transcript_a": 0.91, "transcript_b": 0.06, "both_equal": 0.03},
+                        )
+                    if pasted_text == "deploy service":
+                        # Relative win (pasted beat worse teacher) but pasted itself missed words -> NOT LoRA-safe!
+                        return JudgeVerdict(
+                            "transcript_a", 0.80, 0.40,
+                            {"transcript_a": 0.90, "transcript_b": 0.05, "both_equal": 0.05},
+                        )
+                    return JudgeVerdict(
+                        "transcript_b", 0.95, 0.10,
+                        {"transcript_a": 0.03, "transcript_b": 0.94, "both_equal": 0.03},
+                    )
+
+            class FakeStage2Teacher:
+                model = "gemini-4-neon"
+
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    stage2_calls.append(wav_path.name)
+                    by_file = {
+                        store.get_clip(c_err).file: "send a iOS build",
+                        store.get_clip(c_cosmetic).file: "stick with local",
+                        store.get_clip(c_halluc).file: "open table now",
+                        store.get_clip(c_rel_win).file: "destroy server",
+                        store.get_clip(c_clipped_err).file: "run oxlint",
+                        store.get_clip(c_low_q).file: "check status",
+                        store.get_clip(c_uncertain_noise).file: "deploy bar",
+                        store.get_clip(c_gate_err).file: "use Claude Opus",
+                        store.get_clip(c_gate_err_agree).file: "all good now",
+                    }
+                    return by_file[wav_path.name]
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                items = run_teacher_batch(store, FakeStage2Teacher(), gate=FakeGate(), limit=20)
+
+            self.assertNotIn(secret_tok, err_buf.getvalue())
+            by_id = {it.clip_id: it for it in items}
+            expected_base_keys = {"clip_id", "status", "pasted_text", "teacher_text", "diff_pairs", "gated"}
+            allowed_opt_keys = {"clean_prob", "substantive_prob"}
+            for it in items:
+                d = it.to_dict()
+                assert_all_snake_case_keys(self, d)
+                self.assertTrue(expected_base_keys.issubset(d.keys()))
+                self.assertTrue(set(d.keys()).issubset(expected_base_keys | allowed_opt_keys))
+
+            # Stage 1 short-circuited noise + clean clips -> Stage 2 called 9 times (not 11!)
+            self.assertEqual(len(stage2_calls), 9)
+            self.assertEqual(by_id[c_noise].status, "noise")
+            self.assertTrue(by_id[c_noise].gated)
+            self.assertEqual(store.get_clip(c_noise).status, "noise")
+
+            self.assertEqual(by_id[c_clean].status, "teacher_agreed")
+            self.assertTrue(by_id[c_clean].gated)
+            self.assertEqual(store.get_clip(c_clean).status, "teacher_agreed")
+
+            # Stage 2 real error -> flagged with judge confidence
+            self.assertEqual(by_id[c_err].status, "flagged")
+            self.assertAlmostEqual(by_id[c_err].substantive_prob, 0.95, places=2)
+            self.assertEqual(store.get_clip(c_err).status, "flagged")
+
+            # Stage 2 cosmetic diff -> suppressed by audio judge to teacher_agreed AND preserves actual teacher_text
+            self.assertEqual(by_id[c_cosmetic].status, "teacher_agreed")
+            self.assertEqual(store.get_clip(c_cosmetic).teacher_text, "stick with local")
+
+            # Stage 2 teacher hallucination -> suppressed ONLY with high pasted_accurate_prob, preserving actual teacher_text
+            self.assertEqual(by_id[c_halluc].status, "teacher_agreed")
+            self.assertEqual(store.get_clip(c_halluc).teacher_text, "open table now")
+
+            # Relative judge win with low pasted_accurate_prob -> MUST stay flagged (never poison LoRA)
+            self.assertEqual(by_id[c_rel_win].status, "flagged")
+            self.assertEqual(store.get_clip(c_rel_win).status, "flagged")
+
+            # Clipped audio with substantive_error -> NOT noise; flagged for Review!
+            self.assertEqual(by_id[c_clipped_err].status, "flagged")
+            self.assertEqual(store.get_clip(c_clipped_err).status, "flagged")
+
+            # Uncertain/contradictory no_speech -> MUST reach Stage 2 and flag real diff!
+            self.assertEqual(by_id[c_uncertain_noise].status, "flagged")
+            self.assertEqual(store.get_clip(c_uncertain_noise).status, "flagged")
+
+            # Unrounded clean_prob=0.6996 (rounds to 0.700) -> MUST stay low_quality, excluded from LoRA!
+            self.assertEqual(by_id[c_low_q].status, "low_quality")
+            self.assertEqual(store.get_clip(c_low_q).status, "low_quality")
+
+            # Failed Stage-1 triage + Stage-2 agreement -> skipped (stays out of LoRA AND retries when gate recovers!)
+            self.assertEqual(by_id[c_gate_err_agree].status, "skipped")
+            self.assertEqual(store.get_clip(c_gate_err_agree).status, "pending")
+            self.assertIsNone(store.get_clip(c_gate_err_agree).teacher_text)
+
+            # Stage 1 gate exception -> fell back cleanly to Stage 2 and flagged real error
+            self.assertEqual(by_id[c_gate_err].status, "flagged")
+            self.assertEqual(store.get_clip(c_gate_err).teacher_text, "use Claude Opus")
+
+            # Noise, low_quality, and unverified skipped clips MUST NOT enter LoRA training dataset
+            split = export_verified_dataset(tmp_path / "clips")
+            verified_ids = {ex.clip_id for ex in (*split.train, *split.val)}
+            self.assertNotIn(c_noise, verified_ids)
+            self.assertNotIn(c_low_q, verified_ids)
+            self.assertNotIn(c_gate_err_agree, verified_ids)
+            self.assertNotIn(c_rel_win, verified_ids)
+            self.assertIn(c_clean, verified_ids)
+            self.assertEqual(split.excluded_counts.get("noise"), 1)
+            self.assertEqual(split.excluded_counts.get("low_quality"), 1)
+
+            # On a subsequent run after gate recovery, c_gate_err_agree IS retried and verified!
+            class RecoveredGate(FakeGate):
+                def triage(self, wav_path, candidate_text, *, context_summary=""):
+                    return TriageVerdict(
+                        "exact", 0.03, 0.94,
+                        {"exact": 0.94, "minor_style": 0.04, "substantive_error": 0.01, "no_speech": 0.01},
+                    )
+            retry_items = run_teacher_batch(store, FakeStage2Teacher(), gate=RecoveredGate(), limit=20)
+            self.assertEqual({it.clip_id: it.status for it in retry_items}[c_gate_err_agree], "teacher_agreed")
+            self.assertEqual(store.get_clip(c_gate_err_agree).status, "teacher_agreed")
+
+            # Both write orders between noise and human edit: human edit ALWAYS wins!
+            self.assertTrue(store.mark_user_edit(c_noise, "actually I spoke"))
+            self.assertEqual(store.get_clip(c_noise).status, "user_edit")
+            self.assertEqual(store.get_clip(c_noise).corrected, "actually I spoke")
+            c_edited_first, _ = store.save_clip(
+                audio, raw_text="hi", final_text="hi",
+                started=1030.0, ended=1032.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            self.assertTrue(store.mark_user_edit(c_edited_first, "hello"))
+            self.assertFalse(store.mark_noise(c_edited_first, teacher_model="gemini-decision-2"))
+            self.assertEqual(store.get_clip(c_edited_first).status, "user_edit")
+
+            # Real GeminiDecisionGate HTTP parser: valid, non-2xx, missing answers, and NaN/out-of-range
+            wav_file = tmp_path / "clips" / store.get_clip(c_clean).file
+
+            def _make_mock_conn(status: int, body_text: str):
+                resp = mock.MagicMock()
+                resp.status = status
+                resp.read.return_value = body_text.encode("utf-8")
+                conn = mock.MagicMock()
+                conn.getresponse.return_value = resp
+                return conn
+
+            real_gate = GeminiDecisionGate("AIza_valid_key", model="gemini-decision-2")
+            try:
+                valid_triage = json.dumps({
+                    "answers": {
+                        "match_quality": {
+                            "choice": "exact",
+                            "probabilities": {"exact": 0.92, "minor_style": 0.05, "substantive_error": 0.02, "no_speech": 0.01},
+                        },
+                        "needs_teacher": {"noul": 0.05},
+                        "clean_for_training": {"noul": 0.92},
+                    }
+                })
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(200, valid_triage)):
+                    tv = real_gate.triage(wav_file, "looks great")
+                    self.assertEqual(tv.quality, "exact")
+                    self.assertAlmostEqual(tv.needs_teacher_prob, 0.05)
+                    self.assertAlmostEqual(tv.clean_prob, 0.92)
+                    self.assertAlmostEqual(tv.probabilities["no_speech"], 0.01)
+                real_gate.close()
+
+                valid_judge = json.dumps({
+                    "answers": {
+                        "better_transcript": {
+                            "choice": "transcript_b",
+                            "probabilities": {"transcript_a": 0.03, "transcript_b": 0.94, "both_equal": 0.03},
+                        },
+                        "substantive_diff": {"noul": 0.96},
+                        "pasted_is_accurate": {"noul": 0.04},
+                    }
+                })
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(200, valid_judge)):
+                    jv = real_gate.judge(wav_file, "US build", "iOS build")
+                    self.assertEqual(jv.winner, "transcript_b")
+                    self.assertAlmostEqual(jv.substantive_prob, 0.96)
+                    self.assertAlmostEqual(jv.pasted_accurate_prob, 0.04)
+                real_gate.close()
+
+                # Incomplete judge choice probabilities ({}) rejected and leaves diff flagged in batch
+                incomplete_judge = json.dumps({
+                    "answers": {
+                        "better_transcript": {"choice": "both_equal", "probabilities": {}},
+                        "substantive_diff": {"noul": 0.01},
+                        "pasted_is_accurate": {"noul": 0.99},
+                    }
+                })
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(200, incomplete_judge)):
+                    with self.assertRaises(ValueError):
+                        real_gate.judge(wav_file, "US build", "iOS build")
+                real_gate.close()
+
+                c_inc, _ = store.save_clip(
+                    audio, raw_text="send US build", final_text="send US build",
+                    started=1035.0, ended=1037.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+                )
+                triage_err_json = json.dumps({
+                    "answers": {
+                        "match_quality": {
+                            "choice": "substantive_error",
+                            "probabilities": {"exact": 0.02, "minor_style": 0.03, "substantive_error": 0.94, "no_speech": 0.01},
+                        },
+                        "needs_teacher": {"noul": 0.95},
+                        "clean_for_training": {"noul": 0.90},
+                    }
+                })
+                with mock.patch(
+                    "http.client.HTTPSConnection",
+                    side_effect=[_make_mock_conn(200, triage_err_json), _make_mock_conn(200, incomplete_judge)],
+                ):
+                    class OneShotTeacher:
+                        model = "gemini-4-neon"
+                        def transcribe_audio(self, wav_path, **kwargs):
+                            return "send iOS build"
+                    with redirect_stderr(io.StringIO()):
+                        inc_items = run_teacher_batch(store, OneShotTeacher(), gate=real_gate, limit=5)
+                self.assertEqual({it.clip_id: it.status for it in inc_items}[c_inc], "flagged")
+                real_gate.close()
+
+                # Non-2xx (e.g. 302 redirect) rejected
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(302, "{}")):
+                    with self.assertRaises(RuntimeError):
+                        real_gate.triage(wav_file, "looks great")
+                real_gate.close()
+
+                # Missing clean_for_training rejected (never defaults to 1.0)
+                missing_clean = json.dumps({
+                    "answers": {
+                        "match_quality": {
+                            "choice": "exact",
+                            "probabilities": {"exact": 0.92, "minor_style": 0.05, "substantive_error": 0.02, "no_speech": 0.01},
+                        },
+                        "needs_teacher": {"noul": 0.05},
+                    }
+                })
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(200, missing_clean)):
+                    with self.assertRaises(ValueError):
+                        real_gate.triage(wav_file, "looks great")
+                real_gate.close()
+
+                # NaN probability rejected (never leaks NaN into --json)
+                nan_body = '{"answers":{"match_quality":{"choice":"exact","probabilities":{"exact":0.9,"minor_style":0.05,"substantive_error":0.03,"no_speech":0.02}},"needs_teacher":{"noul":NaN},"clean_for_training":{"noul":0.9}}}'
+                with mock.patch("http.client.HTTPSConnection", return_value=_make_mock_conn(200, nan_body)):
+                    with self.assertRaises(ValueError):
+                        real_gate.triage(wav_file, "looks great")
+                real_gate.close()
+            finally:
+                real_gate.close()
+
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

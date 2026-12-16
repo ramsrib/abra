@@ -32,6 +32,7 @@ LEGACY_PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 DEFAULT_REPAIR_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GROQ_REPAIR_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_TEACHER_MODEL = "gemini-4-neon"
+DEFAULT_TEACHER_GATE_MODEL = "gemini-decision-2"
 DEFAULT_TEMPLE_SOCKET = Path.home() / "Library" / "Application Support" / "Temple" / "control.sock"
 
 _OPENAI_COMPAT_HOST_ENV: dict[str, tuple[str, ...]] = {
@@ -135,6 +136,8 @@ class LearningConfig:
     teacher_model: str = DEFAULT_TEACHER_MODEL
     teacher_api_key: str = ""
     teacher_timeout_s: int = 60
+    teacher_gate_enabled: bool = True
+    teacher_gate_model: str = DEFAULT_TEACHER_GATE_MODEL
 
 
 @dataclass(frozen=True)
@@ -311,6 +314,9 @@ def load_config(path: Path | None = None) -> AbraConfig:
     ew_enabled = _truthy(os.environ.get("ABRA_EDIT_WATCHER"))
     if ew_enabled is None:
         ew_enabled = bool(ln.get("edit_watcher", True))
+    gate_enabled = _truthy(os.environ.get("ABRA_TEACHER_GATE"))
+    if gate_enabled is None:
+        gate_enabled = bool(ln.get("teacher_gate_enabled", True))
     learning = LearningConfig(
         edit_watcher=ew_enabled,
         edit_watch_timeout_s=int(ln.get("edit_watch_timeout_s", 120)),
@@ -318,6 +324,10 @@ def load_config(path: Path | None = None) -> AbraConfig:
         teacher_model=str(os.environ.get("ABRA_TEACHER_MODEL", ln.get("teacher_model", DEFAULT_TEACHER_MODEL))),
         teacher_api_key=str(ln.get("teacher_api_key", "")),
         teacher_timeout_s=int(ln.get("teacher_timeout_s", 60)),
+        teacher_gate_enabled=gate_enabled,
+        teacher_gate_model=str(
+            os.environ.get("ABRA_TEACHER_GATE_MODEL", ln.get("teacher_gate_model", DEFAULT_TEACHER_GATE_MODEL))
+        ),
     )
 
     cfg = AbraConfig(stt=stt, repair=repair, context=context, memory=memory, learning=learning)

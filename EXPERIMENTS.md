@@ -107,6 +107,17 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
 - **On Fn release:** Only the short final tail needs transcribing; completed segments + tail are joined and passed into one coherent dictionary + repair pass. If any background segment errors, `finish()` falls back to a full-audio transcription instead of dropping text.
 - **Next measurement:** Track post-release `stt_ms` p50/p95 on 10–30 s live clips and verify zero boundary word-drop regressions.
 
+### Two-stage Shadow Teacher gate (`gemini-decision-2`) ✅ shipped (in `teacher.py`)
+**Question:** can a non-generative multimodal decision model (`gemini-decision-2`, single prefill pass, `$0.10/1M` input tokens, `$0` output tokens) triage unreviewed clips and judge Review diffs before invoking `gemini-4-neon`?
+
+- **Measured on 18 real clips (audio WAV + pasted transcript + project context):**
+  - **Real + synthetic word errors (6/6):** 100% caught as `substantive_error` (including `"US build"` vs spoken `"iOS build"`, `"Cloud Opus"` vs spoken `"Claude Opus"`, negation flips, and domain-noun errors).
+  - **Clean matches + cosmetic Review diffs (9/9):** 100% classified as `exact` or `minor_style` (`P(error) ≤ 0.28`), skipping `gemini-4-neon` completely.
+  - **Empty / noise clips (2/2):** 100% caught as `no_speech` with `P(clean) ≤ 0.08` vs `≥ 0.77` for all real speech clips — giving automatic noise filtering (`status = 'noise'`) before LoRA training.
+  - **Audio-grounded A/B Review judge (8 pairs with swapped order):** 0% position bias on clear errors (`0.84–0.94` for the true transcript in both A/B orders); cleanly separated substantive errors (`P(sub) ≥ 0.94`) from cosmetic diffs (`P(sub) ≤ 0.03`).
+  - **Speed & cost:** `315–372 ms` warm keep-alive vs `~8.8 s` for `gemini-4-neon` (~25× faster); `614` avg input tokens, `0` output tokens (`~$0.061` per 1,000 clips).
+- **Shipped design:** `DecisionGate` protocol + `GeminiDecisionGate` in `abra/engine/teacher.py` (enabled by default for Gemini teacher; opt out via `--no-gate` or `teacher_gate_enabled = false`). Degrades cleanly to Stage-2 `gemini-4-neon` on any Decisions API error.
+
 ## Phase 4 — become a real app
 
 ### Swift menu bar shell

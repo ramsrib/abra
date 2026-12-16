@@ -69,3 +69,6 @@ edit_watch_timeout_s = 120
 teacher_provider = "gemini"
 teacher_model = "gemini-4-neon"
 teacher_timeout_s = 60
+# Stage-1 triage gate + Stage-2 audio-grounded review judge (single-pass, $0 output tokens):
+teacher_gate_enabled = true
+teacher_gate_model = "gemini-decision-2"
