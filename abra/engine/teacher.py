@@ -621,9 +621,16 @@ def run_teacher_batch(
                     continue
 
         # Stage 2: generative audio teacher transcription
-        teacher_text = teacher.transcribe_audio(
-            wav_path, context_summary=ctx_summary, vocab_terms=vocab_terms
-        )
+        try:
+            teacher_text = teacher.transcribe_audio(
+                wav_path, context_summary=ctx_summary, vocab_terms=vocab_terms
+            )
+        except Exception as e:
+            _log(f"teacher: clip #{row.id} skipped ({safe_error_summary(e)})")
+            results.append(
+                TeacherRunItem(row.id, "skipped", row.final_text, "", [], clean_prob=clean_prob)
+            )
+            continue
         if not teacher_text:
             results.append(
                 TeacherRunItem(row.id, "skipped", row.final_text, "", [], clean_prob=clean_prob)

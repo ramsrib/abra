@@ -2133,6 +2133,31 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             self.assertEqual({it.clip_id: it.status for it in retry_items}[c_gate_err_agree], "teacher_agreed")
             self.assertEqual(store.get_clip(c_gate_err_agree).status, "teacher_agreed")
 
+            # A Stage-2 timeout on one clip skips that clip without aborting the rest of the batch
+            c_t1, _ = store.save_clip(
+                audio, raw_text="clip timeout one", final_text="clip timeout one",
+                started=1040.0, ended=1042.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            c_t2, _ = store.save_clip(
+                audio, raw_text="clip after timeout", final_text="clip after timeout",
+                started=1043.0, ended=1045.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+
+            class FlakyStage2Teacher:
+                model = "gemini-4-neon"
+
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    if wav_path.name == store.get_clip(c_t2).file:
+                        raise TimeoutError("The read operation timed out")
+                    return "clip timeout fixed"
+
+            with redirect_stderr(io.StringIO()):
+                flaky_items = run_teacher_batch(store, FlakyStage2Teacher(), gate=None, limit=10)
+            flaky_by_id = {it.clip_id: it.status for it in flaky_items}
+            self.assertEqual(flaky_by_id[c_t2], "skipped")
+            self.assertEqual(flaky_by_id[c_t1], "flagged")
+            self.assertEqual(store.get_clip(c_t2).status, "pending")
+
             # Both write orders between noise and human edit: human edit ALWAYS wins!
             self.assertTrue(store.mark_user_edit(c_noise, "actually I spoke"))
             self.assertEqual(store.get_clip(c_noise).status, "user_edit")

@@ -118,6 +118,17 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
   - **Speed & cost:** `315–372 ms` warm keep-alive vs `~8.8 s` for `gemini-4-neon` (~25× faster); `614` avg input tokens, `0` output tokens (`~$0.061` per 1,000 clips).
 - **Shipped design:** `DecisionGate` protocol + `GeminiDecisionGate` in `abra/engine/teacher.py` (enabled by default for Gemini teacher; opt out via `--no-gate` or `teacher_gate_enabled = false`). Degrades cleanly to Stage-2 `gemini-4-neon` on any Decisions API error.
 
+### On-device MLX QLoRA fine-tune on real personal clips (`abra-finetune`) ✅ validated
+**Question:** does on-device Apple Silicon MLX QLoRA fine-tuning of `cohere-transcribe-2.0-8bit` improve held-out WER on a realistic early personal corpus (~84 verified clips: 69 train / 15 held-out val)?
+
+| Run | Config | Trainable params | Wall time | Held-out WER (195 ref words) | Gate |
+|---|---|---:|---:|---|---|
+| Base | `cohere-transcribe-2.0-8bit` (no adapter) | 0 | — | `10.26%` (20 edits) | baseline |
+| Run 1 | `rank=16, alpha=32, enc=4, lr=1e-4, 3 ep` | 2,658,304 | 56.5 s | `12.82%` (25 edits) | **REJECT** (overfit; loss `0.65 → 0.19`) |
+| Run 2 | `rank=4, alpha=32, enc=2, lr=3e-5, 2 ep` | 582,656 | 37.5 s | **`6.67%` (13 edits, −35% relative)** | **PASS → promoted** |
+
+- **Takeaway:** On small early personal datasets (50–200 clips), `rank=16` across 4 encoder layers overfits quickly and the held-out WER promotion gate catches it. Lower capacity (`rank=4`, top 2 encoder layers, `lr=3e-5`, 2 epochs) reduced held-out WER by **35% relative** in **37.5 s** on Apple Silicon. Updated `abra-finetune` defaults accordingly.
+
 ## Phase 4 — become a real app
 
 ### Swift menu bar shell

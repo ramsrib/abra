@@ -259,12 +259,12 @@ def run_finetune(
     transcript_mode: str = "clean",
     min_clips: int = 50,
     val_fraction: float = 0.2,
-    epochs: int = 3,
-    learning_rate: float = 1e-4,
-    rank: int = 16,
+    epochs: int = 2,
+    learning_rate: float = 3e-5,
+    rank: int = 4,
     alpha: float = 32.0,
     dropout: float = 0.05,
-    encoder_layers: int = 4,
+    encoder_layers: int = 2,
     seed: int = 42,
     min_relative_gain: float = 0.0,
     force_promote: bool = False,
@@ -463,12 +463,12 @@ def main() -> None:
     mode.add_argument("--rollback", action="store_true", help="roll back active adapter to previous version")
     parser.add_argument("--min-clips", type=int, default=50, help="minimum verified clips required (default: 50)")
     parser.add_argument("--val-fraction", type=float, default=0.2)
-    parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--rank", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument("--rank", type=int, default=4)
     parser.add_argument("--alpha", type=float, default=32.0)
     parser.add_argument("--dropout", type=float, default=0.05)
-    parser.add_argument("--encoder-layers", type=int, default=4,
+    parser.add_argument("--encoder-layers", type=int, default=2,
                         help="number of top Conformer encoder layers to adapt (0 = decoder-only)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--min-relative-gain", type=float, default=0.0,
