@@ -261,6 +261,7 @@ enum SnapshotMode {
     private final class SnapshotToolbarDelegate: NSObject, NSToolbarDelegate {
         private static let refreshId = NSToolbarItem.Identifier("snap.refresh")
         var showRefresh: Bool = true
+        var store: AbraStore?
         func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
             showRefresh
                 ? [.sidebarTrackingSeparator, .flexibleSpace, Self.refreshId]
@@ -274,9 +275,11 @@ enum SnapshotMode {
             itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
             willBeInsertedIntoToolbar flag: Bool
         ) -> NSToolbarItem? {
-            guard itemIdentifier == Self.refreshId else { return nil }
+            guard itemIdentifier == Self.refreshId, let store else { return nil }
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")
+            let host = NSHostingView(rootView: AbraRefreshToolbarButton(store: store) {})
+            host.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
+            item.view = host
             return item
         }
     }
@@ -338,6 +341,7 @@ enum SnapshotMode {
 
         let tbDel = SnapshotToolbarDelegate()
         tbDel.showRefresh = !store.selectedPane.isSettings
+        tbDel.store = store
         let tb = NSToolbar(identifier: "snapshot.\(store.selectedPane.rawValue)")
         tb.delegate = tbDel
         tb.displayMode = .iconOnly

@@ -7,56 +7,6 @@ import SwiftUI
 
 // MARK: - Shared UI primitives (used by ReviewPane and LibraryPanes)
 
-struct SearchFieldRepresentable: NSViewRepresentable {
-    @Binding var text: String
-    var placeholder: String
-    var focusNonce: Int
-
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.placeholderString = placeholder
-        field.delegate = context.coordinator
-        field.sendsSearchStringImmediately = true
-        field.controlSize = .regular
-        return field
-    }
-
-    func updateNSView(_ nsView: NSSearchField, context: Context) {
-        if nsView.stringValue != text {
-            nsView.stringValue = text
-        }
-        if context.coordinator.lastFocusNonce != focusNonce {
-            context.coordinator.lastFocusNonce = focusNonce
-            if focusNonce > 0 {
-                DispatchQueue.main.async {
-                    nsView.window?.makeFirstResponder(nsView)
-                }
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, initialNonce: focusNonce)
-    }
-
-    final class Coordinator: NSObject, NSSearchFieldDelegate {
-        @Binding var text: String
-        var lastFocusNonce: Int
-
-        init(text: Binding<String>, initialNonce: Int) {
-            self._text = text
-            self.lastFocusNonce = initialNonce
-        }
-
-        func controlTextDidChange(_ obj: Notification) {
-            guard let field = obj.object as? NSSearchField else { return }
-            if text != field.stringValue {
-                text = field.stringValue
-            }
-        }
-    }
-}
-
 struct MultiLineEditor: View {
     @Binding var text: String
     var minHeight: CGFloat = 96
@@ -173,11 +123,14 @@ enum ReviewSortMode: String, CaseIterable, Identifiable {
 
 struct ReviewPane: View {
     @ObservedObject var store: AbraStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var searchText = ""
     @State private var selectedProject = ""   // "" = All projects
     @State private var sortMode: ReviewSortMode = .newest
     @State private var selection: Set<Int> = []
+    @State private var lastAnchorId: Int? = nil
+    @State private var rangeEndpointId: Int? = nil
     @State private var editingClipId: Int? = nil
     @State private var editDraft: String = ""
     @State private var showComparison = false
@@ -191,6 +144,7 @@ struct ReviewPane: View {
     @State private var errorBanner: String? = nil
     @State private var keyMonitor: Any? = nil
     @FocusState private var editorFocused: Bool
+    @FocusState private var queueFocused: Bool
 
     private var filteredItems: [ReviewItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -224,8 +178,17 @@ struct ReviewPane: View {
         }
     }
 
+    private var effectiveSelection: Set<Int> {
+        let visibleIds = Set(filteredItems.map(\.clipId))
+        let kept = selection.intersection(visibleIds)
+        if !kept.isEmpty { return kept }
+        if let first = filteredItems.first { return [first.clipId] }
+        return []
+    }
+
     private var selectedItems: [ReviewItem] {
-        filteredItems.filter { selection.contains($0.clipId) }
+        let active = effectiveSelection
+        return filteredItems.filter { active.contains($0.clipId) }
     }
 
     private var singleSelected: ReviewItem? {
@@ -366,7 +329,7 @@ struct ReviewPane: View {
     private var filterBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                SearchFieldRepresentable(
+                AbraSearchField(
                     text: $searchText,
                     placeholder: "Search",
                     focusNonce: store.selectedPane == .review ? store.focusSearchNonce : 0
@@ -397,70 +360,102 @@ struct ReviewPane: View {
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 52)
             .background(AbraTheme.cardRaised)
 
             Rectangle().fill(AbraTheme.hairline).frame(height: 1)
         }
     }
 
-    // MARK: Dense Queue List Column
+    // MARK: Dense Queue List Column (Custom High-Contrast Monochrome Selection + Hover)
 
     private var queueListColumn: some View {
-        List(selection: $selection) {
-            ForEach(filteredItems) { item in
-                reviewListRow(item)
-                    .tag(item.clipId)
-            }
-
-            if store.reviewNextCursor != nil {
-                HStack {
-                    Text("Showing \(store.reviewItems.count) of \(totalRemaining)")
-                        .font(.system(size: 12, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(AbraTheme.ink3)
-                    Spacer()
-                    Button("Load more") {
-                        store.onLoadMoreReview?()
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(filteredItems) { item in
+                        ReviewQueueRow(
+                            item: item,
+                            selected: effectiveSelection.contains(item.clipId),
+                            onSelect: { handleRowClick(item.clipId) }
+                        )
+                        .id(item.clipId)
                     }
-                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+
+                    if store.reviewNextCursor != nil {
+                        HStack {
+                            Text("Showing \(store.reviewItems.count) of \(totalRemaining)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(AbraTheme.ink3)
+                            Spacer()
+                            Button("Load more") {
+                                store.onLoadMoreReview?()
+                            }
+                            .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+                    }
                 }
-                .padding(.vertical, 6)
+                .padding(10)
+            }
+            .background(AbraTheme.listTrack)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($queueFocused)
+            .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
+                let delta = press.key == .downArrow ? 1 : -1
+                moveSelection(delta: delta, extendRange: press.modifiers.contains(.shift))
+                return .handled
+            }
+            .onChange(of: rangeEndpointId) { _, id in
+                if let id {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(id)
+                    }
+                }
+            }
+            .onChange(of: selection) { _, newSel in
+                if newSel.count == 1, let id = newSel.first {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(id)
+                    }
+                }
             }
         }
-        .listStyle(.inset)
-        .scrollContentBackground(.hidden)
-        .background(AbraTheme.card)
     }
 
-    private func reviewListRow(_ item: ReviewItem) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(item.snippetAttributed)
-                .font(.system(size: 13))
-                .lineLimit(2)
-                .truncationMode(.tail)
-
-            HStack(spacing: 5) {
-                if !item.project.isEmpty {
-                    Text(item.project)
-                        .fontWeight(.medium)
+    private func handleRowClick(_ clipId: Int) {
+        queueFocused = true
+        let mods = NSEvent.modifierFlags
+        let currentAnchor = lastAnchorId ?? effectiveSelection.first
+        withAnimation(.snappy(duration: 0.14)) {
+            if mods.contains(.command) {
+                var next = effectiveSelection
+                if next.contains(clipId) {
+                    if next.count > 1 { next.remove(clipId) }
+                } else {
+                    next.insert(clipId)
                 }
-                if !item.project.isEmpty && !item.relativeAge.isEmpty {
-                    Text("·")
-                }
-                if !item.relativeAge.isEmpty {
-                    Text(item.relativeAge)
-                }
-                Text("·")
-                Text(String(format: "%.1fs", item.durationS))
-                Spacer(minLength: 0)
+                selection = next
+                lastAnchorId = clipId
+                rangeEndpointId = clipId
+            } else if mods.contains(.shift),
+                      let anchor = currentAnchor,
+                      let aIdx = filteredItems.firstIndex(where: { $0.clipId == anchor }),
+                      let bIdx = filteredItems.firstIndex(where: { $0.clipId == clipId }) {
+                let lo = min(aIdx, bIdx)
+                let hi = max(aIdx, bIdx)
+                selection = Set(filteredItems[lo...hi].map(\.clipId))
+                lastAnchorId = anchor
+                rangeEndpointId = clipId
+            } else {
+                selection = [clipId]
+                lastAnchorId = clipId
+                rangeEndpointId = clipId
             }
-            .font(.system(size: 11.5, design: .monospaced))
-            .monospacedDigit()
-            .foregroundStyle(AbraTheme.ink3)
         }
-        .padding(.vertical, 6)
-        .frame(minHeight: 54, alignment: .leading)
     }
 
     // MARK: Inspector Column
@@ -534,7 +529,7 @@ struct ReviewPane: View {
                     }
                 } else {
                     // Focused inline diff card (single source of truth)
-                    Text(item.diffAttributed)
+                    Text(item.diffAttributed(isDark: colorScheme == .dark))
                         .font(.system(size: 15))
                         .lineSpacing(5)
                         .textSelection(.enabled)
@@ -693,7 +688,7 @@ struct ReviewPane: View {
                             .toggleStyle(.checkbox)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.snippetAttributed)
+                                Text(item.snippetAttributed(isDark: colorScheme == .dark))
                                     .font(.body)
                                     .lineLimit(2)
                                 Text(item.project.isEmpty ? item.relativeAge : "\(item.project) · \(item.relativeAge)")
@@ -819,12 +814,26 @@ struct ReviewPane: View {
         let kept = selection.intersection(visibleIds)
         if !kept.isEmpty {
             if kept != selection { selection = kept }
+            if let anchor = lastAnchorId, !kept.contains(anchor) {
+                lastAnchorId = kept.first
+            } else if lastAnchorId == nil {
+                lastAnchorId = kept.first
+            }
+            if let end = rangeEndpointId, !kept.contains(end) {
+                rangeEndpointId = lastAnchorId
+            } else if rangeEndpointId == nil {
+                rangeEndpointId = lastAnchorId
+            }
             return
         }
         if let first = filteredItems.first {
             selection = [first.clipId]
+            lastAnchorId = first.clipId
+            rangeEndpointId = first.clipId
         } else {
             selection = []
+            lastAnchorId = nil
+            rangeEndpointId = nil
         }
     }
 
@@ -876,6 +885,8 @@ struct ReviewPane: View {
                 if selection == [item.clipId] {
                     withAnimation(.easeOut(duration: 0.18)) {
                         selection = nextId.map { [$0] } ?? []
+                        lastAnchorId = nextId
+                        rangeEndpointId = nextId
                     }
                 }
             }
@@ -900,25 +911,45 @@ struct ReviewPane: View {
             } else if !failedIds.isEmpty {
                 errorBanner = "\(succeededIds.count) updated; \(failedIds.count) could not be updated."
                 selection = failedIds
+                lastAnchorId = failedIds.first
+                rangeEndpointId = failedIds.first
             } else {
                 bulkExcludedIds.removeAll()
                 withAnimation(.easeOut(duration: 0.18)) {
                     selection = nextId.map { [$0] } ?? []
+                    lastAnchorId = nextId
+                    rangeEndpointId = nextId
                 }
             }
         }
     }
 
-    private func moveSelection(delta: Int) {
+    private func moveSelection(delta: Int, extendRange: Bool = false) {
         let list = filteredItems
         guard !list.isEmpty else { return }
-        guard let cur = singleSelected,
-              let idx = list.firstIndex(where: { $0.clipId == cur.clipId }) else {
+        let active = effectiveSelection
+        let anchorId = lastAnchorId ?? active.first ?? list[0].clipId
+        let currentEndId = rangeEndpointId ?? anchorId
+        guard let anchorIdx = list.firstIndex(where: { $0.clipId == anchorId }),
+              let endIdx = list.firstIndex(where: { $0.clipId == currentEndId }) else {
             selection = [list[0].clipId]
+            lastAnchorId = list[0].clipId
+            rangeEndpointId = list[0].clipId
             return
         }
-        let target = min(max(idx + delta, 0), list.count - 1)
-        selection = [list[target].clipId]
+        let targetIdx = min(max(endIdx + delta, 0), list.count - 1)
+        let targetId = list[targetIdx].clipId
+        if extendRange {
+            let lo = min(anchorIdx, targetIdx)
+            let hi = max(anchorIdx, targetIdx)
+            selection = Set(list[lo...hi].map(\.clipId))
+            lastAnchorId = anchorId
+            rangeEndpointId = targetId
+        } else {
+            selection = [targetId]
+            lastAnchorId = targetId
+            rangeEndpointId = targetId
+        }
     }
 
     private func installKeyMonitor() {
@@ -935,7 +966,7 @@ struct ReviewPane: View {
                 return nil
             }
 
-            // Never hijack typing inside TextEditor or NSSearchField
+            // Never hijack typing inside TextEditor or search/text fields
             if event.window?.firstResponder is NSTextView {
                 return event
             }
@@ -950,6 +981,10 @@ struct ReviewPane: View {
                 return nil
             case " ":
                 guard !event.isARepeat else { return nil }
+                // Let keyboard-focused controls (e.g. buttons) handle Space natively
+                if event.window?.firstResponder is NSControl {
+                    return event
+                }
                 if let item = singleSelected, !item.audioPath.isEmpty {
                     store.audioPlayer.toggle(path: item.audioPath)
                     return nil
@@ -987,5 +1022,83 @@ struct ReviewPane: View {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+    }
+}
+
+private struct ReviewQueueRow: View {
+    let item: ReviewItem
+    let selected: Bool
+    let onSelect: () -> Void
+
+    @State private var hovered = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 9) {
+                Capsule()
+                    .fill(selected ? AbraTheme.ink : Color.clear)
+                    .frame(width: 3, height: 34)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.snippetAttributed(isDark: scheme == .dark))
+                        .font(.system(size: 13, weight: selected ? .medium : .regular))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 5) {
+                        if !item.project.isEmpty {
+                            Text(item.project)
+                                .fontWeight(.medium)
+                                .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
+                        }
+                        if !item.project.isEmpty && !item.relativeAge.isEmpty {
+                            Text("·")
+                        }
+                        if !item.relativeAge.isEmpty {
+                            Text(item.relativeAge)
+                        }
+                        Text("·")
+                        Text(String(format: "%.1fs", item.durationS))
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(AbraTheme.ink3)
+                }
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        selected
+                            ? AbraTheme.card
+                            : (hovered ? AbraTheme.card.opacity(0.65) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        selected
+                            ? AbraTheme.hairlineStrong
+                            : (hovered ? AbraTheme.hairline : Color.clear),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: selected && scheme == .light ? Color.black.opacity(0.055) : Color.clear,
+                radius: 3,
+                y: 1
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.snappy(duration: 0.14), value: hovered)
+        .animation(.snappy(duration: 0.15), value: selected)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }

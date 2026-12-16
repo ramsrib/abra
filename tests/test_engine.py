@@ -2798,6 +2798,11 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 text,
                 f"{sf.name} sets AppleAquaColorVariant=6 which grays out native macOS traffic lights",
             )
+            self.assertNotIn(
+                'set(-1, forKey: "AppleAccentColor")',
+                text,
+                f"{sf.name} sets AppleAccentColor=-1 which turns native macOS traffic lights gray",
+            )
 
 
 if __name__ == "__main__":

@@ -30,10 +30,12 @@ enum AbraTheme {
     static let ink3 = dynamic(light: hex(0x636368), dark: hex(0x909096))
 
     // Elevation surfaces
+    static let sidebar = dynamic(light: hex(0xECECE7), dark: hex(0x121215))
     static let canvas = dynamic(light: hex(0xF4F4F1), dark: hex(0x0D0D0F))
-    static let card = dynamic(light: hex(0xFFFFFF), dark: hex(0x17171A))
-    static let cardRaised = dynamic(light: hex(0xFAFAF8), dark: hex(0x202024))
-    static let surfaceInset = dynamic(light: hex(0xEFEFEB), dark: hex(0x111114))
+    static let listTrack = dynamic(light: hex(0xEFEFEA), dark: hex(0x111114))
+    static let card = dynamic(light: hex(0xFFFFFF), dark: hex(0x18181C))
+    static let cardRaised = dynamic(light: hex(0xFAFAF8), dark: hex(0x212126))
+    static let surfaceInset = dynamic(light: hex(0xE8E8E3), dark: hex(0x151519))
 
     // Hairline borders & interactive fills
     static let hairline = dynamic(
@@ -488,5 +490,142 @@ struct AbraMonochromeSegmentedPicker<Option: Hashable & Identifiable>: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(AbraTheme.hairline, lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Monochrome Search Field (Zero Blue Focus Ring, Fixed 30pt Height)
+
+struct AbraSearchField: View {
+    @Binding var text: String
+    var placeholder: String = "Search"
+    var focusNonce: Int = 0
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(focused ? AbraTheme.ink : AbraTheme.ink3)
+
+            TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(AbraTheme.ink3))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(AbraTheme.ink)
+                .focused($focused)
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(AbraTheme.ink3)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    focused ? AbraTheme.ink.opacity(0.65) : AbraTheme.hairlineStrong,
+                    lineWidth: focused ? 1.25 : 1
+                )
+        )
+        .animation(.snappy(duration: 0.14), value: focused)
+        .onChange(of: focusNonce) { _, newVal in
+            if newVal > 0 { focused = true }
+        }
+    }
+}
+
+// MARK: - Animated Monochrome Refresh Toolbar Button
+
+struct AbraRefreshToolbarButton: View {
+    @ObservedObject var store: AbraStore
+    let action: () -> Void
+
+    @State private var hovered = false
+    @State private var rotationDegrees: Double = 0
+    @State private var showDoneCheck = false
+    @State private var doneResetTask: DispatchWorkItem?
+
+    var body: some View {
+        Button {
+            action()
+        } label: {
+            ZStack {
+                if showDoneCheck && !store.isRefreshing {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(AbraTheme.ink)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(hovered || store.isRefreshing ? AbraTheme.ink : AbraTheme.ink2)
+                        .rotationEffect(.degrees(rotationDegrees))
+                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                }
+            }
+            .frame(width: 28, height: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovered ? AbraTheme.fillSubtle : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(hovered ? AbraTheme.hairline : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!store.engineReady)
+        .opacity(store.engineReady ? 1.0 : 0.45)
+        .help("Refresh (⌘R)")
+        .accessibilityLabel("Refresh")
+        .onHover { hovered = $0 }
+        .animation(.snappy(duration: 0.16), value: hovered)
+        .animation(.snappy(duration: 0.18), value: showDoneCheck)
+        .onAppear {
+            if store.isRefreshing {
+                startSpin()
+            }
+        }
+        .onDisappear {
+            doneResetTask?.cancel()
+            doneResetTask = nil
+        }
+        .onChange(of: store.isRefreshing) { _, refreshing in
+            if refreshing {
+                startSpin()
+            } else {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    let nextTurn = (floor(rotationDegrees / 360.0) + 1.0) * 360.0
+                    rotationDegrees = nextTurn
+                }
+            }
+        }
+        .onChange(of: store.refreshCompletedNonce) { _, _ in
+            guard !store.isRefreshing else { return }
+            doneResetTask?.cancel()
+            showDoneCheck = true
+            let task = DispatchWorkItem {
+                showDoneCheck = false
+            }
+            doneResetTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: task)
+        }
+    }
+
+    private func startSpin() {
+        doneResetTask?.cancel()
+        showDoneCheck = false
+        withAnimation(.linear(duration: 0.55).repeatForever(autoreverses: false)) {
+            rotationDegrees += 360
+        }
     }
 }

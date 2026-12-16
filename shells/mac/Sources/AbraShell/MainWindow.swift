@@ -29,6 +29,9 @@ struct DetailRootView: View {
                 LearningSettingsPane(store: store, draft: draft)
             }
         }
+        .id(store.selectedPane)
+        .transition(.opacity)
+        .animation(.easeOut(duration: 0.14), value: store.selectedPane)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AbraTheme.canvas)
         .tint(AbraTheme.ink)
@@ -75,8 +78,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         let sidebarVC = NSHostingController(rootView: SidebarView(store: store, draft: draft).tint(AbraTheme.ink))
         sidebarVC.sizingOptions = []
         let sideItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
-        sideItem.minimumThickness = 200
-        sideItem.maximumThickness = 260
+        sideItem.minimumThickness = 206
+        sideItem.maximumThickness = 250
         sideItem.canCollapse = false
         sideItem.allowsFullHeightLayout = true
         sideItem.titlebarSeparatorStyle = .none
@@ -207,9 +210,13 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         item.label = "Refresh"
         item.toolTip = "Refresh (⌘R)"
-        item.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")
-        item.target = self
-        item.action = #selector(refreshAction(_:))
+        let host = NSHostingView(
+            rootView: AbraRefreshToolbarButton(store: store) { [weak self] in
+                self?.refreshAction(nil)
+            }
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
+        item.view = host
         return item
     }
 

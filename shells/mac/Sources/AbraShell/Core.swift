@@ -163,41 +163,58 @@ func formatRelativeAge(_ isoString: String) -> String {
     return df.string(from: date)
 }
 
-private func buildDiffAttributed(
+func buildDiffAttributed(
     segments: [ReviewSegment],
     fallback: String,
-    highlightBackground: Bool
+    highlightBackground: Bool,
+    isDark: Bool
 ) -> AttributedString {
-    guard !segments.isEmpty else { return AttributedString(fallback) }
+    let inkColor = isDark
+        ? Color(red: 0.961, green: 0.961, blue: 0.949)
+        : Color(red: 0.039, green: 0.039, blue: 0.039)
+    let delColor = isDark
+        ? Color(red: 0.565, green: 0.565, blue: 0.588)
+        : Color(red: 0.388, green: 0.388, blue: 0.408)
+    let insBg = isDark
+        ? Color(red: 0.961, green: 0.961, blue: 0.949).opacity(0.15)
+        : Color(red: 0.039, green: 0.039, blue: 0.039).opacity(0.11)
+
+    guard !segments.isEmpty else {
+        var plain = AttributedString(fallback)
+        plain.foregroundColor = inkColor
+        return plain
+    }
     var out = AttributedString()
     for (idx, seg) in segments.enumerated() {
         if idx > 0 {
-            out.append(AttributedString(" "))
+            var sp = AttributedString(" ")
+            sp.foregroundColor = inkColor
+            out.append(sp)
         }
         var piece = AttributedString(seg.text)
         switch seg.kind {
         case "delete":
             piece.strikethroughStyle = .single
-            piece.foregroundColor = AbraTheme.ink3
+            piece.foregroundColor = delColor
         case "insert":
-            piece.foregroundColor = AbraTheme.ink
+            piece.foregroundColor = inkColor
             if highlightBackground {
-                piece.backgroundColor = AbraTheme.fillMid
+                piece.backgroundColor = insBg
                 piece.underlineStyle = .single
             }
             piece.inlinePresentationIntent = .stronglyEmphasized
         default:
-            piece.foregroundColor = AbraTheme.ink
+            piece.foregroundColor = inkColor
         }
         out.append(piece)
     }
     return out
 }
 
-private func buildSnippetAttributed(segments: [ReviewSegment], fallback: String) -> AttributedString {
-    guard !segments.isEmpty else { return AttributedString(fallback) }
+func buildSnippetSegments(segments: [ReviewSegment]) -> [ReviewSegment] {
+    guard !segments.isEmpty else { return [] }
     guard let firstChangeIdx = segments.firstIndex(where: { $0.kind != "same" }) else {
-        return AttributedString(fallback)
+        return segments
     }
     var trimmed: [ReviewSegment] = []
     if firstChangeIdx > 0 {
@@ -224,8 +241,7 @@ private func buildSnippetAttributed(segments: [ReviewSegment], fallback: String)
             trimmed.append(ReviewSegment(kind: "same", text: afterText))
         }
     }
-    // Queue snippets skip insertion background boxes so they stay crisp over row selection
-    return buildDiffAttributed(segments: trimmed, fallback: fallback, highlightBackground: false)
+    return trimmed
 }
 
 struct ReviewItem: Identifiable, Equatable {
@@ -242,9 +258,30 @@ struct ReviewItem: Identifiable, Equatable {
     let project: String
     let diff: String
     let segments: [ReviewSegment]
+    let snippetSegments: [ReviewSegment]
     let changedWords: Int
-    let diffAttributed: AttributedString
-    let snippetAttributed: AttributedString
+
+    var fallbackText: String {
+        diff.isEmpty ? finalText : diff
+    }
+
+    func diffAttributed(isDark: Bool) -> AttributedString {
+        buildDiffAttributed(
+            segments: segments,
+            fallback: fallbackText,
+            highlightBackground: true,
+            isDark: isDark
+        )
+    }
+
+    func snippetAttributed(isDark: Bool) -> AttributedString {
+        buildDiffAttributed(
+            segments: snippetSegments,
+            fallback: fallbackText,
+            highlightBackground: false,
+            isDark: isDark
+        )
+    }
 
     static func == (lhs: ReviewItem, rhs: ReviewItem) -> Bool {
         lhs.clipId == rhs.clipId
@@ -273,14 +310,9 @@ struct ReviewItem: Identifiable, Equatable {
         self.diff = rawDiff
         let parsedSegs = (d["segments"] as? [Any] ?? []).compactMap(ReviewSegment.init)
         self.segments = parsedSegs
+        self.snippetSegments = buildSnippetSegments(segments: parsedSegs)
         let cw = d["changed_words"] as? Int ?? max(1, parsedSegs.filter { $0.kind != "same" }.count)
         self.changedWords = cw
-        self.diffAttributed = buildDiffAttributed(
-            segments: parsedSegs,
-            fallback: rawDiff.isEmpty ? finalText : rawDiff,
-            highlightBackground: true
-        )
-        self.snippetAttributed = buildSnippetAttributed(segments: parsedSegs, fallback: rawDiff.isEmpty ? finalText : rawDiff)
     }
 }
 
@@ -729,8 +761,10 @@ final class AbraStore: ObservableObject {
     // Shared audio player for Review & History inspectors
     let audioPlayer = ClipAudioPlayer()
 
-    // Triggers for menu shortcuts (⌘F)
+    // Triggers for menu shortcuts (⌘F) & toolbar refresh animation
     @Published var focusSearchNonce: Int = 0
+    @Published var isRefreshing: Bool = false
+    @Published var refreshCompletedNonce: Int = 0
 
     // Live HUD state
     @Published var hudPhase: HudPhase = .hidden

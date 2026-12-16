@@ -34,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var learningPollTimer: Timer?
     private var learningIdleTimer: Timer?
     private var learningPollInFlight = false
+    private var learningPollWaiters: [(Bool) -> Void] = []
+    private var refreshClearTask: DispatchWorkItem?
     private var engineGeneration: Int = 0
     private var hasSeenLearningSnapshot = false
     private var wasTeacherRunning = false
@@ -94,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         engineClient.onReady = { [self] _ in
             engineGeneration += 1
             learningPollInFlight = false
+            drainLearningWaiters(ok: false)
             store.engineReady = true
             store.errorMessage = nil
             store.engineStateLabel = "Ready"
@@ -104,6 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         engineClient.onRestarting = { [self] in
             engineGeneration += 1
             learningPollInFlight = false
+            drainLearningWaiters(ok: false)
+            cancelManualRefresh()
             store.engineReady = false
             store.engineStateLabel = "Restarting engine…"
             stopStreamTimer()
@@ -115,6 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         engineClient.onGaveUp = { [self] in
             engineGeneration += 1
             learningPollInFlight = false
+            drainLearningWaiters(ok: false)
+            cancelManualRefresh()
             stopLearningPolling()
             store.engineReady = false
             fail("engine keeps crashing — see ~/Library/Logs/abra-shell.log")
@@ -168,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             hud.hide()
         }
         store.onRefreshAll = { [self] in
-            refreshAll()
+            triggerManualRefresh()
         }
         store.onOpenPane = { [self] pane in
             popover.close()
@@ -504,20 +511,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Engine data refresh (never blocks main)
 
-    private func refreshQuick() {
-        guard store.engineReady else { return }
+    private func refreshQuick(completion: ((Bool) -> Void)? = nil) {
+        guard store.engineReady else {
+            completion?(false)
+            return
+        }
         let gen = historyQueryGen
         let engGen = engineGeneration
         refreshLearning()
         work.async { [self] in
             let st = engineClient.request("status")
             let rec = engineClient.request("recent_clips", ["limit": 5])
+            let stOk = st?["ok"] as? Bool == true
+            let recOk = rec?["ok"] as? Bool == true
             DispatchQueue.main.async { [self] in
-                guard engGen == engineGeneration, store.engineReady else { return }
-                if let st, st["ok"] as? Bool == true {
+                guard engGen == engineGeneration, store.engineReady else {
+                    completion?(false)
+                    return
+                }
+                if let st, stOk {
                     store.status = EngineStatusInfo(st)
                 }
-                if let rec, rec["ok"] as? Bool == true {
+                if let rec, recOk {
                     let latest = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
                     if let first = latest.first {
                         store.latestClip = first
@@ -536,14 +551,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         }
                     }
                 }
+                completion?(stOk && recOk)
             }
         }
     }
 
-    private func refreshLibrary() {
-        guard store.engineReady else { return }
+    private func refreshLibrary(completion: ((Bool) -> Void)? = nil) {
+        guard store.engineReady else {
+            completion?(false)
+            return
+        }
         let query = historyQuery
         let gen = historyQueryGen
+        let engGen = engineGeneration
         work.async { [self] in
             var recParams: [String: Any] = ["limit": 100]
             if !query.isEmpty { recParams["query"] = query }
@@ -551,7 +571,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let dict = engineClient.request("dictionary")
             let mem = engineClient.request("memory_list")
             let rev = engineClient.request("review_list", ["limit": 1000])
+            let allOk = (rec?["ok"] as? Bool == true)
+                && (dict?["ok"] as? Bool == true)
+                && (mem?["ok"] as? Bool == true)
+                && (rev?["ok"] as? Bool == true)
             DispatchQueue.main.async { [self] in
+                guard engGen == engineGeneration, store.engineReady else {
+                    completion?(false)
+                    return
+                }
                 if let rec, rec["ok"] as? Bool == true, gen == historyQueryGen {
                     store.recentClips = (rec["clips"] as? [Any] ?? []).compactMap(RecentClipItem.init)
                     if query.isEmpty, let first = store.recentClips.first {
@@ -575,40 +603,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     store.reviewNextCursor = rev["next_cursor"] as? Int
                     store.reviewProjects = (rev["projects"] as? [Any] ?? []).compactMap(ProjectCount.init)
                 }
+                completion?(allOk)
             }
         }
     }
 
-    private func refreshConfig() {
-        guard store.engineReady else { return }
+    private func refreshConfig(completion: ((Bool) -> Void)? = nil) {
+        guard store.engineReady else {
+            completion?(false)
+            return
+        }
+        let engGen = engineGeneration
         work.async { [self] in
             let cfg = engineClient.request("config_get")
+            let ok = cfg?["ok"] as? Bool == true
             DispatchQueue.main.async { [self] in
-                if let cfg, cfg["ok"] as? Bool == true,
+                guard engGen == engineGeneration, store.engineReady else {
+                    completion?(false)
+                    return
+                }
+                if let cfg, ok,
                    let inner = cfg["config"] as? [String: Any] {
                     store.configLoaded = true
                     store.config = EngineConfigInfo(inner)
                 }
+                completion?(ok)
             }
         }
     }
 
-    private func refreshLearning() {
-        guard store.engineReady, !learningPollInFlight else { return }
+    private func drainLearningWaiters(ok: Bool) {
+        let waiters = learningPollWaiters
+        learningPollWaiters.removeAll()
+        for w in waiters { w(ok) }
+    }
+
+    private func refreshLearning(completion: ((Bool) -> Void)? = nil) {
+        guard store.engineReady else {
+            completion?(false)
+            return
+        }
+        if let completion {
+            learningPollWaiters.append(completion)
+        }
+        guard !learningPollInFlight else { return }
         learningPollInFlight = true
         let engGen = engineGeneration
         work.async { [self] in
             let resp = engineClient.request("learning_status")
+            let ok = resp?["ok"] as? Bool == true
             DispatchQueue.main.async { [self] in
                 // Check generation BEFORE clearing the current generation's in-flight flag
                 // so a stale reply from a retired engine can never clear an active poll.
                 guard engGen == engineGeneration else { return }
                 learningPollInFlight = false
-                guard store.engineReady else { return }
-                if let resp, resp["ok"] as? Bool == true,
+                guard store.engineReady else {
+                    drainLearningWaiters(ok: false)
+                    return
+                }
+                if let resp, ok,
                    let lrn = resp["learning"] as? [String: Any] {
                     applyLearningStatus(LearningStatusInfo(lrn))
                 }
+                drainLearningWaiters(ok: ok)
             }
         }
     }
@@ -698,6 +755,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lastFinetuneRunAt = ""
         lastLearningFlaggedCount = -1
         lastAdapterSwapSeq = -1
+    }
+
+    private func cancelManualRefresh() {
+        refreshClearTask?.cancel()
+        refreshClearTask = nil
+        store.isRefreshing = false
+    }
+
+    private func triggerManualRefresh() {
+        guard store.engineReady, !store.isRefreshing else { return }
+        refreshClearTask?.cancel()
+        refreshClearTask = nil
+        store.isRefreshing = true
+        let startedAt = Date()
+        let engGen = engineGeneration
+        let group = DispatchGroup()
+        var quickOk = false
+        var libOk = false
+        var cfgOk = false
+        var lrnOk = false
+
+        group.enter()
+        refreshQuick { ok in
+            quickOk = ok
+            group.leave()
+        }
+        group.enter()
+        refreshLibrary { ok in
+            libOk = ok
+            group.leave()
+        }
+        group.enter()
+        refreshConfig { ok in
+            cfgOk = ok
+            group.leave()
+        }
+        group.enter()
+        refreshLearning { ok in
+            lrnOk = ok
+            group.leave()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            // Ignore retired-generation completions without touching current refresh state.
+            guard let self, engGen == self.engineGeneration else { return }
+            guard self.store.engineReady else {
+                self.cancelManualRefresh()
+                return
+            }
+            let allSucceeded = quickOk && libOk && cfgOk && lrnOk
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let delay = max(0, 0.45 - elapsed)
+            let finish = DispatchWorkItem { [weak self] in
+                guard let self, engGen == self.engineGeneration else { return }
+                self.refreshClearTask = nil
+                self.store.isRefreshing = false
+                if allSucceeded && self.store.engineReady {
+                    self.store.refreshCompletedNonce += 1
+                }
+            }
+            self.refreshClearTask = finish
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: finish)
+        }
     }
 
     private func refreshAll() {
@@ -982,6 +1102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func quit() {
+        cancelManualRefresh()
         stopLearningPolling()
         engineClient.stop()
         exit(0)
@@ -993,16 +1114,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelManualRefresh()
         stopLearningPolling()
         engineClient.stop()
     }
 }
 
 MainActor.assumeIsolated {
-    // Keep app-wide controls (selection, focus rings, switches) neutral Graphite
-    // while preserving native macOS red/yellow/green window traffic lights.
-    UserDefaults.standard.set(-1, forKey: "AppleAccentColor")
-    UserDefaults.standard.set("0.847059 0.847059 0.862745 Graphite", forKey: "AppleHighlightColor")
+    // Clear any previously saved Graphite overrides so macOS renders native
+    // red/yellow/green window traffic lights while our custom AbraTheme controls
+    // keep all in-app UI crisp monochrome.
+    UserDefaults.standard.removeObject(forKey: "AppleAccentColor")
+    UserDefaults.standard.removeObject(forKey: "AppleHighlightColor")
     UserDefaults.standard.removeObject(forKey: "AppleAquaColorVariant")
 
     let app = NSApplication.shared

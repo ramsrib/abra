@@ -1,6 +1,7 @@
-// LibraryPanes.swift — History (list + inspector with audio playback, Copy, and
-// Correct), Dictionary (native Table + add-rule popover), and Memory (native
-// Table with relative dates, multi-select, and confirmed bulk Forget).
+// LibraryPanes.swift — High-contrast monochrome History (custom list +
+// inspector with audio playback, Copy, and Correct), Dictionary, and Memory
+// panes sharing a fixed 52pt toolbar bar (zero layout jump on selection or
+// pane switching) and custom hover/selection tables with zero blue highlights.
 
 import AppKit
 import SwiftUI
@@ -19,6 +20,7 @@ struct HistoryPane: View {
     @State private var copiedClipId: Int? = nil
     @State private var statusMessage: String? = nil
     @State private var errorMessage: String? = nil
+    @FocusState private var listFocused: Bool
 
     private var filteredClips: [RecentClipItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -38,7 +40,7 @@ struct HistoryPane: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                SearchFieldRepresentable(
+                AbraSearchField(
                     text: $searchText,
                     placeholder: "Search",
                     focusNonce: store.selectedPane == .history ? store.focusSearchNonce : 0
@@ -54,11 +56,13 @@ struct HistoryPane: View {
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(AbraTheme.ink)
                     }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 52)
             .background(AbraTheme.cardRaised)
+            .animation(.snappy(duration: 0.16), value: statusMessage)
 
             Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
@@ -132,60 +136,63 @@ struct HistoryPane: View {
     }
 
     private var historyListColumn: some View {
-        List(selection: $selectedId) {
-            ForEach(filteredClips) { clip in
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(clip.displayText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(AbraTheme.ink)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 5) {
-                        if !clip.project.isEmpty {
-                            Text(clip.project)
-                                .fontWeight(.medium)
-                            Text("·")
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(filteredClips) { clip in
+                        HistoryListRow(
+                            clip: clip,
+                            selected: selectedClip?.clipId == clip.clipId
+                        ) {
+                            listFocused = true
+                            withAnimation(.snappy(duration: 0.14)) {
+                                selectedId = clip.clipId
+                            }
                         }
-                        if !clip.relativeAge.isEmpty {
-                            Text(clip.relativeAge)
-                            Text("·")
-                        }
-                        Text(String(format: "%.1fs", clip.durationS))
-                        Spacer(minLength: 4)
-                        if !clip.corrected.isEmpty {
-                            Text("EDITED")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(AbraTheme.ink2)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 4))
-                        }
+                        .id(clip.clipId)
                     }
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(AbraTheme.ink3)
-                }
-                .padding(.vertical, 6)
-                .tag(clip.clipId)
-            }
 
-            if store.recentNextCursor != nil {
-                HStack {
-                    Text("Showing \(store.recentClips.count) of \(max(store.recentTotal, store.recentClips.count))")
-                        .font(.system(size: 12, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(AbraTheme.ink3)
-                    Spacer()
-                    Button("Load more") { store.onLoadMoreHistory?() }
-                        .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                    if store.recentNextCursor != nil {
+                        HStack {
+                            Text("Showing \(store.recentClips.count) of \(max(store.recentTotal, store.recentClips.count))")
+                                .font(.system(size: 12, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(AbraTheme.ink3)
+                            Spacer()
+                            Button("Load more") { store.onLoadMoreHistory?() }
+                                .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+                    }
                 }
-                .padding(.vertical, 6)
+                .padding(10)
+            }
+            .background(AbraTheme.listTrack)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($listFocused)
+            .onKeyPress(.upArrow) {
+                moveHistorySelection(delta: -1, proxy: proxy)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                moveHistorySelection(delta: 1, proxy: proxy)
+                return .handled
             }
         }
-        .listStyle(.inset)
-        .scrollContentBackground(.hidden)
-        .background(AbraTheme.card)
+    }
+
+    private func moveHistorySelection(delta: Int, proxy: ScrollViewProxy) {
+        guard !filteredClips.isEmpty else { return }
+        let curId = selectedClip?.clipId
+        let curIdx = curId.flatMap { id in filteredClips.firstIndex { $0.clipId == id } } ?? 0
+        let nextIdx = min(max(curIdx + delta, 0), filteredClips.count - 1)
+        let targetId = filteredClips[nextIdx].clipId
+        withAnimation(.snappy(duration: 0.14)) {
+            selectedId = targetId
+            proxy.scrollTo(targetId)
+        }
     }
 
     @ViewBuilder
@@ -368,25 +375,166 @@ struct HistoryPane: View {
     }
 }
 
-// MARK: - Dictionary Pane (Native Table + Add Popover)
+private struct HistoryListRow: View {
+    let clip: RecentClipItem
+    let selected: Bool
+    let onSelect: () -> Void
+
+    @State private var hovered = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 9) {
+                Capsule()
+                    .fill(selected ? AbraTheme.ink : Color.clear)
+                    .frame(width: 3, height: 34)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(clip.displayText)
+                        .font(.system(size: 13, weight: selected ? .medium : .regular))
+                        .foregroundStyle(AbraTheme.ink)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 5) {
+                        if !clip.project.isEmpty {
+                            Text(clip.project)
+                                .fontWeight(.medium)
+                                .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
+                            Text("·")
+                        }
+                        if !clip.relativeAge.isEmpty {
+                            Text(clip.relativeAge)
+                            Text("·")
+                        }
+                        Text(String(format: "%.1fs", clip.durationS))
+                        Spacer(minLength: 4)
+                        if !clip.corrected.isEmpty {
+                            Text("EDITED")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(AbraTheme.ink2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(AbraTheme.ink3)
+                }
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        selected
+                            ? AbraTheme.card
+                            : (hovered ? AbraTheme.card.opacity(0.65) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        selected
+                            ? AbraTheme.hairlineStrong
+                            : (hovered ? AbraTheme.hairline : Color.clear),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: selected && scheme == .light ? Color.black.opacity(0.055) : Color.clear,
+                radius: 3,
+                y: 1
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.snappy(duration: 0.14), value: hovered)
+        .animation(.snappy(duration: 0.15), value: selected)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+// MARK: - Shared Monochrome Sortable Table Header Button
+
+private struct SortableColumnHeader: View {
+    let title: String
+    let active: Bool
+    let ascending: Bool
+    var alignment: Alignment = .leading
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if alignment == .trailing { Spacer(minLength: 0) }
+                Text(title.uppercased())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.75)
+                    .foregroundStyle(active || hovered ? AbraTheme.ink : AbraTheme.ink3)
+                if active {
+                    Image(systemName: ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(AbraTheme.ink)
+                }
+                if alignment == .leading { Spacer(minLength: 0) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+// MARK: - Dictionary Pane (Custom Monochrome Sortable Table + Fixed 52pt Bar)
+
+private enum DictSortField { case heard, replacement, source }
 
 struct DictionaryPane: View {
     @ObservedObject var store: AbraStore
 
     @State private var searchText = ""
     @State private var selection: Set<String> = []
-    @State private var sortOrder = [KeyPathComparator(\DictRule.heard)]
+    @State private var lastAnchorId: String? = nil
+    @State private var sortField: DictSortField = .heard
+    @State private var sortAscending: Bool = true
     @State private var showAddPopover = false
     @State private var newHeard = ""
     @State private var newReplacement = ""
     @State private var dictError: String? = nil
+    @FocusState private var tableFocused: Bool
 
     private var rows: [DictRule] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = q.isEmpty ? store.dictRules : store.dictRules.filter {
             $0.heard.lowercased().contains(q) || $0.replacement.lowercased().contains(q)
         }
-        return filtered.sorted(using: sortOrder)
+        return filtered.sorted { a, b in
+            let ord: ComparisonResult
+            switch sortField {
+            case .heard:
+                ord = a.heard.localizedCaseInsensitiveCompare(b.heard)
+            case .replacement:
+                ord = a.replacement.localizedCaseInsensitiveCompare(b.replacement)
+            case .source:
+                if a.builtin != b.builtin {
+                    ord = !a.builtin ? .orderedAscending : .orderedDescending
+                } else {
+                    ord = a.heard.localizedCaseInsensitiveCompare(b.heard)
+                }
+            }
+            if ord != .orderedSame {
+                return sortAscending ? (ord == .orderedAscending) : (ord == .orderedDescending)
+            }
+            return a.id < b.id
+        }
     }
 
     private var deletableSelected: [DictRule] {
@@ -395,8 +543,9 @@ struct DictionaryPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Fixed 52pt toolbar bar (matches History, Review, Memory pixel-for-pixel)
             HStack(spacing: 10) {
-                SearchFieldRepresentable(
+                AbraSearchField(
                     text: $searchText,
                     placeholder: "Search",
                     focusNonce: store.selectedPane == .dictionary ? store.focusSearchNonce : 0
@@ -412,6 +561,7 @@ struct DictionaryPane: View {
                         Label("Delete (\(deletableSelected.count))", systemImage: "trash")
                     }
                     .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
 
                 Button {
@@ -425,8 +575,9 @@ struct DictionaryPane: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 52)
             .background(AbraTheme.cardRaised)
+            .animation(.snappy(duration: 0.16), value: deletableSelected.count)
 
             Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
@@ -458,46 +609,138 @@ struct DictionaryPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(AbraTheme.canvas)
             } else {
-                Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                    TableColumn("Heard", value: \.heard) { rule in
-                        Text(rule.heard)
-                            .foregroundStyle(rule.builtin ? AbraTheme.ink3 : AbraTheme.ink)
+                VStack(spacing: 0) {
+                    // Fixed 36pt column header bar
+                    HStack(spacing: 12) {
+                        Spacer().frame(width: 11)
+                        SortableColumnHeader(
+                            title: "Heard",
+                            active: sortField == .heard,
+                            ascending: sortAscending
+                        ) { toggleSort(.heard) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        SortableColumnHeader(
+                            title: "Replace with",
+                            active: sortField == .replacement,
+                            ascending: sortAscending
+                        ) { toggleSort(.replacement) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        SortableColumnHeader(
+                            title: "Source",
+                            active: sortField == .source,
+                            ascending: sortAscending,
+                            alignment: .trailing
+                        ) { toggleSort(.source) }
+                        .frame(width: 96, alignment: .trailing)
                     }
-                    TableColumn("Replace with", value: \.replacement) { rule in
-                        Text(rule.replacement)
-                            .fontWeight(rule.builtin ? .regular : .semibold)
-                            .foregroundStyle(rule.builtin ? AbraTheme.ink2 : AbraTheme.ink)
-                    }
-                    TableColumn("Source") { rule in
-                        Text(rule.builtin ? "Built-in" : "You")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(rule.builtin ? AbraTheme.ink3 : AbraTheme.ink2)
-                    }
-                    .width(min: 72, ideal: 92, max: 112)
-                }
-                .tableStyle(.inset(alternatesRowBackgrounds: false))
-                .scrollContentBackground(.hidden)
-                .background(AbraTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(AbraTheme.hairline, lineWidth: 1)
-                )
-                .padding(16)
-                .background(AbraTheme.canvas)
-                .contextMenu(forSelectionType: DictRule.ID.self) { ids in
-                    let targets = rows.filter { ids.contains($0.id) && !$0.builtin }
-                    if !targets.isEmpty {
-                        Button("Delete \(targets.count == 1 ? "Rule" : "\(targets.count) Rules")", role: .destructive) {
-                            deleteSelected(targets)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(AbraTheme.cardRaised)
+
+                    Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(rows) { rule in
+                                    DictTableRow(
+                                        rule: rule,
+                                        selected: selection.contains(rule.id),
+                                        onSelect: { handleRowClick(rule.id) }
+                                    )
+                                    .id(rule.id)
+                                    .contextMenu {
+                                        let targets = selection.contains(rule.id)
+                                            ? deletableSelected
+                                            : (rule.builtin ? [] : [rule])
+                                        if !targets.isEmpty {
+                                            Button(
+                                                "Delete \(targets.count == 1 ? "Rule" : "\(targets.count) Rules")",
+                                                role: .destructive
+                                            ) {
+                                                deleteSelected(targets)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(6)
+                        }
+                        .background(AbraTheme.card)
+                        .onChange(of: lastAnchorId) { _, id in
+                            if let id {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    proxy.scrollTo(id)
+                                }
+                            }
                         }
                     }
                 }
-                .onDeleteCommand {
-                    if !deletableSelected.isEmpty {
-                        deleteSelected(deletableSelected)
-                    }
+                .abraCard(radius: 12)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($tableFocused)
+                .onKeyPress(.upArrow) {
+                    moveDictSelection(delta: -1)
+                    return .handled
                 }
+                .onKeyPress(.downArrow) {
+                    moveDictSelection(delta: 1)
+                    return .handled
+                }
+                .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
+                    guard tableFocused, !showAddPopover, press.modifiers.isEmpty, !deletableSelected.isEmpty else {
+                        return .ignored
+                    }
+                    deleteSelected(deletableSelected)
+                    return .handled
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
+            }
+        }
+    }
+
+    private func toggleSort(_ field: DictSortField) {
+        withAnimation(.snappy(duration: 0.14)) {
+            if sortField == field { sortAscending.toggle() }
+            else { sortField = field; sortAscending = true }
+        }
+    }
+
+    private func moveDictSelection(delta: Int) {
+        guard !rows.isEmpty else { return }
+        let curId = lastAnchorId ?? selection.first
+        let curIdx = curId.flatMap { id in rows.firstIndex { $0.id == id } } ?? (delta > 0 ? -1 : rows.count)
+        let nextIdx = min(max(curIdx + delta, 0), rows.count - 1)
+        let targetId = rows[nextIdx].id
+        withAnimation(.snappy(duration: 0.14)) {
+            selection = [targetId]
+            lastAnchorId = targetId
+        }
+    }
+
+    private func handleRowClick(_ id: String) {
+        tableFocused = true
+        let mods = NSEvent.modifierFlags
+        withAnimation(.snappy(duration: 0.14)) {
+            if mods.contains(.command) {
+                if selection.contains(id) { selection.remove(id) }
+                else { selection.insert(id) }
+                lastAnchorId = id
+            } else if mods.contains(.shift),
+                      let anchor = lastAnchorId,
+                      let aIdx = rows.firstIndex(where: { $0.id == anchor }),
+                      let bIdx = rows.firstIndex(where: { $0.id == id }) {
+                let lo = min(aIdx, bIdx)
+                let hi = max(aIdx, bIdx)
+                selection = Set(rows[lo...hi].map(\.id))
+            } else {
+                selection = selection == [id] ? [] : [id]
+                lastAnchorId = id
             }
         }
     }
@@ -507,10 +750,22 @@ struct DictionaryPane: View {
             Text("Add dictionary rule")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(AbraTheme.ink)
-            TextField("Heard (e.g. ctu)", text: $newHeard)
-                .textFieldStyle(.roundedBorder)
-            TextField("Replace with (e.g. CPU)", text: $newReplacement)
-                .textFieldStyle(.roundedBorder)
+            TextField("", text: $newHeard, prompt: Text("Heard (e.g. ctu)").foregroundStyle(AbraTheme.ink3))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(AbraTheme.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+            TextField("", text: $newReplacement, prompt: Text("Replace with (e.g. CPU)").foregroundStyle(AbraTheme.ink3))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(AbraTheme.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
                 .onSubmit { addRule() }
             HStack {
                 Spacer()
@@ -556,17 +811,80 @@ struct DictionaryPane: View {
     }
 }
 
-// MARK: - Memory Pane (Native Table)
+private struct DictTableRow: View {
+    let rule: DictRule
+    let selected: Bool
+    let onSelect: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 12) {
+                Capsule()
+                    .fill(selected ? AbraTheme.ink : Color.clear)
+                    .frame(width: 3, height: 18)
+
+                Text(rule.heard)
+                    .font(.system(size: 13))
+                    .foregroundStyle(rule.builtin ? (selected ? AbraTheme.ink2 : AbraTheme.ink3) : AbraTheme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(rule.replacement)
+                    .font(.system(size: 13, weight: rule.builtin ? .regular : .semibold))
+                    .foregroundStyle(rule.builtin ? (selected ? AbraTheme.ink : AbraTheme.ink2) : AbraTheme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(rule.builtin ? "Built-in" : "You")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(selected ? AbraTheme.ink2 : (rule.builtin ? AbraTheme.ink3 : AbraTheme.ink2))
+                    .frame(width: 96, alignment: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        selected
+                            ? AbraTheme.fillMid
+                            : (hovered ? AbraTheme.fillSubtle : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        selected ? AbraTheme.hairlineStrong : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.snappy(duration: 0.13), value: hovered)
+        .animation(.snappy(duration: 0.14), value: selected)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+// MARK: - Memory Pane (Custom Monochrome Sortable Table + Fixed 52pt Bar)
+
+private enum MemorySortField { case heard, corrected, project, count, lastSeen, source }
 
 struct MemoryPane: View {
     @ObservedObject var store: AbraStore
 
     @State private var searchText = ""
     @State private var selection: Set<Int> = []
-    @State private var sortOrder = [KeyPathComparator(\MemoryEntry.count, order: .reverse)]
+    @State private var lastAnchorId: Int? = nil
+    @State private var sortField: MemorySortField = .count
+    @State private var sortAscending: Bool = false
     @State private var confirmForgetIds: Set<Int> = []
     @State private var showForgetConfirm = false
     @State private var errorMessage: String? = nil
+    @FocusState private var tableFocused: Bool
 
     private var rows: [MemoryEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -575,7 +893,31 @@ struct MemoryPane: View {
                 || $0.corrected.lowercased().contains(q)
                 || $0.contextHint.lowercased().contains(q)
         }
-        return filtered.sorted(using: sortOrder)
+        return filtered.sorted { a, b in
+            let ord: ComparisonResult
+            switch sortField {
+            case .heard:
+                ord = a.heard.localizedCaseInsensitiveCompare(b.heard)
+            case .corrected:
+                ord = a.corrected.localizedCaseInsensitiveCompare(b.corrected)
+            case .project:
+                ord = a.contextHint.localizedCaseInsensitiveCompare(b.contextHint)
+            case .count:
+                if a.count != b.count {
+                    ord = a.count < b.count ? .orderedAscending : .orderedDescending
+                } else {
+                    ord = a.heard.localizedCaseInsensitiveCompare(b.heard)
+                }
+            case .lastSeen:
+                ord = a.lastSeenAt.compare(b.lastSeenAt)
+            case .source:
+                ord = a.source.compare(b.source)
+            }
+            if ord != .orderedSame {
+                return sortAscending ? (ord == .orderedAscending) : (ord == .orderedDescending)
+            }
+            return a.id < b.id
+        }
     }
 
     private var visibleSelection: Set<Int> {
@@ -585,8 +927,9 @@ struct MemoryPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Fixed 52pt toolbar bar — Forget button fades in without shifting table below
             HStack(spacing: 10) {
-                SearchFieldRepresentable(
+                AbraSearchField(
                     text: $searchText,
                     placeholder: "Search",
                     focusNonce: store.selectedPane == .memory ? store.focusSearchNonce : 0
@@ -602,11 +945,13 @@ struct MemoryPane: View {
                         Label("Forget (\(visibleSelection.count))", systemImage: "trash")
                     }
                     .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 52)
             .background(AbraTheme.cardRaised)
+            .animation(.snappy(duration: 0.16), value: visibleSelection.count)
 
             Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
@@ -654,65 +999,122 @@ struct MemoryPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(AbraTheme.canvas)
             } else {
-                Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                    TableColumn("Heard", value: \.heard) { entry in
-                        Text(entry.heard)
-                            .foregroundStyle(AbraTheme.ink2)
+                VStack(spacing: 0) {
+                    // Exact same 36pt header bar as DictionaryPane (zero jump when switching!)
+                    HStack(spacing: 12) {
+                        Spacer().frame(width: 11)
+                        SortableColumnHeader(
+                            title: "Heard",
+                            active: sortField == .heard,
+                            ascending: sortAscending
+                        ) { toggleSort(.heard) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        SortableColumnHeader(
+                            title: "Replace with",
+                            active: sortField == .corrected,
+                            ascending: sortAscending
+                        ) { toggleSort(.corrected) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        SortableColumnHeader(
+                            title: "Project",
+                            active: sortField == .project,
+                            ascending: sortAscending
+                        ) { toggleSort(.project) }
+                        .frame(width: 88, alignment: .leading)
+
+                        SortableColumnHeader(
+                            title: "Uses",
+                            active: sortField == .count,
+                            ascending: sortAscending,
+                            alignment: .trailing
+                        ) { toggleSort(.count) }
+                        .frame(width: 52, alignment: .trailing)
+
+                        SortableColumnHeader(
+                            title: "Seen",
+                            active: sortField == .lastSeen,
+                            ascending: sortAscending,
+                            alignment: .trailing
+                        ) { toggleSort(.lastSeen) }
+                        .frame(width: 64, alignment: .trailing)
+
+                        SortableColumnHeader(
+                            title: "Source",
+                            active: sortField == .source,
+                            ascending: sortAscending,
+                            alignment: .trailing
+                        ) { toggleSort(.source) }
+                        .frame(width: 86, alignment: .trailing)
                     }
-                    TableColumn("Replace with", value: \.corrected) { entry in
-                        Text(entry.corrected)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(AbraTheme.ink)
-                    }
-                    TableColumn("Project", value: \.contextHint) { entry in
-                        Text(entry.contextHint.isEmpty ? "—" : entry.contextHint)
-                            .foregroundStyle(AbraTheme.ink2)
-                    }
-                    .width(min: 70, ideal: 96, max: 130)
-                    TableColumn("Uses", value: \.count) { entry in
-                        Text("\(entry.count)")
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(AbraTheme.ink2)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                    .width(min: 44, ideal: 54, max: 68)
-                    TableColumn("Last seen", value: \.lastSeenAt) { entry in
-                        Text(formatMemoryDate(entry.lastSeenAt))
-                            .font(.system(size: 12, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(AbraTheme.ink3)
-                            .help(String(entry.lastSeenAt.prefix(19)))
-                    }
-                    .width(min: 70, ideal: 86, max: 108)
-                    TableColumn("Learned from", value: \.source) { entry in
-                        Text(prettySource(entry.source))
-                            .font(.system(size: 12))
-                            .foregroundStyle(AbraTheme.ink3)
-                    }
-                    .width(min: 80, ideal: 96, max: 118)
-                }
-                .tableStyle(.inset(alternatesRowBackgrounds: false))
-                .scrollContentBackground(.hidden)
-                .background(AbraTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(AbraTheme.hairline, lineWidth: 1)
-                )
-                .padding(16)
-                .background(AbraTheme.canvas)
-                .contextMenu(forSelectionType: MemoryEntry.ID.self) { ids in
-                    let targets = ids.intersection(Set(rows.map(\.id)))
-                    if !targets.isEmpty {
-                        Button("Forget \(targets.count == 1 ? "Correction" : "\(targets.count) Corrections")", role: .destructive) {
-                            requestForget(targets)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(AbraTheme.cardRaised)
+
+                    Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(rows) { entry in
+                                    MemoryTableRow(
+                                        entry: entry,
+                                        dateText: formatMemoryDate(entry.lastSeenAt),
+                                        sourceText: prettySource(entry.source),
+                                        selected: selection.contains(entry.id),
+                                        onSelect: { handleRowClick(entry.id) }
+                                    )
+                                    .id(entry.id)
+                                    .contextMenu {
+                                        let targets = selection.contains(entry.id)
+                                            ? visibleSelection
+                                            : [entry.id]
+                                        if !targets.isEmpty {
+                                            Button(
+                                                "Forget \(targets.count == 1 ? "Correction" : "\(targets.count) Corrections")",
+                                                role: .destructive
+                                            ) {
+                                                requestForget(targets)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(6)
+                        }
+                        .background(AbraTheme.card)
+                        .onChange(of: lastAnchorId) { _, id in
+                            if let id {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    proxy.scrollTo(id)
+                                }
+                            }
                         }
                     }
                 }
-                .onDeleteCommand {
-                    if !visibleSelection.isEmpty { requestForget(visibleSelection) }
+                .abraCard(radius: 12)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($tableFocused)
+                .onKeyPress(.upArrow) {
+                    moveMemorySelection(delta: -1)
+                    return .handled
                 }
+                .onKeyPress(.downArrow) {
+                    moveMemorySelection(delta: 1)
+                    return .handled
+                }
+                .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { press in
+                    guard tableFocused, !showForgetConfirm, press.modifiers.isEmpty, !visibleSelection.isEmpty else {
+                        return .ignored
+                    }
+                    requestForget(visibleSelection)
+                    return .handled
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
             }
         }
         .confirmationDialog(
@@ -729,6 +1131,50 @@ struct MemoryPane: View {
             }
         } message: {
             Text("These phrases will no longer be suggested during AI cleanup.")
+        }
+    }
+
+    private func toggleSort(_ field: MemorySortField) {
+        withAnimation(.snappy(duration: 0.14)) {
+            if sortField == field { sortAscending.toggle() }
+            else {
+                sortField = field
+                sortAscending = (field != .count && field != .lastSeen)
+            }
+        }
+    }
+
+    private func moveMemorySelection(delta: Int) {
+        guard !rows.isEmpty else { return }
+        let curId = lastAnchorId ?? visibleSelection.first
+        let curIdx = curId.flatMap { id in rows.firstIndex { $0.id == id } } ?? (delta > 0 ? -1 : rows.count)
+        let nextIdx = min(max(curIdx + delta, 0), rows.count - 1)
+        let targetId = rows[nextIdx].id
+        withAnimation(.snappy(duration: 0.14)) {
+            selection = [targetId]
+            lastAnchorId = targetId
+        }
+    }
+
+    private func handleRowClick(_ id: Int) {
+        tableFocused = true
+        let mods = NSEvent.modifierFlags
+        withAnimation(.snappy(duration: 0.14)) {
+            if mods.contains(.command) {
+                if selection.contains(id) { selection.remove(id) }
+                else { selection.insert(id) }
+                lastAnchorId = id
+            } else if mods.contains(.shift),
+                      let anchor = lastAnchorId,
+                      let aIdx = rows.firstIndex(where: { $0.id == anchor }),
+                      let bIdx = rows.firstIndex(where: { $0.id == id }) {
+                let lo = min(aIdx, bIdx)
+                let hi = max(aIdx, bIdx)
+                selection = Set(rows[lo...hi].map(\.id))
+            } else {
+                selection = selection == [id] ? [] : [id]
+                lastAnchorId = id
+            }
         }
     }
 
@@ -763,5 +1209,85 @@ struct MemoryPane: View {
             }
         }
         selection.subtract(ids)
+    }
+}
+
+private struct MemoryTableRow: View {
+    let entry: MemoryEntry
+    let dateText: String
+    let sourceText: String
+    let selected: Bool
+    let onSelect: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 12) {
+                Capsule()
+                    .fill(selected ? AbraTheme.ink : Color.clear)
+                    .frame(width: 3, height: 18)
+
+                Text(entry.heard)
+                    .font(.system(size: 13))
+                    .foregroundStyle(AbraTheme.ink2)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(entry.corrected)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AbraTheme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(entry.contextHint.isEmpty ? "—" : entry.contextHint)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(AbraTheme.ink2)
+                    .lineLimit(1)
+                    .frame(width: 88, alignment: .leading)
+
+                Text("\(entry.count)")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(AbraTheme.ink2)
+                    .frame(width: 52, alignment: .trailing)
+
+                Text(dateText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
+                    .help(String(entry.lastSeenAt.prefix(19)))
+                    .frame(width: 64, alignment: .trailing)
+
+                Text(sourceText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(selected ? AbraTheme.ink2 : AbraTheme.ink3)
+                    .lineLimit(1)
+                    .frame(width: 86, alignment: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        selected
+                            ? AbraTheme.fillMid
+                            : (hovered ? AbraTheme.fillSubtle : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        selected ? AbraTheme.hairlineStrong : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.snappy(duration: 0.13), value: hovered)
+        .animation(.snappy(duration: 0.14), value: selected)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }
