@@ -138,6 +138,19 @@ class LearningConfig:
     teacher_timeout_s: int = 60
     teacher_gate_enabled: bool = True
     teacher_gate_model: str = DEFAULT_TEACHER_GATE_MODEL
+    auto_teacher: bool = False
+    auto_teacher_interval_h: float = 6.0
+    auto_teacher_batch: int = 30
+    auto_finetune: bool = False
+    auto_finetune_cooldown_h: float = 24.0
+    auto_finetune_min_new_clips: int = 25
+
+
+def _strict_bool(val: object, *, field: str) -> bool:
+    """Require an actual JSON/TOML boolean (prevents `bool('false') == True`)."""
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"invalid boolean for {field}: expected true or false")
 
 
 @dataclass(frozen=True)
@@ -147,6 +160,7 @@ class AbraConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
+    minimal: bool = False
 
     def as_minimal(self, *, use_parakeet: bool = False) -> AbraConfig:
         """Return a bare-minimum, local-only, lowest-overhead config."""
@@ -160,7 +174,13 @@ class AbraConfig:
             repair=replace(self.repair, enabled=False, provider="none"),
             context=replace(self.context, enabled=False),
             memory=replace(self.memory, enabled=False),
-            learning=replace(self.learning, edit_watcher=False),
+            learning=replace(
+                self.learning,
+                edit_watcher=False,
+                auto_teacher=False,
+                auto_finetune=False,
+            ),
+            minimal=True,
         )
 
 
@@ -252,9 +272,13 @@ def load_config(path: Path | None = None) -> AbraConfig:
         keep_warm=bool(s.get("keep_warm", True)),
     )
 
+    def _toml_bool(tbl: dict, key: str, default: bool) -> bool:
+        val = tbl.get(key)
+        return val if isinstance(val, bool) else default
+
     rep_enabled = _truthy(os.environ.get("ABRA_REPAIR_ENABLED"))
     if rep_enabled is None:
-        rep_enabled = bool(r.get("enabled", False))
+        rep_enabled = _toml_bool(r, "enabled", False)
     saved_provider = str(r.get("provider", "none"))
     saved_base_url = str(r.get("base_url", ""))
     env_provider = os.environ.get("ABRA_REPAIR_PROVIDER")
@@ -286,22 +310,22 @@ def load_config(path: Path | None = None) -> AbraConfig:
 
     ctx_enabled = _truthy(os.environ.get("ABRA_CONTEXT_ENABLED"))
     if ctx_enabled is None:
-        ctx_enabled = bool(c.get("enabled", True))
+        ctx_enabled = _toml_bool(c, "enabled", True)
     temple_sock = Path(
         os.environ.get("ABRA_TEMPLE_SOCKET", c.get("temple_socket", str(DEFAULT_TEMPLE_SOCKET)))
     ).expanduser()
     context = ContextConfig(
         enabled=ctx_enabled,
         temple_socket=temple_sock,
-        include_git_files=bool(c.get("include_git_files", True)),
-        include_recent_turns=bool(c.get("include_recent_turns", True)),
-        include_screen_lines=bool(c.get("include_screen_lines", False)),
+        include_git_files=_toml_bool(c, "include_git_files", True),
+        include_recent_turns=_toml_bool(c, "include_recent_turns", True),
+        include_screen_lines=_toml_bool(c, "include_screen_lines", False),
         max_context_chars=int(c.get("max_context_chars", 1200)),
     )
 
     mem_enabled = _truthy(os.environ.get("ABRA_MEMORY_ENABLED"))
     if mem_enabled is None:
-        mem_enabled = bool(m.get("enabled", True))
+        mem_enabled = _toml_bool(m, "enabled", True)
     mem_path = Path(
         os.environ.get("ABRA_MEMORY_DB", m.get("path", str(ABRA_HOME / "memory.db")))
     ).expanduser()
@@ -313,10 +337,16 @@ def load_config(path: Path | None = None) -> AbraConfig:
 
     ew_enabled = _truthy(os.environ.get("ABRA_EDIT_WATCHER"))
     if ew_enabled is None:
-        ew_enabled = bool(ln.get("edit_watcher", True))
+        ew_enabled = _toml_bool(ln, "edit_watcher", True)
     gate_enabled = _truthy(os.environ.get("ABRA_TEACHER_GATE"))
     if gate_enabled is None:
-        gate_enabled = bool(ln.get("teacher_gate_enabled", True))
+        gate_enabled = _toml_bool(ln, "teacher_gate_enabled", True)
+    auto_teacher = _truthy(os.environ.get("ABRA_AUTO_TEACHER"))
+    if auto_teacher is None:
+        auto_teacher = _toml_bool(ln, "auto_teacher", False)
+    auto_finetune = _truthy(os.environ.get("ABRA_AUTO_FINETUNE"))
+    if auto_finetune is None:
+        auto_finetune = _toml_bool(ln, "auto_finetune", False)
     learning = LearningConfig(
         edit_watcher=ew_enabled,
         edit_watch_timeout_s=int(ln.get("edit_watch_timeout_s", 120)),
@@ -328,13 +358,19 @@ def load_config(path: Path | None = None) -> AbraConfig:
         teacher_gate_model=str(
             os.environ.get("ABRA_TEACHER_GATE_MODEL", ln.get("teacher_gate_model", DEFAULT_TEACHER_GATE_MODEL))
         ),
+        auto_teacher=auto_teacher,
+        auto_teacher_interval_h=max(0.25, float(ln.get("auto_teacher_interval_h", 6.0))),
+        auto_teacher_batch=max(1, min(100, int(ln.get("auto_teacher_batch", 30)))),
+        auto_finetune=auto_finetune,
+        auto_finetune_cooldown_h=max(1.0, float(ln.get("auto_finetune_cooldown_h", 24.0))),
+        auto_finetune_min_new_clips=max(1, int(ln.get("auto_finetune_min_new_clips", 25))),
     )
 
     cfg = AbraConfig(stt=stt, repair=repair, context=context, memory=memory, learning=learning)
 
     minimal = _truthy(os.environ.get("ABRA_MINIMAL"))
     if minimal is None:
-        minimal = bool(raw.get("minimal", False))
+        minimal = _toml_bool(raw, "minimal", False)
     if minimal:
         cfg = cfg.as_minimal()
 
@@ -436,6 +472,8 @@ _ALLOWED_CONFIG_UPDATES: dict[str, tuple[str, str, type]] = {
     "include_screen_lines": ("context", "include_screen_lines", bool),
     "memory_enabled": ("memory", "enabled", bool),
     "edit_watcher_enabled": ("learning", "edit_watcher", bool),
+    "auto_teacher_enabled": ("learning", "auto_teacher", bool),
+    "auto_finetune_enabled": ("learning", "auto_finetune", bool),
 }
 
 
@@ -465,7 +503,7 @@ def save_config_updates(updates: dict, path: Path | None = None) -> Path:
                     raise ValueError(f"unsupported config key: {key!r}")
                 section, field_name, expected_type = spec
                 if expected_type is bool:
-                    coerced = bool(val)
+                    coerced = _strict_bool(val, field=key)
                 elif expected_type is str:
                     coerced = str(val).strip()
                 else:
@@ -562,6 +600,76 @@ def save_config_updates(updates: dict, path: Path | None = None) -> Path:
     return cfg_path
 
 
+def persisted_stt_model(path: Path | None = None) -> str:
+    """Return the persisted `[stt].model` from TOML on disk (ignoring env/CLI overrides)."""
+    cfg_path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    raw = _read_raw_toml(cfg_path)
+    stt_sec = raw.get("stt")
+    if isinstance(stt_sec, dict):
+        m = str(stt_sec.get("model", "")).strip()
+        if m:
+            return m
+    return DEFAULT_STT_MODEL
+
+
+def set_adapter_if_unset(
+    adapter_path: str,
+    *,
+    path: Path | None = None,
+    expected_model: str | None = None,
+) -> tuple[bool, str]:
+    """Atomically set `[stt].adapter` under the config lock ONLY if currently unset on disk
+    (and, when `expected_model` is provided, only if the persisted STT model matches).
+
+    Returns `(updated, persisted_adapter)` so callers never overwrite an adapter pin that
+    was saved concurrently via `config_set` since engine startup.
+    """
+    cfg_path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg_path.parent.name == ".abra":
+        try:
+            os.chmod(cfg_path.parent, 0o700)
+        except OSError:
+            pass
+
+    lock_path = cfg_path.parent / f".{cfg_path.name}.lock"
+    with lock_path.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = _read_raw_toml(cfg_path, strict=True)
+            stt_sec = raw.get("stt")
+            existing = str(stt_sec.get("adapter", "")).strip() if isinstance(stt_sec, dict) else ""
+            if existing:
+                return False, existing
+            if expected_model:
+                persisted_model = (
+                    str(stt_sec.get("model", "")).strip() if isinstance(stt_sec, dict) else ""
+                ) or DEFAULT_STT_MODEL
+                if persisted_model != expected_model.strip():
+                    return False, existing
+            if not isinstance(stt_sec, dict):
+                stt_sec = {}
+                raw["stt"] = stt_sec
+            clean = str(adapter_path).strip()
+            stt_sec["adapter"] = clean
+            text = _dump_toml(raw)
+            tmp = cfg_path.parent / f".{cfg_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, cfg_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+            return True, clean
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -> dict:
     """Return secret-free snake_case persisted config snapshot for Settings UI.
 
@@ -576,12 +684,16 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
     m = raw.get("memory") if isinstance(raw.get("memory"), dict) else {}
     ln = raw.get("learning") if isinstance(raw.get("learning"), dict) else {}
 
+    def _tb(tbl: dict, key: str, default: bool) -> bool:
+        val = tbl.get(key)
+        return val if isinstance(val, bool) else default
+
     stt_backend = str(s.get("backend", cfg.stt.backend))
     stt_model = str(s.get("model", _default_model_for_backend(stt_backend)))
     stt_adapter = str(s.get("adapter", cfg.stt.adapter))
-    stt_keep_warm = bool(s.get("keep_warm", True))
+    stt_keep_warm = _tb(s, "keep_warm", True)
 
-    rep_enabled = bool(r.get("enabled", False))
+    rep_enabled = _tb(r, "enabled", False)
     rep_provider = str(r.get("provider", "none"))
     if rep_provider == "groq":
         default_rep_model = DEFAULT_GROQ_REPAIR_MODEL
@@ -619,9 +731,12 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
     has_fallback_key = bool(
         rep_fb_provider and resolve_api_key(rep_fb_provider, rep_fb_key, base_url=rep_fb_url)
     )
+    teacher_provider = str(ln.get("teacher_provider", "gemini"))
+    teacher_api_key = str(ln.get("teacher_api_key", ""))
+    has_teacher_key = bool(resolve_api_key(teacher_provider, teacher_api_key))
     return {
         "config_path": str(cfg_path),
-        "minimal": bool(raw.get("minimal", False)),
+        "minimal": _tb(raw, "minimal", False),
         "stt_backend": stt_backend,
         "stt_model": stt_model,
         "stt_adapter": stt_adapter,
@@ -634,10 +749,13 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
         "repair_fallback_model": rep_fb_model,
         "has_repair_api_key": has_repair_key,
         "has_fallback_api_key": has_fallback_key,
-        "context_enabled": bool(c.get("enabled", True)),
-        "include_screen_lines": bool(c.get("include_screen_lines", False)),
-        "memory_enabled": bool(m.get("enabled", True)),
-        "edit_watcher_enabled": bool(ln.get("edit_watcher", True)),
+        "has_teacher_api_key": has_teacher_key,
+        "context_enabled": _tb(c, "enabled", True),
+        "include_screen_lines": _tb(c, "include_screen_lines", False),
+        "memory_enabled": _tb(m, "enabled", True),
+        "edit_watcher_enabled": _tb(ln, "edit_watcher", True),
+        "auto_teacher_enabled": _tb(ln, "auto_teacher", False),
+        "auto_finetune_enabled": _tb(ln, "auto_finetune", False),
         "active_adapter_exists": active_link.exists(),
         "active_adapter_name": active_name,
         "previous_adapter_exists": prev_link.exists(),

@@ -41,9 +41,12 @@ Errors: {"id": N, "ok": false, "error": "..."}.
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import json
+import signal
 import sys
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -52,11 +55,34 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from .config import AbraConfig, load_config, sanitized_config_dict, save_config_updates
+from .config import (
+    AbraConfig,
+    load_config,
+    persisted_stt_model,
+    sanitized_config_dict,
+    save_config_updates,
+    set_adapter_if_unset,
+)
 from .core import DEFAULT_CLIPS_DIR, Engine
+from .scheduler import LearningScheduler
 from .store import resolve_clips_dir
 from .stream import StreamSession
 from .stt import SAMPLE_RATE
+
+
+def _is_managed_active_adapter(configured_adapter: str) -> bool:
+    """True only when `stt.adapter` points at the managed `~/.abra/adapters/active` link."""
+    from .lora import DEFAULT_ADAPTERS_DIR
+
+    cur = (configured_adapter or "").strip()
+    if not cur:
+        return False
+    if cur == "~/.abra/adapters/active":
+        return True
+    try:
+        return Path(cur).expanduser() == (DEFAULT_ADAPTERS_DIR / "active").expanduser()
+    except OSError:
+        return False
 
 
 def handle_request(
@@ -65,6 +91,7 @@ def handle_request(
     *,
     streams: dict[str, StreamSession] | None = None,
     config_path: Path | None = None,
+    on_rollback_reload: object = None,
 ) -> dict:
     """Process one parsed protocol request and return the response dict."""
     rid = req.get("id")
@@ -332,13 +359,91 @@ def handle_request(
             "config": sanitized_config_dict(fresh_cfg, config_path=saved_path),
         }
     if cmd == "adapter_rollback":
-        from .lora import rollback_adapter
-        target = rollback_adapter()
+        from .lora import DEFAULT_ADAPTERS_DIR, rollback_adapter
+
+        sched = getattr(engine, "scheduler", None)
+        adapters_root = getattr(sched, "_adapters_dir", DEFAULT_ADAPTERS_DIR)
+        expected_base = (
+            engine.stt.model_id
+            if getattr(engine.stt, "backend_name", "") == "cohere"
+            else None
+        )
+        is_managed = _is_managed_active_adapter(engine.config.stt.adapter)
+        if is_managed and streams:
+            raise ValueError("cannot roll back voice model while dictation is active")
+
+        prev_live_adapter = getattr(engine.stt, "adapter_path", "") or ""
+
+        def _reload_before_commit(candidate: Path | None) -> None:
+            if not is_managed:
+                return
+            reload_target = str(candidate) if candidate else ""
+            if callable(on_rollback_reload):
+                reload_ok = bool(on_rollback_reload(reload_target))
+            else:
+                reload_ok = bool(engine.reload_adapter(reload_target))
+            if not reload_ok:
+                raise RuntimeError("failed to load previous voice adapter; active adapter unchanged")
+
+        def _restore_live_on_commit_error() -> None:
+            if not is_managed:
+                return
+            if callable(on_rollback_reload):
+                ok = bool(on_rollback_reload(prev_live_adapter))
+            else:
+                ok = bool(engine.reload_adapter(prev_live_adapter))
+            if not ok:
+                print(
+                    "abra-engine: warning — failed to restore live adapter after rollback commit error",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        # Validation, live reload, and symlink commit execute under one `_adapters_lock`.
+        target = rollback_adapter(
+            adapters_root,
+            expected_base_model=expected_base,
+            before_commit=_reload_before_commit,
+            on_commit_error=_restore_live_on_commit_error,
+            strict=True,
+        )
         return {
             "id": rid,
             "ok": True,
             "active_adapter": str(target) if target else "",
         }
+    if cmd == "learning_status":
+        sched = getattr(engine, "scheduler", None)
+        if sched is not None:
+            learning = sched.snapshot()
+        else:
+            tmp_sched = LearningScheduler(
+                store=engine.store,
+                learning_config=engine.config.learning,
+                vocab_provider=engine._vocab_terms,
+                last_activity_fn=lambda: engine._last_user_activity,
+                config_path=config_path,
+                model_id=engine.stt.model_id,
+                backend_name=getattr(engine.stt, "backend_name", ""),
+            )
+            learning = tmp_sched.snapshot()
+        return {"id": rid, "ok": True, "learning": learning}
+    if cmd == "learning_run_teacher":
+        if engine.config.minimal:
+            raise ValueError("background learning is disabled in minimal mode")
+        sched = getattr(engine, "scheduler", None)
+        if sched is None:
+            raise ValueError("background learning scheduler is not active")
+        started = sched.trigger_teacher_now()
+        return {"id": rid, "ok": True, "started": started, "learning": sched.snapshot()}
+    if cmd == "learning_run_finetune":
+        if engine.config.minimal:
+            raise ValueError("background learning is disabled in minimal mode")
+        sched = getattr(engine, "scheduler", None)
+        if sched is None:
+            raise ValueError("background learning scheduler is not active")
+        started = sched.trigger_finetune_now()
+        return {"id": rid, "ok": True, "started": started, "learning": sched.snapshot()}
     if cmd == "paste_confirmed":
         clip_id = req.get("clip_id")
         armed = bool(engine.confirm_paste(int(clip_id))) if clip_id is not None else False
@@ -504,32 +609,149 @@ def main() -> None:
     cfg = _apply_cli_overrides(load_config(args.config), args)
     clips_dir = None if args.no_save else resolve_clips_dir(args.save_clips, DEFAULT_CLIPS_DIR)
     engine = Engine.from_config(cfg, save_dir=clips_dir)
-    print(json.dumps({"event": "ready", "model": engine.model_id}), flush=True)
+    # Catch BOTH `--model` CLI flags AND `ABRA_MODEL` env overrides so a temporary
+    # model override can never promote or persist an adapter incompatible with config.toml.
+    model_override_mismatch = engine.stt.model_id.strip() != persisted_stt_model(args.config).strip()
 
+    stdout_lock = threading.Lock()
     streams: dict[str, StreamSession] = {}
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = None
-        try:
-            req = json.loads(line)
-            resp = handle_request(engine, req, streams=streams, config_path=args.config)
-        except json.JSONDecodeError as e:
-            resp = {"id": None, "ok": False, "error": f"bad request line: {e}"}
-        except ValueError as e:
-            resp = {
-                "id": req.get("id") if isinstance(req, dict) else None,
-                "ok": False,
-                "error": str(e),
-            }
-        except Exception as e:
-            resp = {
-                "id": req.get("id") if isinstance(req, dict) else None,
-                "ok": False,
-                "error": f"{type(e).__name__}: {e}",
-            }
-        print(json.dumps(resp), flush=True)
+    swap_lock = threading.Lock()
+    active_utterances = 0
+    pending_swap: list[tuple[str, bool]] = []  # (adapter_path, persist_active_if_unset)
+
+    def _emit(payload: dict) -> None:
+        line = json.dumps(payload, allow_nan=False)
+        with stdout_lock:
+            print(line, flush=True)
+
+    def _apply_swap_locked(target_path: str, *, persist_active_if_unset: bool) -> bool:
+        """Execute an adapter swap while `swap_lock` guarantees no stream is active."""
+        cur = (engine.config.stt.adapter or "").strip()
+        if persist_active_if_unset:
+            is_managed = _is_managed_active_adapter(cur)
+            should_activate = is_managed or (cfg.learning.auto_finetune and not cur)
+            if not should_activate:
+                return False
+            # Respect a pinned adapter or a different saved model written via config_set
+            # since startup so persisting `~/.abra/adapters/active` never breaks next launch.
+            try:
+                persisted_cfg = load_config(args.config)
+                persisted_adapter = (persisted_cfg.stt.adapter or "").strip()
+                if persisted_adapter and not _is_managed_active_adapter(persisted_adapter):
+                    return False
+                saved_model_matches = persisted_stt_model(args.config).strip() == engine.stt.model_id.strip()
+            except Exception:
+                saved_model_matches = False
+        else:
+            saved_model_matches = False
+        if not engine.reload_adapter(target_path):
+            return False
+        if persist_active_if_unset and cfg.learning.auto_finetune and not cur and saved_model_matches:
+            try:
+                updated, _ = set_adapter_if_unset(
+                    "~/.abra/adapters/active",
+                    path=args.config,
+                    expected_model=engine.stt.model_id,
+                )
+                if updated:
+                    engine.config = replace(
+                        engine.config, stt=replace(engine.config.stt, adapter="~/.abra/adapters/active")
+                    )
+            except Exception:
+                pass
+        return True
+
+    def _request_adapter_swap(target_path: str, *, persist_active_if_unset: bool) -> bool:
+        with swap_lock:
+            if streams or active_utterances > 0:
+                pending_swap[:] = [(target_path, persist_active_if_unset)]
+                return False
+            return _apply_swap_locked(target_path, persist_active_if_unset=persist_active_if_unset)
+
+    def _flush_pending_swap() -> None:
+        with swap_lock:
+            if streams or active_utterances > 0 or not pending_swap:
+                return
+            target_path, persist = pending_swap.pop(0)
+            _apply_swap_locked(target_path, persist_active_if_unset=persist)
+
+    scheduler = LearningScheduler(
+        store=engine.store,
+        learning_config=cfg.learning,
+        vocab_provider=engine._vocab_terms,
+        last_activity_fn=lambda: engine._last_user_activity,
+        is_busy_fn=lambda: engine.is_dictating() or bool(streams) or active_utterances > 0,
+        config_path=args.config,
+        model_id=engine.stt.model_id,
+        backend_name=(
+            "override"
+            if model_override_mismatch
+            else getattr(engine.stt, "backend_name", "")
+        ),
+        on_adapter_promoted=lambda path: _request_adapter_swap(path, persist_active_if_unset=True),
+    )
+    engine.scheduler = scheduler
+    scheduler.start()
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        # Ignore repeat signals so `finally:` retains single uninterruptible ownership
+        # of process-group termination and reaping.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    _emit({"event": "ready", "model": engine.model_id})
+
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = None
+            in_utterance_cmd = False
+            try:
+                req = json.loads(line)
+                cmd_name = req.get("cmd") if isinstance(req, dict) else None
+                if cmd_name in ("stream_start", "stream_chunk", "stream_end", "stream_abort", "transcribe"):
+                    if cmd_name in ("stream_start", "transcribe"):
+                        engine.mark_user_activity()
+                    with swap_lock:
+                        active_utterances += 1
+                    in_utterance_cmd = True
+                resp = handle_request(
+                    engine,
+                    req,
+                    streams=streams,
+                    config_path=args.config,
+                    on_rollback_reload=lambda p: _request_adapter_swap(p, persist_active_if_unset=False),
+                )
+            except json.JSONDecodeError as e:
+                resp = {"id": None, "ok": False, "error": f"bad request line: {e}"}
+            except ValueError as e:
+                resp = {
+                    "id": req.get("id") if isinstance(req, dict) else None,
+                    "ok": False,
+                    "error": str(e),
+                }
+            except Exception as e:
+                resp = {
+                    "id": req.get("id") if isinstance(req, dict) else None,
+                    "ok": False,
+                    "error": f"{type(e).__name__}: {e}",
+                }
+            finally:
+                if in_utterance_cmd:
+                    with swap_lock:
+                        active_utterances = max(0, active_utterances - 1)
+                    _flush_pending_swap()
+            _emit(resp)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        scheduler.stop(timeout_s=6.0)
 
 
 if __name__ == "__main__":

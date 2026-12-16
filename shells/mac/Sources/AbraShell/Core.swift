@@ -808,6 +808,7 @@ final class EngineClient {
     var onReady: ((String) -> Void)?
     var onRestarting: (() -> Void)?
     var onGaveUp: (() -> Void)?
+    var onEvent: (([String: Any]) -> Void)?
 
     private func findUv() -> (String, [String]) {
         for c in ["/opt/homebrew/bin/uv", "/usr/local/bin/uv",
@@ -963,7 +964,14 @@ final class EngineClient {
                     slog("\(cmd): unparseable engine line: \(line.prefix(300))")
                     return nil
                 }
-                if let respId = obj["id"] as? Int, respId != reqId {
+                if obj["id"] == nil {
+                    if obj["event"] as? String != nil {
+                        let handler = self.onEvent
+                        DispatchQueue.main.async { handler?(obj) }
+                    }
+                    continue
+                }
+                guard let respId = obj["id"] as? Int, respId == reqId else {
                     continue
                 }
                 return obj

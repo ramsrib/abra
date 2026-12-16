@@ -72,3 +72,11 @@ teacher_timeout_s = 60
 # Stage-1 triage gate + Stage-2 audio-grounded review judge (single-pass, $0 output tokens):
 teacher_gate_enabled = true
 teacher_gate_model = "gemini-decision-2"
+# Opt-in hands-free background self-learning loop (runs only when idle):
+auto_teacher = false
+auto_teacher_interval_h = 6.0
+auto_teacher_batch = 30
+# Opt-in on-device MLX LoRA retraining (AC power only, idle >= 10m, once per 24h, +25 new verified clips):
+auto_finetune = false
+auto_finetune_cooldown_h = 24.0
+auto_finetune_min_new_clips = 25

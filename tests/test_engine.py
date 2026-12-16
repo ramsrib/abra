@@ -1249,6 +1249,44 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             rolled = rollback_adapter(adapters_root)
             self.assertEqual(rolled, run1.resolve())
             self.assertEqual(active.resolve(), run1.resolve())
+
+            # CohereBackend.reload_adapter hot-swaps real adapters.safetensors, keeps current
+            # adapter intact when replacement is invalid, and unloads cleanly on "".
+            import io
+            from contextlib import redirect_stderr
+            from abra.engine.stt import CohereBackend
+            backend = CohereBackend.__new__(CohereBackend)
+            backend._model = self._build_tiny_cohere_model()
+            backend._mx = mx
+            backend.model_id = "test/cohere-v2"
+            backend.adapter_path = ""
+            self.assertTrue(backend.reload_adapter(str(active)))
+            self.assertEqual(backend.adapter_path, str(run1.resolve()))
+            hot_logits = forward(backend._model)
+            mx.eval(hot_logits)
+            self.assertTrue(bool(mx.allclose(trained_logits, hot_logits, atol=1e-5)))
+            # Invalid replacement MUST fail and preserve active adapter + logits
+            with redirect_stderr(io.StringIO()):
+                self.assertFalse(backend.reload_adapter(str(bad_dir)))
+            self.assertEqual(backend.adapter_path, str(run1.resolve()))
+            kept_logits = forward(backend._model)
+            mx.eval(kept_logits)
+            self.assertTrue(bool(mx.allclose(trained_logits, kept_logits, atol=1e-5)))
+            # Mid-install failure (e.g. load_weights raising) MUST restore incumbent LoRA modules
+            with mock.patch.object(backend._model, "load_weights", side_effect=RuntimeError("boom")):
+                with redirect_stderr(io.StringIO()):
+                    self.assertFalse(backend.reload_adapter(str(run2)))
+            self.assertEqual(backend.adapter_path, str(run1.resolve()))
+            restored_after_boom = forward(backend._model)
+            mx.eval(restored_after_boom)
+            self.assertTrue(bool(mx.allclose(trained_logits, restored_after_boom, atol=1e-5)))
+            # Empty path unloads cleanly back to base logits
+            self.assertTrue(backend.reload_adapter(""))
+            self.assertEqual(backend.adapter_path, "")
+            unloaded_logits = forward(backend._model)
+            mx.eval(unloaded_logits)
+            self.assertTrue(bool(mx.allclose(base_logits, unloaded_logits, atol=1e-5)))
+
             self.assertIsNone(rollback_adapter(adapters_root))
             self.assertFalse(active.exists())
 
@@ -2320,6 +2358,427 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             finally:
                 real_gate.close()
 
+            store.close()
+
+    def test_background_learning_scheduler_locking_watchdog_and_protocol(self):
+        import io
+        import sys
+        from contextlib import redirect_stderr
+        from abra.cli.finetune import _finetune_exclusive_lock
+        from abra.engine.config import LearningConfig, save_config_updates
+        from abra.engine.scheduler import LearningScheduler
+        from abra.engine.teacher import TeacherConfigError, TriageVerdict
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            adapters_dir = tmp_path / "adapters"
+            state_path = tmp_path / "learning_state.json"
+            log_path = tmp_path / "abra-finetune.log"
+            cfg_path = tmp_path / "config.toml"
+
+            # 1) Kernel flock inside abra-finetune blocks concurrent runs and releases cleanly
+            with _finetune_exclusive_lock(adapters_dir) as lock_path:
+                self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(RuntimeError):
+                    with _finetune_exclusive_lock(adapters_dir):
+                        pass
+            with _finetune_exclusive_lock(adapters_dir):
+                pass
+
+            # 2) Opt-in defaults, strict boolean validation, and minimal mode gating
+            fresh = load_config(cfg_path)
+            self.assertFalse(fresh.learning.auto_teacher)
+            self.assertFalse(fresh.learning.auto_finetune)
+            with self.assertRaises(ValueError):
+                save_config_updates({"auto_teacher_enabled": "false"}, path=cfg_path)
+            cfg_str_bool = tmp_path / "str_bool.toml"
+            cfg_str_bool.write_text('[learning]\nauto_teacher = "false"\nauto_finetune = "false"\n', encoding="utf-8")
+            self.assertFalse(load_config(cfg_str_bool).learning.auto_teacher)
+            self.assertFalse(load_config(cfg_str_bool).learning.auto_finetune)
+
+            save_config_updates(
+                {"auto_teacher_enabled": True, "auto_finetune_enabled": True},
+                path=cfg_path,
+            )
+            loaded = load_config(cfg_path)
+            self.assertTrue(loaded.learning.auto_teacher)
+            self.assertTrue(loaded.learning.auto_finetune)
+            self.assertFalse(loaded.minimal)
+            min_cfg = loaded.as_minimal()
+            self.assertTrue(min_cfg.minimal)
+            self.assertFalse(min_cfg.learning.auto_teacher)
+            self.assertFalse(min_cfg.learning.auto_finetune)
+
+            # 3) Auto-teacher idle/clip gating, pause on TeacherConfigError, and atomic 0600 state
+            store = Store(tmp_path / "clips")
+            audio = np.zeros(SAMPLE_RATE * 2, dtype=np.float32)
+            for i in range(5):
+                store.save_clip(
+                    audio, raw_text=f"hello {i}", final_text=f"hello {i}",
+                    started=1000.0 + i * 3, ended=1002.0 + i * 3,
+                    idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+                )
+
+            updates: list[dict] = []
+
+            class FakeGate:
+                model = "gemini-decision-2"
+                def triage(self, wav_path, candidate_text, *, context_summary=""):
+                    return TriageVerdict(
+                        "exact", 0.02, 0.95,
+                        {"exact": 0.95, "minor_style": 0.03, "substantive_error": 0.01, "no_speech": 0.01},
+                    )
+                def judge(self, wav_path, pasted_text, teacher_text, *, context_summary=""):
+                    raise AssertionError("not needed")
+
+            class FakeTeacher:
+                model = "gemini-4-neon"
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    return "unused"
+
+            # Not idle yet -> tick() MUST NOT run teacher
+            sched = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(auto_teacher=True, auto_teacher_interval_h=6.0),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time(),
+                state_path=state_path,
+                adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+                on_update=updates.append,
+                teacher_factory=lambda _c: FakeTeacher(),
+                gate_factory=lambda _c: FakeGate(),
+                teacher_idle_s=60.0,
+                teacher_min_clips=5,
+            )
+            sched.tick()
+            self.assertEqual(sched.snapshot()["teacher_last_status"], "idle")
+
+            # Idle >= 60s -> tick() runs teacher, persists 0600 snake_case state, emits on_update
+            sched._last_activity_fn = lambda: time.time() - 120.0
+            sched.tick()
+            snap = sched.snapshot()
+            self.assertEqual(snap["teacher_last_status"], "ok")
+            self.assertEqual(snap["teacher_last_processed"], 5)
+            self.assertEqual(snap["teacher_last_agreed"], 5)
+            self.assertEqual(snap["verified_clips"], 5)
+            self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+            assert_all_snake_case_keys(self, snap)
+            self.assertTrue(updates)
+
+            # Permanent TeacherConfigError pauses auto-teacher until manual trigger
+            sched_bad = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(auto_teacher=True),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time() - 120.0,
+                state_path=tmp_path / "paused_state.json",
+                adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+                teacher_factory=lambda _c: (_ for _ in ()).throw(TeacherConfigError("no API key found")),
+                gate_factory=lambda _c: None,
+                teacher_idle_s=0.0,
+                teacher_min_clips=1,
+            )
+            store.save_clip(
+                audio, raw_text="new clip", final_text="new clip",
+                started=1050.0, ended=1052.0, idle_s=1.0, stt_ms=10.0, model_id="fake", session_id=None,
+            )
+            with redirect_stderr(io.StringIO()):
+                sched_bad.tick()
+            self.assertTrue(sched_bad.snapshot()["teacher_paused"])
+            self.assertEqual(sched_bad.snapshot()["teacher_last_status"], "paused")
+
+            # 4) Auto-finetune AC power + memory pressure gating + subprocess promotion callback
+            promoted_events: list[str] = []
+            fake_ft_ok = tmp_path / "fake_ft_ok.py"
+            fake_ft_ok.write_text(
+                "import json, sys\n"
+                "sys.stderr.write('raw unstructured transcript text should not persist\\n')\n"
+                "sys.stderr.write('finetune: training step ok\\n')\n"
+                "sys.stderr.write('finetune: fetched https://example.com/a?X-Amz-Signature=SECRET123\\n')\n"
+                "print(json.dumps({\n"
+                "  'verified_clips': 5,\n"
+                "  'val_before': {'wer': 0.12},\n"
+                "  'val_after': {'wer': 0.06},\n"
+                "  'gate_passed': True,\n"
+                "  'gate_reason': 'improved',\n"
+                "  'promoted': True,\n"
+                "  'active_adapter': '/tmp/fake_active'\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            ac_flag = [False]
+            mem_flag = [True]
+            sched_ft = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(
+                    auto_finetune=True,
+                    auto_finetune_cooldown_h=24.0,
+                    auto_finetune_min_new_clips=25,
+                ),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time() - 900.0,
+                state_path=tmp_path / "ft_state.json",
+                adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+                on_adapter_promoted=promoted_events.append,
+                ac_power_fn=lambda: ac_flag[0],
+                memory_ok_fn=lambda: mem_flag[0],
+                finetune_cmd_builder=lambda _c, _a: [sys.executable, str(fake_ft_ok)],
+                finetune_idle_s=600.0,
+                finetune_min_clips=4,
+            )
+            # On battery -> MUST NOT run
+            sched_ft.tick()
+            self.assertEqual(sched_ft.snapshot()["finetune_last_status"], "idle")
+
+            # On AC power + high memory pressure -> MUST NOT run
+            ac_flag[0] = True
+            mem_flag[0] = False
+            sched_ft.tick()
+            self.assertEqual(sched_ft.snapshot()["finetune_last_status"], "idle")
+
+            # On AC power + normal memory pressure -> runs, records WER, fires promotion callback, writes 0600 log
+            mem_flag[0] = True
+            sched_ft.tick()
+            ft_snap = sched_ft.snapshot()
+            self.assertEqual(ft_snap["finetune_last_status"], "promoted")
+            self.assertTrue(ft_snap["finetune_promoted"])
+            self.assertAlmostEqual(ft_snap["finetune_last_wer_before"], 0.12)
+            self.assertAlmostEqual(ft_snap["finetune_last_wer_after"], 0.06)
+            self.assertEqual(promoted_events, ["/tmp/fake_active"])
+            self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("finetune: training step ok", log_text)
+            self.assertNotIn("SECRET123", log_text)
+            self.assertNotIn("raw unstructured transcript text", log_text)
+            assert_all_snake_case_keys(self, ft_snap)
+
+            # 5) Subprocess watchdog kills & reaps BOTH leader AND surviving descendants
+            # even when leader exits early while grandchild ignores SIGTERM and holds stdout open!
+            grand_pid_file = tmp_path / "grand.pid"
+            grand_script = tmp_path / "fake_ft_grand.py"
+            grand_script.write_text(
+                f"import os, signal, time\n"
+                f"signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"open({str(grand_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                f"time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            hang_script = tmp_path / "fake_ft_hang.py"
+            hang_script.write_text(
+                f"import subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, {str(grand_script)!r}], stdout=sys.stdout, stderr=sys.stderr)\n"
+                f"time.sleep(0.15)\n"
+                f"# Leader exits while grandchild stays alive ignoring SIGTERM and holding stdout open!\n",
+                encoding="utf-8",
+            )
+            sched_hang = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(auto_finetune=True),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time() - 900.0,
+                state_path=tmp_path / "hang_state.json",
+                adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+                ac_power_fn=lambda: True,
+                memory_ok_fn=lambda: True,
+                finetune_cmd_builder=lambda _c, _a: [sys.executable, str(hang_script)],
+                finetune_idle_s=0.0,
+                finetune_min_clips=4,
+                finetune_timeout_s=0.6,
+            )
+            import abra.engine.scheduler as sched_mod
+            orig_term = sched_mod.terminate_process_group
+            with mock.patch.object(
+                sched_mod, "terminate_process_group",
+                lambda p, pgid=None, grace_s=5.0: orig_term(p, pgid=pgid, grace_s=0.3),
+            ):
+                sched_hang.tick()
+            self.assertEqual(sched_hang.snapshot()["finetune_last_status"], "timeout")
+            self.assertIsNone(sched_hang._active_proc)
+            grand_pid = int(grand_pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(grand_pid, 0)
+
+            # 6) Cross-process state merge preserves updates made by another scheduler instance
+            shared_state = tmp_path / "shared_state.json"
+            s1 = LearningScheduler(
+                store=store, learning_config=LearningConfig(), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=shared_state, adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+            )
+            s2 = LearningScheduler(
+                store=store, learning_config=LearningConfig(), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=shared_state, adapters_dir=adapters_dir,
+                finetune_log_path=log_path,
+            )
+            s1._merge_and_save_state({"teacher_last_run_ts": 12345.0, "teacher_last_status": "ok"})
+            s2._merge_and_save_state({"finetune_last_run_ts": 67890.0, "finetune_last_status": "promoted"})
+            merged = s1.snapshot()
+            self.assertEqual(merged["teacher_last_run_ts"], 12345.0)
+            self.assertEqual(merged["finetune_last_run_ts"], 67890.0)
+
+            # 7) Minimal mode MUST block learning_run_teacher and learning_run_finetune;
+            # non-minimal mode allows them cleanly.
+            engine_min = Engine(
+                config=AbraConfig().as_minimal(),
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            engine_min.scheduler = sched_ft
+            r_ls = handle_request(engine_min, {"id": 90, "cmd": "learning_status"})
+            self.assertTrue(r_ls["ok"])
+            self.assertEqual(r_ls["learning"]["finetune_last_status"], "promoted")
+            assert_all_snake_case_keys(self, r_ls)
+            with self.assertRaises(ValueError):
+                handle_request(engine_min, {"id": 91, "cmd": "learning_run_teacher"})
+            with self.assertRaises(ValueError):
+                handle_request(engine_min, {"id": 92, "cmd": "learning_run_finetune"})
+
+            engine_full = Engine(
+                config=AbraConfig(memory=loaded.memory, context=loaded.context),
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            engine_full.scheduler = sched_ft
+            sched_ft._teacher_factory = lambda _c: FakeTeacher()
+            sched_ft._gate_factory = lambda _c: FakeGate()
+            r_rt = handle_request(engine_full, {"id": 93, "cmd": "learning_run_teacher"})
+            self.assertTrue(r_rt["ok"])
+            assert_all_snake_case_keys(self, r_rt)
+
+            # 8) set_adapter_if_unset never overwrites a saved adapter pin, and scheduler passes
+            # effective model_id while rejecting unsupported backends before launch.
+            from abra.engine.config import set_adapter_if_unset
+            pin_cfg = tmp_path / "pin_config.toml"
+            self.assertEqual(set_adapter_if_unset("~/.abra/adapters/active", path=pin_cfg), (True, "~/.abra/adapters/active"))
+            save_config_updates({"stt_adapter": "/tmp/custom_pinned_v1"}, path=pin_cfg)
+            self.assertEqual(set_adapter_if_unset("~/.abra/adapters/active", path=pin_cfg), (False, "/tmp/custom_pinned_v1"))
+            self.assertEqual(load_config(pin_cfg).stt.adapter, "/tmp/custom_pinned_v1")
+
+            sched_cohere = LearningScheduler(
+                store=store, learning_config=LearningConfig(), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=tmp_path / "c_state.json",
+                adapters_dir=adapters_dir, finetune_log_path=log_path,
+                model_id="mlx-community/cohere-transcribe-2.0-4bit", backend_name="cohere",
+            )
+            self.assertTrue(sched_cohere.is_finetune_supported())
+            default_cmd = sched_cohere._default_finetune_cmd(tmp_path / "clips", adapters_dir)
+            self.assertIn("--model", default_cmd)
+            self.assertIn("mlx-community/cohere-transcribe-2.0-4bit", default_cmd)
+
+            sched_para = LearningScheduler(
+                store=store, learning_config=LearningConfig(auto_finetune=True), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=tmp_path / "p_state.json",
+                adapters_dir=adapters_dir, finetune_log_path=log_path,
+                model_id="mlx-community/parakeet-tdt-0.6b-v3", backend_name="parakeet",
+            )
+            self.assertFalse(sched_para.is_finetune_supported())
+            self.assertFalse(sched_para.snapshot()["finetune_supported"])
+            with self.assertRaises(ValueError):
+                sched_para.trigger_finetune_now()
+
+            # 9) adapter_rollback validates previous target BEFORE mutating active/previous symlinks
+            rb_root = tmp_path / "rb_adapters"
+            rb_root.mkdir()
+            good_dir = rb_root / "v2"
+            good_dir.mkdir()
+            (good_dir / "adapters.safetensors").write_bytes(b"ok")
+            (good_dir / "adapter_config.json").write_text(json.dumps({"base_model": "cohere/v2", "rank": 4}))
+            bad_prev = rb_root / "v1_other"
+            bad_prev.mkdir()
+            (bad_prev / "adapters.safetensors").write_bytes(b"ok")
+            (bad_prev / "adapter_config.json").write_text(json.dumps({"base_model": "cohere/other", "rank": 4}))
+            os.symlink(good_dir, rb_root / "active")
+            os.symlink(bad_prev, rb_root / "previous")
+
+            class FakeCohereStt(FakeStt):
+                backend_name = "cohere"
+                def __init__(self, text: str):
+                    super().__init__(text)
+                    self.model_id = "cohere/v2"
+                def reload_adapter(self, path: str) -> bool:
+                    return True
+
+            eng_rb = Engine(
+                config=AbraConfig(),
+                stt=FakeCohereStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            eng_rb.scheduler = LearningScheduler(
+                store=store, learning_config=LearningConfig(), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=tmp_path / "rb_state.json",
+                adapters_dir=rb_root, finetune_log_path=log_path,
+            )
+            with self.assertRaises(ValueError):
+                handle_request(eng_rb, {"id": 94, "cmd": "adapter_rollback"})
+            # Neither symlink was clobbered on validation failure!
+            self.assertEqual((rb_root / "active").resolve(), good_dir.resolve())
+            self.assertEqual((rb_root / "previous").resolve(), bad_prev.resolve())
+
+            # Rollback commit error (even when tmp_link cleanup ALSO raises OSError) MUST
+            # still invoke live-adapter recovery so active model stays in sync with disk.
+            good_prev = rb_root / "v1_good"
+            good_prev.mkdir()
+            (good_prev / "adapters.safetensors").write_bytes(b"ok")
+            (good_prev / "adapter_config.json").write_text(json.dumps({"base_model": "cohere/v2", "rank": 4}))
+            (rb_root / "previous").unlink()
+            os.symlink(good_prev, rb_root / "previous")
+            reload_calls: list[str] = []
+
+            class TrackingCohereStt(FakeStt):
+                backend_name = "cohere"
+                def __init__(self, text: str):
+                    super().__init__(text)
+                    self.model_id = "cohere/v2"
+                    self.adapter_path = str(good_dir.resolve())
+                def reload_adapter(self, path: str) -> bool:
+                    reload_calls.append(path)
+                    self.adapter_path = path
+                    return True
+
+            eng_rb_err = Engine(
+                config=AbraConfig(stt=SttConfig(adapter="~/.abra/adapters/active")),
+                stt=TrackingCohereStt("hi"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            eng_rb_err.scheduler = LearningScheduler(
+                store=store, learning_config=LearningConfig(), vocab_provider=lambda: [],
+                last_activity_fn=lambda: 0.0, state_path=tmp_path / "rb_err_state.json",
+                adapters_dir=rb_root, finetune_log_path=log_path,
+            )
+            orig_unlink = Path.unlink
+            def _flaky_unlink(self_path, *a, **kw):
+                if ".active." in self_path.name:
+                    raise OSError("disk error during tmp cleanup")
+                return orig_unlink(self_path, *a, **kw)
+            with mock.patch("os.replace", side_effect=OSError("replace failed")), mock.patch.object(
+                Path, "unlink", _flaky_unlink
+            ):
+                with self.assertRaises(OSError):
+                    handle_request(eng_rb_err, {"id": 95, "cmd": "adapter_rollback"})
+            self.assertEqual(reload_calls, [str(good_prev.resolve()), str(good_dir.resolve())])
+            self.assertEqual(eng_rb_err.stt.adapter_path, str(good_dir.resolve()))
+
+            sched_ft.stop()
             store.close()
 
 

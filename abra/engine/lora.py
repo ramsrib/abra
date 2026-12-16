@@ -177,13 +177,11 @@ def _iter_target_slots(
     return slots
 
 
-def remove_lora(model: nn.Module) -> int:
-    """Unwrap every `LoRALinear` on `model` back to its frozen base layer."""
+def _snapshot_lora_modules(model: nn.Module) -> list[tuple[nn.Module, str, LoRALinear]]:
+    """Capture every currently attached `(container, attr, LoRALinear)` for transactional restore."""
     sub = getattr(model, "model", None)
     if not isinstance(sub, dict) or "decoder" not in sub or "encoder" not in sub:
-        return 0
-
-    removed = 0
+        return []
     containers: list[nn.Module] = [sub["decoder"]]
     for layer in getattr(sub["decoder"], "layers", []):
         for subname in ("self_attn", "encoder_attn"):
@@ -194,15 +192,23 @@ def remove_lora(model: nn.Module) -> int:
         attn = getattr(layer, "self_attn", None)
         if attn is not None:
             containers.append(attn)
-
+    saved: list[tuple[nn.Module, str, LoRALinear]] = []
     for container in containers:
         for attr in ("proj", "q_proj", "k_proj", "v_proj", "o_proj"):
             child = getattr(container, attr, None)
             if isinstance(child, LoRALinear):
-                setattr(container, attr, child.base)
-                removed += 1
-    model.eval()
-    return removed
+                saved.append((container, attr, child))
+    return saved
+
+
+def remove_lora(model: nn.Module) -> int:
+    """Unwrap every `LoRALinear` on `model` back to its frozen base layer."""
+    saved = _snapshot_lora_modules(model)
+    for container, attr, child in saved:
+        setattr(container, attr, child.base)
+    if saved:
+        model.eval()
+    return len(saved)
 
 
 def apply_lora(
@@ -351,19 +357,30 @@ def load_adapter(
         if arr.dtype not in valid_dtypes:
             raise ValueError(f"adapter weight dtype for {key} must be floating-point, got {arr.dtype}")
 
-    # All checks passed — now mutate the model cleanly.
-    apply_lora(
-        model,
-        rank=cfg.rank,
-        alpha=cfg.alpha,
-        dropout=0.0,
-        encoder_layers=cfg.encoder_layers,
-        target_modules=cfg.target_modules,
-        replace_existing=replace_existing,
-    )
-    model.load_weights([(k, v.astype(mx.float32)) for k, v in loaded.items()], strict=False)
-    model.eval()
-    mx.eval(model.parameters())
+    # All checks passed — now swap transactionally so any failure during install
+    # or mx.eval restores the exact incumbent LoRA modules onto the live model.
+    incumbent = _snapshot_lora_modules(model) if replace_existing else []
+    try:
+        if replace_existing:
+            remove_lora(model)
+        apply_lora(
+            model,
+            rank=cfg.rank,
+            alpha=cfg.alpha,
+            dropout=0.0,
+            encoder_layers=cfg.encoder_layers,
+            target_modules=cfg.target_modules,
+            replace_existing=replace_existing,
+        )
+        model.load_weights([(k, v.astype(mx.float32)) for k, v in loaded.items()], strict=False)
+        model.eval()
+        mx.eval(model.parameters())
+    except Exception:
+        remove_lora(model)
+        for container, attr, old_mod in incumbent:
+            setattr(container, attr, old_mod)
+        model.eval()
+        raise
     _log(f"lora: loaded adapter {ad.name} (rank={cfg.rank}, enc_layers={cfg.encoder_layers})")
     return cfg
 
@@ -425,27 +442,74 @@ def rollback_adapter(
     adapters_root: Path = DEFAULT_ADAPTERS_DIR,
     *,
     expected_base_model: str | None = None,
+    before_commit: object = None,
+    on_commit_error: object = None,
+    strict: bool = False,
 ) -> Path | None:
-    """Roll back `<adapters_root>/active` to `previous` (if valid), or disable if none."""
+    """Roll back `<adapters_root>/active` to `previous` (if valid), or disable if none.
+
+    When `before_commit` is provided, it is invoked with the validated `target` (`Path | None`)
+    WHILE STILL HOLDING `_adapters_lock(adapters_root)` so validation, live reload, and symlink
+    commit are atomic with respect to concurrent promotions. If `before_commit` raises (or if
+    `strict=True` and `previous` is invalid/incompatible), neither symlink is mutated. If the
+    filesystem update to `active` fails after `before_commit`, `on_commit_error` is invoked to
+    restore the live model before re-raising.
+    """
     adapters_root = Path(adapters_root).expanduser()
     with _adapters_lock(adapters_root):
         active = adapters_root / "active"
         prev = adapters_root / "previous"
+        target: Path | None = None
         if prev.is_symlink():
-            target = prev.resolve()
+            cand = prev.resolve()
             try:
-                cfg = read_adapter_config(target)
+                cfg = read_adapter_config(cand)
                 if expected_base_model and cfg.base_model and cfg.base_model != expected_base_model:
-                    raise ValueError("previous adapter base_model mismatch")
+                    raise ValueError(
+                        f"previous adapter targets {cfg.base_model!r}, expected {expected_base_model!r}"
+                    )
             except (OSError, ValueError):
+                if strict:
+                    raise
                 prev.unlink(missing_ok=True)
             else:
-                tmp_link = adapters_root / f".active.{os.getpid()}.tmp"
+                target = cand
+
+        if callable(before_commit):
+            before_commit(target)
+
+        if target is not None:
+            tmp_link = adapters_root / f".active.{os.getpid()}.tmp"
+            try:
                 tmp_link.unlink(missing_ok=True)
                 os.symlink(target, tmp_link)
                 os.replace(tmp_link, active)
+            except Exception:
+                try:
+                    tmp_link.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if callable(on_commit_error):
+                    try:
+                        on_commit_error()
+                    except Exception:
+                        pass
+                raise
+            # `active` is committed; cleanup of `previous` is best-effort so it never
+            # reports failure after the rollback already took effect.
+            try:
                 prev.unlink(missing_ok=True)
-                return target
+            except OSError:
+                pass
+            return target
         if active.is_symlink() or active.exists():
-            active.unlink(missing_ok=True)
+            try:
+                active.unlink(missing_ok=True)
+            except Exception:
+                if callable(on_commit_error):
+                    try:
+                        on_commit_error()
+                    except Exception:
+                        pass
+                raise
         return None

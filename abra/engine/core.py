@@ -129,8 +129,10 @@ class Engine:
         )
         self._lock = threading.Lock()          # MLX model is not reentrant
         self._last_inference = time.time()
+        self._last_user_activity = time.time()
         self._prev_clip_ended: float | None = None
         self._pending_pastes: dict[int, tuple[str, ContextSnapshot | None, int | None]] = {}
+        self.scheduler = None
 
         # Pre-warm the repair HTTPS TLS socket asynchronously so clip #1 skips handshake.
         prewarm_fn = getattr(self.repair, "prewarm", None)
@@ -196,6 +198,7 @@ class Engine:
             ctx_thread = threading.Thread(target=_fetch_ctx, daemon=True, name="abra-ctx")
             ctx_thread.start()
 
+        self._last_user_activity = time.time()
         if pre_transcribed_raw is not None:
             raw = pre_transcribed_raw
             stt_ms = float(pre_stt_ms or 0.0)
@@ -206,6 +209,7 @@ class Engine:
                 with self._lock:
                     raw = self.stt.transcribe(audio)
                     self._last_inference = time.time()
+                    self._last_user_activity = self._last_inference
             finally:
                 # Always schedule deferred MLX buffer cache release (even on error)
                 # under self._lock so MLX stays strictly non-reentrant.
@@ -349,6 +353,21 @@ class Engine:
             context=orig_ctx,
             start_offset=pre_paste_offset,
         )
+
+    def mark_user_activity(self) -> None:
+        self._last_user_activity = time.time()
+
+    def is_dictating(self) -> bool:
+        """True while MLX inference currently holds the STT lock."""
+        return self._lock.locked()
+
+    def reload_adapter(self, adapter_path: str) -> bool:
+        """Hot-reload a promoted LoRA adapter under the STT lock (safe while idle)."""
+        fn = getattr(self.stt, "reload_adapter", None)
+        if not callable(fn):
+            return False
+        with self._lock:
+            return bool(fn(adapter_path))
 
     def status_dict(self) -> dict:
         """Machine-readable engine status (all snake_case keys)."""

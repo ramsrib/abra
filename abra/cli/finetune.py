@@ -9,6 +9,8 @@ Enforces a strict held-out 20% WER promotion gate before updating
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import random
@@ -46,12 +48,57 @@ from ..engine.lora import (
     rollback_adapter,
     save_adapter,
 )
+from ..engine.repair import safe_error_summary
 from ..engine.store import iso, resolve_clips_dir
 from ..engine.stt import SAMPLE_RATE
 
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+class FinetuneBusyError(RuntimeError):
+    """Raised when another `abra-finetune` process already holds the exclusive lock."""
+
+
+class FinetuneInputError(ValueError):
+    """Secret-free user-facing input/readiness error for `abra-finetune`."""
+
+
+@contextlib.contextmanager
+def _finetune_exclusive_lock(adapters_dir: Path):
+    """Acquire a kernel-enforced non-blocking flock so concurrent runs never collide.
+
+    Released automatically by the OS kernel even on crash or SIGKILL (no stale PID files).
+    """
+    adapters_dir = Path(adapters_dir).expanduser().resolve()
+    adapters_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if adapters_dir.parent.name == ".abra":
+        try:
+            os.chmod(adapters_dir, 0o700)
+        except OSError:
+            pass
+    lock_path = adapters_dir / ".finetune.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
+    fh = os.fdopen(fd, "a+")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FinetuneBusyError("another abra-finetune run is already in progress") from None
+        try:
+            yield lock_path
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
 
 
 @dataclass
@@ -271,6 +318,8 @@ def run_finetune(
     dry_run: bool = False,
 ) -> dict:
     """End-to-end personal LoRA pipeline returning a snake_case summary dict."""
+    clips_dir = Path(clips_dir).expanduser().resolve()
+    adapters_dir = Path(adapters_dir).expanduser().resolve()
     split: DatasetSplit = export_verified_dataset(
         clips_dir,
         val_fraction=val_fraction,
@@ -292,12 +341,53 @@ def run_finetune(
         return summary
 
     if split.total_verified < min_clips:
-        raise ValueError(
+        raise FinetuneInputError(
             f"only {split.total_verified} verified clip(s) found (need >= {min_clips}); "
             "run `make teacher` and `make review` or pass --min-clips to override"
         )
     if not split.train or not split.val:
-        raise ValueError("need at least 1 training clip and 1 validation clip")
+        raise FinetuneInputError("need at least 1 training clip and 1 validation clip")
+
+    with _finetune_exclusive_lock(adapters_dir):
+        return _run_finetune_locked(
+            clips_dir=clips_dir,
+            adapters_dir=adapters_dir,
+            model_id=model_id,
+            language=language,
+            transcript_mode=transcript_mode,
+            split=split,
+            summary=summary,
+            epochs=epochs,
+            learning_rate=learning_rate,
+            rank=rank,
+            alpha=alpha,
+            dropout=dropout,
+            encoder_layers=encoder_layers,
+            seed=seed,
+            min_relative_gain=min_relative_gain,
+            force_promote=force_promote,
+        )
+
+
+def _run_finetune_locked(
+    *,
+    clips_dir: Path,
+    adapters_dir: Path,
+    model_id: str,
+    language: str,
+    transcript_mode: str,
+    split: DatasetSplit,
+    summary: dict,
+    epochs: int,
+    learning_rate: float,
+    rank: int,
+    alpha: float,
+    dropout: float,
+    encoder_layers: int,
+    seed: int,
+    min_relative_gain: float,
+    force_promote: bool,
+) -> dict:
 
     t_start = time.perf_counter()
     _log(f"finetune: loading base model {model_id} …")
@@ -305,8 +395,8 @@ def run_finetune(
 
     model = load_model(model_id)
     if not isinstance(getattr(model, "model", None), dict) or "decoder" not in model.model:
-        raise ValueError(
-            f"model {model_id!r} is not a Cohere ASR v2 MLX checkpoint supported by abra-finetune"
+        raise FinetuneInputError(
+            "configured STT model is not a Cohere ASR v2 MLX checkpoint supported by abra-finetune"
         )
 
     _log(f"finetune: evaluating base model on {len(split.val)} held-out clip(s) …")
@@ -518,11 +608,24 @@ def main() -> None:
             force_promote=args.force_promote,
             dry_run=args.dry_run,
         )
-    except ValueError as e:
+    except FinetuneBusyError as e:
         if args.json:
-            print(json.dumps({"ok": False, "error": str(e)}))
+            print(json.dumps({"ok": False, "error_code": "already_running", "error": str(e)}))
         else:
             print(f"abra-finetune: {e}", file=sys.stderr)
+        sys.exit(1)
+    except FinetuneInputError as e:
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "invalid_request", "error": str(e)}))
+        else:
+            print(f"abra-finetune: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        err = safe_error_summary(e)
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "training_failed", "error": err}))
+        else:
+            print(f"abra-finetune: {err}", file=sys.stderr)
         sys.exit(1)
 
     if args.json:

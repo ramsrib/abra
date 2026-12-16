@@ -142,8 +142,11 @@ class CohereBackend:
             cand = Path(adapter_path).expanduser()
             if cand.exists():
                 from .lora import load_adapter
-                load_adapter(self._model, cand, expected_base_model=model_id)
-                self.adapter_path = str(cand.resolve())
+                try:
+                    load_adapter(self._model, cand, expected_base_model=model_id)
+                    self.adapter_path = str(cand.resolve())
+                except (ValueError, FileNotFoundError) as e:
+                    _log(f"lora: skipping incompatible adapter ({e}), using base model")
             else:
                 _log(f"lora: adapter path not found ({cand}), using base model")
         self.load_ms = (time.perf_counter() - t0) * 1000
@@ -174,6 +177,40 @@ class CohereBackend:
 
     def clear_cache(self) -> None:
         self._mx.clear_cache()
+
+    def reload_adapter(self, adapter_path: str) -> bool:
+        """Hot-swap or unload the LoRA adapter in-place (caller must hold Engine._lock).
+
+        Delegates pre-mutation validation to `lora.load_adapter(..., replace_existing=True)`
+        so an invalid replacement leaves the currently active adapter untouched.
+        """
+        from .lora import load_adapter, remove_lora
+
+        clean = (adapter_path or "").strip()
+        if not clean:
+            remove_lora(self._model)
+            self.adapter_path = ""
+            self.clear_cache()
+            return True
+
+        cand = Path(clean).expanduser()
+        if not cand.exists():
+            _log("lora: reload target not found, keeping current model")
+            return False
+        try:
+            load_adapter(
+                self._model,
+                cand,
+                expected_base_model=self.model_id,
+                replace_existing=True,
+            )
+            self.adapter_path = str(cand.resolve())
+            self.clear_cache()
+            return True
+        except Exception as e:
+            _log(f"lora: adapter swap failed ({type(e).__name__}), keeping current model")
+            self.clear_cache()
+            return False
 
 
 class HttpSttBackend:

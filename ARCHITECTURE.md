@@ -40,7 +40,7 @@ wins becomes an engine-internal choice.
 
 ## Layout
 
-- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
+- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `scheduler.py` (idle-gated background `auto_teacher` & AC-power/process-group-supervised `auto_finetune`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
 - `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
 - `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio: `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, hotkey tap, audio player, store), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift`, `RecordingHUD.swift`, and `#if DEBUG` `SnapshotMode.swift`.
@@ -116,7 +116,11 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
   URL credentials, zero raw API key echoing, and automatic key clearing on
   provider switch.
 - `adapter_rollback` → `{active_adapter}` — rolls back `~/.abra/adapters/active`
-  to the previous promoted MLX LoRA adapter.
+  to the previous promoted MLX LoRA adapter and hot-reloads it.
+- `learning_status` / `learning_run_teacher` / `learning_run_finetune` →
+  `{learning, started?}` — inspects `~/.abra/learning_state.json` or triggers
+  an on-demand background teacher / LoRA fine-tune pass (rejected in minimal
+  mode; stdout stays strictly request-response).
 
 ## Hard-won platform rules (do not relearn these)
 
