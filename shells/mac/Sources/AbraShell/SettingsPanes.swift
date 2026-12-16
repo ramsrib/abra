@@ -1,6 +1,7 @@
-// SettingsPanes.swift — Consolidated 2026 macOS Settings using native Form(.grouped),
-// plain product copy, clear on-device vs. cloud disclosure, and a non-overlapping
-// bottom inset save bar matching Review & History.
+// SettingsPanes.swift — Modern high-contrast monochrome Settings (General,
+// Models, Personalization) built on AbraTheme cards, icon-tiled rows, a
+// Voice Adaptation hero card with segmented progress + WER pill, Automatic
+// Review controls, and a crisp inverted Save & Restart bar.
 
 import AppKit
 import Combine
@@ -29,10 +30,13 @@ final class SettingsDraft: ObservableObject {
     @Published var includeScreenLines: Bool = false
     @Published var memoryEnabled: Bool = true
     @Published var editWatcherEnabled: Bool = true
+    @Published var autoTeacherEnabled: Bool = false
+    @Published var autoFinetuneEnabled: Bool = false
     @Published var useActiveAdapter: Bool = false
     @Published var phase: SettingsSavePhase = .idle
 
     private weak var store: AbraStore?
+    private var baseline: EngineConfigInfo = EngineConfigInfo()
     private var baselineLoaded: Bool = false
     private var cancellable: AnyCancellable?
     private var dismissTask: DispatchWorkItem?
@@ -44,11 +48,13 @@ final class SettingsDraft: ObservableObject {
         self.cancellable = store.$config
             .dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] newConfig in
                 guard let self, let store = self.store else { return }
-                if !self.baselineLoaded || (!self.isDirty && self.phase != .saving) {
+                if !self.baselineLoaded {
                     self.baselineLoaded = store.configLoaded
                     self.syncFromStore()
+                } else if self.phase != .saving {
+                    self.mergeRefreshedConfig(newConfig)
                 }
             }
     }
@@ -66,12 +72,16 @@ final class SettingsDraft: ObservableObject {
         return p
     }
 
+    private func effectiveRepairEnabled(_ c: EngineConfigInfo) -> Bool {
+        c.repairEnabled && !c.repairProvider.isEmpty && c.repairProvider != "none"
+    }
+
     func syncFromStore() {
         guard let c = store?.config else { return }
+        baseline = c
         minimal = c.minimal
         sttBackend = initialBackendSelection(for: c)
-        let effectiveEnabled = c.repairEnabled && !c.repairProvider.isEmpty && c.repairProvider != "none"
-        repairEnabled = effectiveEnabled
+        repairEnabled = effectiveRepairEnabled(c)
         repairProvider = normalizedProvider(c.repairProvider)
         repairModel = c.repairModel
         repairBaseUrl = c.repairBaseUrl
@@ -83,7 +93,51 @@ final class SettingsDraft: ObservableObject {
         includeScreenLines = c.includeScreenLines
         memoryEnabled = c.memoryEnabled
         editWatcherEnabled = c.editWatcherEnabled
+        autoTeacherEnabled = c.autoTeacherEnabled
+        autoFinetuneEnabled = c.autoFinetuneEnabled
         useActiveAdapter = !c.sttAdapter.isEmpty
+    }
+
+    /// Merge background config updates (e.g. automatic voice model promotion) ONLY into
+    /// fields the user hasn't edited, updating `baseline` so untouched fields never look dirty.
+    private func mergeRefreshedConfig(_ c: EngineConfigInfo) {
+        let old = baseline
+        if minimal == old.minimal { minimal = c.minimal }
+        if sttBackend == initialBackendSelection(for: old) {
+            sttBackend = initialBackendSelection(for: c)
+        }
+        if repairEnabled == effectiveRepairEnabled(old) {
+            repairEnabled = effectiveRepairEnabled(c)
+        }
+        if repairProvider == normalizedProvider(old.repairProvider) {
+            repairProvider = normalizedProvider(c.repairProvider)
+        }
+        if repairModel == old.repairModel { repairModel = c.repairModel }
+        if repairBaseUrl == old.repairBaseUrl { repairBaseUrl = c.repairBaseUrl }
+        if fallbackProvider == old.repairFallbackProvider {
+            fallbackProvider = c.repairFallbackProvider
+        }
+        if fallbackModel == old.repairFallbackModel {
+            fallbackModel = c.repairFallbackModel
+        }
+        if contextEnabled == old.contextEnabled { contextEnabled = c.contextEnabled }
+        if includeScreenLines == old.includeScreenLines {
+            includeScreenLines = c.includeScreenLines
+        }
+        if memoryEnabled == old.memoryEnabled { memoryEnabled = c.memoryEnabled }
+        if editWatcherEnabled == old.editWatcherEnabled {
+            editWatcherEnabled = c.editWatcherEnabled
+        }
+        if autoTeacherEnabled == old.autoTeacherEnabled {
+            autoTeacherEnabled = c.autoTeacherEnabled
+        }
+        if autoFinetuneEnabled == old.autoFinetuneEnabled {
+            autoFinetuneEnabled = c.autoFinetuneEnabled
+        }
+        if useActiveAdapter == !old.sttAdapter.isEmpty {
+            useActiveAdapter = !c.sttAdapter.isEmpty
+        }
+        baseline = c
     }
 
     func revert() {
@@ -126,7 +180,7 @@ final class SettingsDraft: ObservableObject {
     }
 
     var pendingUpdates: [String: Any] {
-        guard let c = store?.config else { return [:] }
+        let c = baseline
         var updates: [String: Any] = [:]
         if minimal != c.minimal { updates["minimal"] = minimal }
         if sttBackend != initialBackendSelection(for: c) { updates["stt_backend"] = sttBackend }
@@ -134,7 +188,7 @@ final class SettingsDraft: ObservableObject {
         if useActiveAdapter != hadAdapter {
             updates["stt_adapter"] = useActiveAdapter ? "~/.abra/adapters/active" : ""
         }
-        let origEnabled = c.repairEnabled && !c.repairProvider.isEmpty && c.repairProvider != "none"
+        let origEnabled = effectiveRepairEnabled(c)
         if repairEnabled != origEnabled {
             updates["repair_enabled"] = repairEnabled
             if repairEnabled {
@@ -167,6 +221,12 @@ final class SettingsDraft: ObservableObject {
         if editWatcherEnabled != c.editWatcherEnabled {
             updates["edit_watcher_enabled"] = editWatcherEnabled
         }
+        if autoTeacherEnabled != c.autoTeacherEnabled {
+            updates["auto_teacher_enabled"] = autoTeacherEnabled
+        }
+        if autoFinetuneEnabled != c.autoFinetuneEnabled {
+            updates["auto_finetune_enabled"] = autoFinetuneEnabled
+        }
         return updates
     }
 
@@ -187,7 +247,7 @@ final class SettingsDraft: ObservableObject {
         case .learning:
             return !keys.isDisjoint(with: [
                 "memory_enabled", "edit_watcher_enabled", "context_enabled",
-                "include_screen_lines", "stt_adapter",
+                "include_screen_lines", "stt_adapter", "auto_teacher_enabled", "auto_finetune_enabled",
             ])
         default:
             return false
@@ -207,6 +267,7 @@ final class SettingsDraft: ObservableObject {
             } else {
                 self.repairApiKeyInput = ""
                 self.editingApiKey = false
+                self.syncFromStore()
                 store.needsEngineRestart = false
                 self.phase = .saved
                 let item = DispatchWorkItem { [weak self] in
@@ -219,66 +280,97 @@ final class SettingsDraft: ObservableObject {
     }
 }
 
-// MARK: - General Settings Pane (3 compact sections)
+// MARK: - General Settings Pane
 
 struct GeneralSettingsPane: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
 
     var body: some View {
-        SettingsFormShell(draft: draft) {
-            Section("Dictation") {
-                LabeledContent {
-                    Picker("Push-to-talk key", selection: $store.hotkey) {
-                        ForEach(Hotkey.allCases) { choice in
-                            Text(choice.shortLabel).tag(choice)
-                        }
-                    }
+        SettingsScrollShell(draft: draft) {
+            AbraPageHeader(
+                title: "General",
+                subtitle: "Push-to-talk hotkey, recording feedback, and system behavior."
+            )
+
+            AbraSection(label: "Dictation") {
+                AbraSettingsRow(
+                    icon: "command",
+                    title: "Push-to-talk key",
+                    subtitle: "Hold to speak, release to paste. Fn+arrow combos still pass through."
+                ) {
+                    AbraMonochromeSegmentedPicker(
+                        options: Hotkey.allCases,
+                        selection: $store.hotkey
+                    ) { $0.shortLabel }
+                    .frame(width: 224)
+                }
+
+                AbraSettingsRow(
+                    icon: "waveform.badge.mic",
+                    title: "Show recording indicator",
+                    subtitle: "Floating capsule near the bottom edge while listening or transcribing."
+                ) {
+                    Toggle("Show recording indicator", isOn: $store.hudEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+
+                AbraSettingsRow(
+                    icon: "speaker.wave.2",
+                    title: "Play recording sounds",
+                    subtitle: "Subtle audio cues when dictation starts and finishes.",
+                    showDivider: false
+                ) {
+                    Toggle("Play recording sounds", isOn: $store.soundsEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+            }
+
+            AbraSection(label: "System") {
+                AbraSettingsRow(
+                    icon: "arrow.up.right.square",
+                    title: "Open at login",
+                    subtitle: "Keep abra ready in the menu bar when you sign in."
+                ) {
+                    Toggle("Open at login", isOn: Binding(
+                        get: { store.launchAtLogin },
+                        set: { store.onToggleLoginItem?($0) }
+                    ))
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                } label: {
-                    Text("Push-to-talk key")
-                    Text("Hold to speak, release to paste. Fn+arrow combos still pass through.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    .toggleStyle(AbraToggleStyle())
                 }
 
-                Toggle("Show recording indicator", isOn: $store.hudEnabled)
-                Toggle("Play recording sounds", isOn: $store.soundsEnabled)
-            }
-
-            Section("System") {
-                Toggle("Open at login", isOn: Binding(
-                    get: { store.launchAtLogin },
-                    set: { store.onToggleLoginItem?($0) }
-                ))
-
-                Toggle(isOn: $draft.minimal) {
-                    Text("Minimal mode")
-                    Text("Uses on-device transcription only. Turns off AI cleanup, learning, and terminal context.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                AbraSettingsRow(
+                    icon: "bolt.slash",
+                    title: "Minimal mode",
+                    subtitle: "On-device transcription only. Turns off AI cleanup, learning, and terminal context.",
+                    showDivider: false
+                ) {
+                    Toggle("Minimal mode", isOn: $draft.minimal)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
                 }
             }
 
-            Section("Advanced") {
-                LabeledContent("Configuration file") {
-                    HStack(spacing: 10) {
-                        Text(displayConfigPath)
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.secondary)
-                        Button("Show in Finder") {
-                            let expanded = (store.config.configPath as NSString).expandingTildeInPath
-                            let url = URL(fileURLWithPath: expanded)
-                            if FileManager.default.fileExists(atPath: expanded) {
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            } else {
-                                NSWorkspace.shared.open(url.deletingLastPathComponent())
-                            }
+            AbraSection(label: "Advanced") {
+                AbraSettingsRow(
+                    icon: "doc.text",
+                    title: "Configuration file",
+                    subtitle: displayConfigPath,
+                    showDivider: false
+                ) {
+                    Button("Show in Finder") {
+                        let expanded = (store.config.configPath as NSString).expandingTildeInPath
+                        let url = URL(fileURLWithPath: expanded)
+                        if FileManager.default.fileExists(atPath: expanded) {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        } else {
+                            NSWorkspace.shared.open(url.deletingLastPathComponent())
                         }
-                        .controlSize(.small)
                     }
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
             }
         }
@@ -289,78 +381,99 @@ struct GeneralSettingsPane: View {
     }
 }
 
-// MARK: - Models Settings Pane (2 cohesive sections)
+// MARK: - Models Settings Pane
 
 struct SpeechSettingsPane: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
 
     var body: some View {
-        SettingsFormShell(draft: draft) {
-            Section {
-                Picker(selection: $draft.sttBackend) {
-                    Text("Cohere Transcribe 2.0").tag("cohere")
-                    Text("Parakeet TDT v3").tag("parakeet")
-                } label: {
-                    Text("Speech model")
-                    Text(draft.sttBackend == "cohere"
-                         ? "Best accuracy, ~2.5 GB memory. Supports voice adaptation."
-                         : "Lighter footprint (~1.2 GB memory) for older or busy Macs.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .pickerStyle(.menu)
+        SettingsScrollShell(draft: draft) {
+            AbraPageHeader(
+                title: "Models",
+                subtitle: "Local speech recognition on Apple Silicon and optional AI transcript cleanup."
+            )
 
-                Toggle(isOn: $store.streamingEnabled) {
-                    Text("Transcribe while speaking")
-                    Text("Faster on long dictations.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+            AbraSection(
+                label: "On-device transcription",
+                footer: "Audio is transcribed locally on Apple Silicon and never leaves your Mac for speech recognition."
+            ) {
+                AbraSettingsRow(
+                    icon: "waveform",
+                    title: "Speech model",
+                    subtitle: draft.sttBackend == "cohere"
+                        ? "Best accuracy, ~2.5 GB memory. Supports voice adaptation."
+                        : "Lighter footprint (~1.2 GB memory) for older or busy Macs."
+                ) {
+                    Picker("Speech model", selection: $draft.sttBackend) {
+                        Text("Cohere Transcribe 2.0").tag("cohere")
+                        Text("Parakeet TDT v3").tag("parakeet")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 210)
                 }
-            } header: {
-                Text("On-device transcription")
-            } footer: {
-                sectionFooter("Audio is transcribed locally on Apple Silicon and never leaves your Mac for speech recognition.")
+
+                AbraSettingsRow(
+                    icon: "dot.radiowaves.left.and.right",
+                    title: "Transcribe while speaking",
+                    subtitle: "Splits long dictations at natural pauses for lower paste latency.",
+                    showDivider: false
+                ) {
+                    Toggle("Transcribe while speaking", isOn: $store.streamingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
             }
 
-            Section {
-                Toggle(isOn: $draft.repairEnabled) {
-                    Text("Clean up transcripts")
-                    Text("Fixes proper nouns, technical terms, and punctuation after transcription.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .onChange(of: draft.repairEnabled) { _, enabled in
-                    if enabled && draft.repairModel.isEmpty {
-                        draft.applyProviderDefaults(newProvider: draft.repairProvider)
-                    }
+            AbraSection(label: "AI cleanup", footer: cleanupPrivacySummary) {
+                AbraSettingsRow(
+                    icon: "sparkles",
+                    title: "Clean up transcripts",
+                    subtitle: "Fixes proper nouns, technical terms, and punctuation after transcription.",
+                    showDivider: draft.repairEnabled
+                ) {
+                    Toggle("Clean up transcripts", isOn: $draft.repairEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                        .onChange(of: draft.repairEnabled) { _, enabled in
+                            if enabled && draft.repairModel.isEmpty {
+                                draft.applyProviderDefaults(newProvider: draft.repairProvider)
+                            }
+                        }
                 }
 
                 if draft.repairEnabled {
-                    Picker("Provider", selection: $draft.repairProvider) {
-                        Text("Groq").tag("groq")
-                        Text("Gemini").tag("gemini")
-                        Text("Anthropic").tag("anthropic")
-                        Text("OpenAI-compatible / Ollama").tag("openai_compat")
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: draft.repairProvider) { _, newVal in
-                        draft.applyProviderDefaults(newProvider: newVal)
+                    AbraSettingsRow(icon: "server.rack", title: "Provider") {
+                        Picker("Provider", selection: $draft.repairProvider) {
+                            Text("Groq").tag("groq")
+                            Text("Gemini").tag("gemini")
+                            Text("Anthropic").tag("anthropic")
+                            Text("OpenAI-compatible / Ollama").tag("openai_compat")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 224)
+                        .onChange(of: draft.repairProvider) { _, newVal in
+                            draft.applyProviderDefaults(newProvider: newVal)
+                        }
                     }
 
-                    LabeledContent("Model") {
+                    AbraSettingsRow(icon: "cpu", title: "Model") {
                         TextField("", text: $draft.repairModel, prompt: Text("qwen/qwen3.8-27b"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .frame(width: 224)
                     }
 
                     if draft.repairProvider == "openai_compat" {
-                        LabeledContent("Base URL") {
+                        AbraSettingsRow(icon: "link", title: "Base URL") {
                             TextField("", text: $draft.repairBaseUrl, prompt: Text("http://127.0.0.1:11434/v1"))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 240)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 224)
                                 .onChange(of: draft.repairBaseUrl) {
                                     draft.repairApiKeyInput = ""
                                 }
@@ -369,32 +482,38 @@ struct SpeechSettingsPane: View {
 
                     apiKeyRow
 
-                    Picker("Backup provider", selection: $draft.fallbackProvider) {
-                        Text("None").tag("")
-                        Text("Gemini").tag("gemini")
-                        Text("Groq").tag("groq")
-                        Text("Anthropic").tag("anthropic")
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: draft.fallbackProvider) { _, newVal in
-                        draft.applyFallbackDefaults(newProvider: newVal)
+                    AbraSettingsRow(
+                        icon: "arrow.triangle.branch",
+                        title: "Backup provider",
+                        showDivider: !draft.fallbackProvider.isEmpty
+                    ) {
+                        Picker("Backup provider", selection: $draft.fallbackProvider) {
+                            Text("None").tag("")
+                            Text("Gemini").tag("gemini")
+                            Text("Groq").tag("groq")
+                            Text("Anthropic").tag("anthropic")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 224)
+                        .onChange(of: draft.fallbackProvider) { _, newVal in
+                            draft.applyFallbackDefaults(newProvider: newVal)
+                        }
                     }
 
                     if !draft.fallbackProvider.isEmpty {
-                        LabeledContent("Backup model") {
+                        AbraSettingsRow(icon: "cpu", title: "Backup model", showDivider: false) {
                             TextField("", text: $draft.fallbackModel, prompt: Text("gemini-3.5-flash-lite"))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 240)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 224)
                         }
                     }
                 }
-            } header: {
-                Text("AI cleanup")
-            } footer: {
-                sectionFooter(cleanupPrivacySummary)
             }
             .disabled(draft.minimal)
+            .opacity(draft.minimal ? 0.55 : 1)
         }
     }
 
@@ -440,31 +559,32 @@ struct SpeechSettingsPane: View {
 
     @ViewBuilder
     private var apiKeyRow: some View {
-        if savedKeyMatchesDraft && !draft.editingApiKey {
-            LabeledContent("API key") {
+        AbraSettingsRow(icon: "key", title: "API key") {
+            if savedKeyMatchesDraft && !draft.editingApiKey {
                 HStack(spacing: 10) {
-                    Label("API key configured", systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        AbraStatusDot(style: .solid, size: 6)
+                        Text("Configured")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink2)
+                    }
                     Button("Replace…") {
                         draft.editingApiKey = true
                     }
-                    .controlSize(.small)
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
-            }
-        } else {
-            LabeledContent("API key") {
+            } else {
                 HStack(spacing: 8) {
                     SecureField("", text: $draft.repairApiKeyInput, prompt: Text("Paste API key"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
+                        .frame(width: 224)
                     if savedKeyMatchesDraft {
                         Button("Cancel") {
                             draft.repairApiKeyInput = ""
                             draft.editingApiKey = false
                         }
-                        .controlSize(.small)
+                        .buttonStyle(AbraGhostButtonStyle(compact: true))
                     }
                 }
             }
@@ -472,152 +592,410 @@ struct SpeechSettingsPane: View {
     }
 }
 
-// MARK: - Personalization Settings Pane (3 cohesive sections)
+// MARK: - Personalization Settings Pane
 
 struct LearningSettingsPane: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
-    @State private var rollbackNote: String?
+    @State private var actionNotice: String?
+    @State private var teacherNotice: String?
     @State private var showTrainHelp = false
+    @State private var memoryRowHovered = false
+
+    private var verifiedCount: Int {
+        max(store.learning.verifiedClips, store.status.verifiedClipCount)
+    }
+
+    private var minClipsTarget: Int {
+        max(1, store.learning.minClipsForFinetune)
+    }
 
     var body: some View {
-        SettingsFormShell(draft: draft) {
-            Section {
-                Toggle(isOn: $draft.memoryEnabled) {
-                    Text("Remember corrections")
-                    Text("Uses your previous corrections to improve future dictations.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+        SettingsScrollShell(draft: draft) {
+            AbraPageHeader(
+                title: "Personalization",
+                subtitle: "Hands-free background review, on-device voice adaptation, and correction memory."
+            )
+
+            voiceAdaptationSection
+                .disabled(draft.minimal)
+                .opacity(draft.minimal ? 0.55 : 1)
+
+            automaticReviewSection
+                .disabled(draft.minimal)
+                .opacity(draft.minimal ? 0.55 : 1)
+
+            AbraSection(
+                label: "Correction memory",
+                footer: draft.minimal ? "Off while Minimal mode is enabled." : nil
+            ) {
+                AbraSettingsRow(
+                    icon: "bookmark",
+                    title: "Remember corrections",
+                    subtitle: "Applies your past corrections to improve future dictations."
+                ) {
+                    Toggle("Remember corrections", isOn: $draft.memoryEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
                 }
 
-                Toggle(isOn: $draft.editWatcherEnabled) {
-                    Text("Learn from my edits")
-                    Text("Learns from changes you make to dictated text before sending. Only edited pastes are learned.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                AbraSettingsRow(
+                    icon: "pencil.line",
+                    title: "Learn from my edits",
+                    subtitle: "Detects changes you make before sending. Only edited pastes are learned."
+                ) {
+                    Toggle("Learn from my edits", isOn: $draft.editWatcherEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
                 }
 
                 Button {
                     store.selectedPane = .memory
                 } label: {
-                    HStack {
+                    HStack(spacing: 12) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
+                            .frame(width: 28, height: 28)
+                            .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
                         Text("Learned corrections")
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
                         Spacer()
                         Text("\(store.status.memoryCount)")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AbraTheme.ink2)
                         Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(memoryRowHovered ? AbraTheme.ink : AbraTheme.ink3)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(minHeight: 46)
+                    .background(memoryRowHovered ? AbraTheme.fillSubtle : Color.clear)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } header: {
-                Text("Learning")
-            } footer: {
-                if draft.minimal {
-                    sectionFooter("Off while Minimal mode is enabled.")
-                }
+                .onHover { memoryRowHovered = $0 }
             }
             .disabled(draft.minimal)
+            .opacity(draft.minimal ? 0.55 : 1)
 
-            Section {
-                Toggle(isOn: $draft.contextEnabled) {
-                    Text("Use Temple project context")
-                    Text("Reads the focused project name and recent git files when Temple is frontmost.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+            AbraSection(label: "Terminal context") {
+                AbraSettingsRow(
+                    icon: "terminal",
+                    title: "Use Temple project context",
+                    subtitle: "Reads the focused project name and recent git files when Temple is frontmost."
+                ) {
+                    Toggle("Use Temple project context", isOn: $draft.contextEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
                 }
 
-                Toggle(isOn: $draft.includeScreenLines) {
-                    Text("Include visible terminal text")
-                    Text("Sends recent terminal lines to AI cleanup for stronger technical accuracy. Never saved to disk.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                AbraSettingsRow(
+                    icon: "text.alignleft",
+                    title: "Include visible terminal text",
+                    subtitle: "Sends recent terminal lines to AI cleanup for technical accuracy. Never saved to disk.",
+                    showDivider: false
+                ) {
+                    Toggle("Include visible terminal text", isOn: $draft.includeScreenLines)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
                 }
                 .disabled(!draft.contextEnabled)
-            } header: {
-                Text("Terminal context")
+                .opacity(draft.contextEnabled ? 1 : 0.55)
             }
             .disabled(draft.minimal)
+            .opacity(draft.minimal ? 0.55 : 1)
+        }
+    }
 
-            Section("Voice adaptation") {
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        if store.config.activeAdapterExists && store.config.previousAdapterExists {
-                            Button("Restore previous model") {
-                                store.onRollbackAdapter? { msg in
-                                    rollbackNote = msg
-                                    store.needsEngineRestart = true
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                        Button {
-                            showTrainHelp = true
-                        } label: {
-                            Image(systemName: "questionmark.circle")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("How to train a custom voice model")
-                        .popover(isPresented: $showTrainHelp, arrowEdge: .bottom) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("On-device voice adaptation")
-                                    .font(.headline)
-                                Text(verbatim: "Run `abra-finetune` (or `make finetune`) in a terminal to fine-tune Cohere Transcribe 2.0 locally on your verified clips using Apple Silicon MLX LoRA.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(14)
-                            .frame(width: 310)
-                        }
+    // MARK: Voice Adaptation Hero Card
+
+    private var liveAdapterDisplay: (label: String, name: String) {
+        let livePath = store.status.sttAdapter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !livePath.isEmpty {
+            let name = URL(fileURLWithPath: livePath).lastPathComponent
+            return ("ACTIVE VOICE MODEL", name.isEmpty ? livePath : name)
+        }
+        if store.config.activeAdapterExists {
+            return ("SAVED VOICE MODEL (INACTIVE)", store.config.activeAdapterName)
+        }
+        return ("ON-DEVICE VOICE MODEL", "Base \(store.status.shortSttName)")
+    }
+
+    private var voiceAdaptationSection: some View {
+        let lrn = store.learning
+        let readyToTrain = verifiedCount >= minClipsTarget && lrn.finetuneSupported
+        let modelDisplay = liveAdapterDisplay
+        return AbraSection(label: "Voice adaptation") {
+            VStack(alignment: .leading, spacing: 14) {
+                // Hero header: runtime-loaded voice model + inverted WER improvement pill
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(modelDisplay.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(AbraTheme.ink3)
+                        Text(modelDisplay.name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AbraTheme.ink)
                     }
-                } label: {
-                    Text(
-                        store.config.activeAdapterExists
-                            ? "Active voice model: \(store.config.activeAdapterName)"
-                            : "No custom voice model trained yet"
-                    )
-                    if let rollbackNote {
-                        Text(rollbackNote)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        let n = store.status.verifiedClipCount
-                        Text(n >= 20 ? "\(n) verified clips · ready to train" : "\(n) verified clips")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 8)
+
+                    if let before = lrn.finetuneLastWerBefore, let after = lrn.finetuneLastWerAfter {
+                        let bPct = before * 100.0
+                        let aPct = after * 100.0
+                        let diff = aPct - bPct
+                        HStack(spacing: 8) {
+                            Text(String(format: "%.1f%% → %.1f%%", bPct, aPct))
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(AbraTheme.invInk)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(AbraTheme.invFill, in: Capsule())
+                            if diff < -0.05 {
+                                Text(String(format: "%.1f pts", diff))
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(AbraTheme.ink2)
+                            }
+                        }
                     }
                 }
 
-                if store.config.activeAdapterExists {
-                    Toggle(isOn: $draft.useActiveAdapter) {
-                        Text("Use custom voice model")
-                        Text("Applies your fine-tuned voice model when loading Cohere Transcribe 2.0.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                // Segmented progress toward verified clip threshold
+                VStack(alignment: .leading, spacing: 6) {
+                    AbraSegmentedProgressBar(current: verifiedCount, target: minClipsTarget, segments: 25)
+                    HStack {
+                        Text("\(verifiedCount) / \(minClipsTarget) verified clips")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AbraTheme.ink2)
+                        Spacer()
+                        Text(adaptationProgressNote)
+                            .font(.system(size: 12))
+                            .foregroundStyle(AbraTheme.ink3)
+                    }
+                }
+
+                if let statusLine = finetuneStatusLine {
+                    HStack(spacing: 7) {
+                        if lrn.finetuneRunning {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            AbraStatusDot(
+                                style: lrn.finetuneLastStatus == "error" || lrn.finetuneLastStatus == "timeout"
+                                    ? .warning
+                                    : (lrn.finetuneLastStatus == "promoted" ? .solid : .ring),
+                                size: 6.5
+                            )
+                        }
+                        Text(statusLine)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(AbraTheme.ink2)
+                            .lineLimit(2)
                     }
                 }
             }
+            .padding(16)
+
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+
+            if store.config.activeAdapterExists {
+                AbraSettingsRow(
+                    icon: "waveform.and.person.filled",
+                    title: "Use custom voice model",
+                    subtitle: "Applies your personalized MLX LoRA adapter when loading Cohere Transcribe 2.0."
+                ) {
+                    Toggle("Use custom voice model", isOn: $draft.useActiveAdapter)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+            }
+
+            AbraSettingsRow(
+                icon: "clock.badge.checkmark",
+                title: "Adapt voice model automatically",
+                subtitle: "Trains locally at most once per day on AC power when 25+ new verified clips arrive. Only promotes if held-out WER improves.",
+                showDivider: false
+            ) {
+                Toggle("Adapt voice model automatically", isOn: $draft.autoFinetuneEnabled)
+                    .labelsHidden()
+                    .toggleStyle(AbraToggleStyle())
+            }
+
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+
+            HStack(spacing: 10) {
+                Button(lrn.finetuneRunning ? "Training…" : "Train now") {
+                    actionNotice = nil
+                    store.onRunFinetuneNow? { err in
+                        if let err { actionNotice = err }
+                    }
+                }
+                .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                .disabled(!readyToTrain || lrn.finetuneRunning || !store.engineReady)
+
+                if store.config.activeAdapterExists && store.config.previousAdapterExists {
+                    Button("Roll back") {
+                        actionNotice = nil
+                        store.onRollbackAdapter? { msg in
+                            actionNotice = msg
+                        }
+                    }
+                    .buttonStyle(AbraGhostButtonStyle(compact: true))
+                    .disabled(lrn.finetuneRunning)
+                }
+
+                Spacer()
+
+                Button {
+                    showTrainHelp = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AbraTheme.ink3)
+                }
+                .buttonStyle(.plain)
+                .help("How on-device voice adaptation works")
+                .popover(isPresented: $showTrainHelp, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("On-device voice adaptation")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(AbraTheme.ink)
+                        Text("Fine-tunes Cohere Transcribe 2.0 locally on Apple Silicon using MLX LoRA and your verified clips. New models are evaluated on a persistent held-out split and promoted only when WER improves.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(AbraTheme.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(width: 320)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
         }
+    }
+
+    private var adaptationProgressNote: String {
+        if !store.learning.finetuneSupported {
+            return "Requires Cohere Transcribe 2.0"
+        }
+        if verifiedCount >= minClipsTarget {
+            return "Ready to adapt"
+        }
+        let remaining = minClipsTarget - verifiedCount
+        return "\(remaining) more needed"
+    }
+
+    private var finetuneStatusLine: String? {
+        if let actionNotice, !actionNotice.isEmpty { return actionNotice }
+        let lrn = store.learning
+        if lrn.finetuneRunning { return "Training locally on Apple Silicon…" }
+        guard lrn.finetuneLastStatus != "idle" else { return nil }
+        let age = formatRelativeAge(lrn.finetuneLastRunAt)
+        let when = age.isEmpty ? "" : "\(age) ago · "
+        switch lrn.finetuneLastStatus {
+        case "promoted":
+            return "Promoted \(when)held-out WER improved"
+        case "rejected":
+            return "Skipped \(when)\(lrn.finetuneLastError.isEmpty ? "base model remained better" : lrn.finetuneLastError)"
+        case "not_ready":
+            return lrn.finetuneLastError
+        case "timeout", "error", "cancelled":
+            return lrn.finetuneLastError.isEmpty ? "Last run: \(lrn.finetuneLastStatus)" : lrn.finetuneLastError
+        default:
+            return nil
+        }
+    }
+
+    // MARK: Automatic Review Card
+
+    private var automaticReviewSection: some View {
+        let lrn = store.learning
+        return AbraSection(
+            label: "Background review",
+            footer: "Both automatic review and Run now upload saved audio recordings and transcripts to your configured Gemini teacher model for audit."
+        ) {
+            AbraSettingsRow(
+                icon: "checkmark.bubble",
+                title: "Review recordings automatically",
+                subtitle: "Sends recent recordings to Gemini every 6 hours while idle and queues real word mismatches in Review.",
+                showDivider: true
+            ) {
+                Toggle("Review recordings automatically", isOn: $draft.autoTeacherEnabled)
+                    .labelsHidden()
+                    .toggleStyle(AbraToggleStyle())
+            }
+
+            HStack(spacing: 10) {
+                if lrn.teacherRunning {
+                    ProgressView().controlSize(.mini)
+                    Text("Reviewing recent recordings…")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(AbraTheme.ink2)
+                } else {
+                    AbraStatusDot(
+                        style: lrn.teacherPaused || lrn.teacherLastStatus == "error"
+                            ? .warning
+                            : (lrn.teacherLastStatus == "ok" ? .solid : .ring),
+                        size: 6.5
+                    )
+                    Text(teacherStatusSummary)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(AbraTheme.ink2)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                Button(lrn.teacherRunning ? "Running…" : "Run now") {
+                    teacherNotice = nil
+                    store.onRunTeacherNow? { err in
+                        if let err { teacherNotice = err }
+                    }
+                }
+                .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                .disabled(lrn.teacherRunning || !store.engineReady)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
+        }
+    }
+
+    private var teacherStatusSummary: String {
+        if let teacherNotice, !teacherNotice.isEmpty { return teacherNotice }
+        let lrn = store.learning
+        if lrn.teacherPaused {
+            return lrn.teacherLastError.isEmpty
+                ? "Paused · check Gemini API key"
+                : "Paused · \(lrn.teacherLastError)"
+        }
+        if lrn.teacherLastStatus == "error" {
+            return lrn.teacherLastError.isEmpty ? "Last review hit an error" : lrn.teacherLastError
+        }
+        if lrn.teacherLastStatus == "ok" {
+            let age = formatRelativeAge(lrn.teacherLastRunAt)
+            let when = age.isEmpty ? "" : "\(age) ago · "
+            return "Last run \(when)\(lrn.teacherLastProcessed) checked · \(lrn.teacherLastFlagged) queued"
+        }
+        if lrn.unreviewedClips > 0 {
+            return "Never run yet · \(lrn.unreviewedClips) clips waiting"
+        }
+        return "Idle · no unreviewed clips"
     }
 }
 
-private func sectionFooter(_ text: String) -> some View {
-    Text(verbatim: text)
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 2)
-}
+// MARK: - Shared Scroll Shell + Crisp Monochrome Inset Save Bar
 
-// MARK: - Shared Settings Form Shell + Non-Overlapping Inset Save Bar
-
-private struct SettingsFormShell<Content: View>: View {
+private struct SettingsScrollShell<Content: View>: View {
     @ObservedObject var draft: SettingsDraft
     @ViewBuilder let content: () -> Content
 
@@ -626,11 +1004,16 @@ private struct SettingsFormShell<Content: View>: View {
     }
 
     var body: some View {
-        Form {
-            content()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                content()
+            }
+            .frame(maxWidth: 640, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .background(AbraTheme.canvas)
         .disabled(draft.phase == .saving)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -639,7 +1022,7 @@ private struct SettingsFormShell<Content: View>: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeOut(duration: 0.2), value: showBar)
+        .animation(.snappy(duration: 0.2), value: showBar)
     }
 }
 
@@ -648,52 +1031,66 @@ private struct SettingsSaveBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider()
+            Rectangle()
+                .fill(AbraTheme.hairlineStrong)
+                .frame(height: 1)
+
             HStack(spacing: 12) {
                 switch draft.phase {
                 case .saving:
                     ProgressView()
                         .controlSize(.small)
-                    Text("Saving & restarting…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Text("Saving & restarting engine…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AbraTheme.ink)
                     Spacer()
 
                 case .saved:
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    AbraStatusDot(style: .solid, size: 7)
                     Text("Saved")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AbraTheme.ink)
                     Spacer()
 
                 case .error(let msg):
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.primary)
+                    AbraStatusDot(style: .warning, size: 8)
                     Text(msg)
-                        .font(.callout)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(AbraTheme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 12)
-                    Button("Revert") { draft.revert() }
+                    Button("Discard") { draft.revert() }
+                        .buttonStyle(AbraGhostButtonStyle())
                     Button("Retry") { draft.save() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AbraPrimaryButtonStyle())
 
                 case .idle:
-                    Text("\(draft.changeCount) unsaved \(draft.changeCount == 1 ? "change" : "changes")")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 7) {
+                        AbraStatusDot(style: .solid, size: 6.5)
+                        Text("\(draft.changeCount) unsaved \(draft.changeCount == 1 ? "change" : "changes") · restarts engine")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(AbraTheme.ink2)
+                    }
                     Spacer()
-                    Button("Revert") { draft.revert() }
+                    Button("Discard") { draft.revert() }
                         .keyboardShortcut(.cancelAction)
-                    Button("Save & Restart") { draft.save() }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AbraGhostButtonStyle())
+                    Button {
+                        draft.save()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Text("Save & Restart")
+                            AbraKeycap(label: "⌘S")
+                        }
+                    }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .buttonStyle(AbraPrimaryButtonStyle())
                 }
             }
-            .controlSize(.regular)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
-            .background(.bar)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(AbraTheme.cardRaised)
         }
     }
 }

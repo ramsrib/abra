@@ -31,6 +31,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var captureFailed = false
     private var currentStreamId: String?
     private var streamTimer: DispatchSourceTimer?
+    private var learningPollTimer: Timer?
+    private var learningIdleTimer: Timer?
+    private var learningPollInFlight = false
+    private var engineGeneration: Int = 0
+    private var hasSeenLearningSnapshot = false
+    private var wasTeacherRunning = false
+    private var wasFinetuneRunning = false
+    private var lastTeacherRunAt: String = ""
+    private var lastFinetuneRunAt: String = ""
+    private var lastLearningFlaggedCount: Int = -1
+    private var lastAdapterSwapSeq: Int = -1
     private var historyQuery: String = ""
     private var historyQueryGen: Int = 0
     nonisolated(unsafe) private var activeStreamId: String?  // work-queue-only
@@ -48,7 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pop.behavior = .transient
         pop.animates = true
         pop.delegate = self
-        pop.contentViewController = NSHostingController(rootView: MenuBarPopoverView(store: store))
+        pop.contentViewController = NSHostingController(
+            rootView: MenuBarPopoverView(store: store).tint(AbraTheme.ink)
+        )
         self.popover = pop
 
         wireStoreCallbacks()
@@ -79,21 +92,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         store.engineStateLabel = "Loading model…"
         engineClient.onReady = { [self] _ in
+            engineGeneration += 1
+            learningPollInFlight = false
             store.engineReady = true
             store.errorMessage = nil
             store.engineStateLabel = "Ready"
             setIcon("mic", help: "abra: ready")
             refreshAll()
+            startLearningIdleTimer()
         }
         engineClient.onRestarting = { [self] in
+            engineGeneration += 1
+            learningPollInFlight = false
             store.engineReady = false
             store.engineStateLabel = "Restarting engine…"
             stopStreamTimer()
+            stopLearningPolling()
             currentStreamId = nil
             work.async { [self] in activeStreamId = nil }
             setIcon("hourglass", help: "abra: engine restarting…")
         }
         engineClient.onGaveUp = { [self] in
+            engineGeneration += 1
+            learningPollInFlight = false
+            stopLearningPolling()
             store.engineReady = false
             fail("engine keeps crashing — see ~/Library/Logs/abra-shell.log")
         }
@@ -395,15 +417,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         store.onRollbackAdapter = { [self] done in
+            let gen = engineGeneration
             work.async { [self] in
                 let resp = engineClient.request("adapter_rollback")
                 DispatchQueue.main.async { [self] in
+                    guard gen == engineGeneration else { return }
                     if let resp, resp["ok"] as? Bool == true {
                         let active = resp["active_adapter"] as? String ?? ""
+                        let reloaded = resp["reloaded"] as? Bool ?? false
+                        refreshQuick()
                         refreshConfig()
-                        done(active.isEmpty ? "Adapter disabled — restart engine to apply" : "Rolled back — restart engine to apply")
+                        if reloaded {
+                            done(active.isEmpty ? "Reverted to base voice model" : "Restored previous voice model")
+                        } else {
+                            done(active.isEmpty
+                                 ? "Cleared saved custom voice model"
+                                 : "Updated saved voice model (enable or restart to apply)")
+                        }
                     } else {
-                        done("Rollback failed")
+                        done(resp?["error"] as? String ?? "Rollback failed")
+                    }
+                }
+            }
+        }
+        store.onRunTeacherNow = { [self] done in
+            guard store.engineReady else {
+                done("Engine is not ready yet")
+                return
+            }
+            let gen = engineGeneration
+            work.async { [self] in
+                let resp = engineClient.request("learning_run_teacher")
+                DispatchQueue.main.async { [self] in
+                    guard gen == engineGeneration, store.engineReady else { return }
+                    guard let resp, resp["ok"] as? Bool == true else {
+                        done(resp?["error"] as? String ?? "Could not start review pass")
+                        return
+                    }
+                    let started = resp["started"] as? Bool ?? false
+                    if let lrn = resp["learning"] as? [String: Any] {
+                        applyLearningStatus(LearningStatusInfo(lrn))
+                    }
+                    if started || store.learning.teacherRunning {
+                        ensureFastLearningPoll()
+                        done(nil)
+                    } else {
+                        done("Review pass could not start right now")
+                    }
+                }
+            }
+        }
+        store.onRunFinetuneNow = { [self] done in
+            guard store.engineReady else {
+                done("Engine is not ready yet")
+                return
+            }
+            let gen = engineGeneration
+            work.async { [self] in
+                let resp = engineClient.request("learning_run_finetune")
+                DispatchQueue.main.async { [self] in
+                    guard gen == engineGeneration, store.engineReady else { return }
+                    guard let resp, resp["ok"] as? Bool == true else {
+                        done(resp?["error"] as? String ?? "Could not start voice adaptation")
+                        return
+                    }
+                    let started = resp["started"] as? Bool ?? false
+                    if let lrn = resp["learning"] as? [String: Any] {
+                        applyLearningStatus(LearningStatusInfo(lrn))
+                    }
+                    if started || store.learning.finetuneRunning {
+                        ensureFastLearningPoll()
+                        done(nil)
+                    } else {
+                        done("Voice adaptation is already running or unavailable")
                     }
                 }
             }
@@ -421,10 +507,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func refreshQuick() {
         guard store.engineReady else { return }
         let gen = historyQueryGen
+        let engGen = engineGeneration
+        refreshLearning()
         work.async { [self] in
             let st = engineClient.request("status")
             let rec = engineClient.request("recent_clips", ["limit": 5])
             DispatchQueue.main.async { [self] in
+                guard engGen == engineGeneration, store.engineReady else { return }
                 if let st, st["ok"] as? Bool == true {
                     store.status = EngineStatusInfo(st)
                 }
@@ -502,6 +591,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+    }
+
+    private func refreshLearning() {
+        guard store.engineReady, !learningPollInFlight else { return }
+        learningPollInFlight = true
+        let engGen = engineGeneration
+        work.async { [self] in
+            let resp = engineClient.request("learning_status")
+            DispatchQueue.main.async { [self] in
+                // Check generation BEFORE clearing the current generation's in-flight flag
+                // so a stale reply from a retired engine can never clear an active poll.
+                guard engGen == engineGeneration else { return }
+                learningPollInFlight = false
+                guard store.engineReady else { return }
+                if let resp, resp["ok"] as? Bool == true,
+                   let lrn = resp["learning"] as? [String: Any] {
+                    applyLearningStatus(LearningStatusInfo(lrn))
+                }
+            }
+        }
+    }
+
+    private func applyLearningStatus(_ info: LearningStatusInfo) {
+        let teacherFinished = hasSeenLearningSnapshot && (
+            (wasTeacherRunning && !info.teacherRunning)
+                || info.teacherLastRunAt != lastTeacherRunAt
+        )
+        let finetuneFinished = hasSeenLearningSnapshot && (
+            (wasFinetuneRunning && !info.finetuneRunning)
+                || info.finetuneLastRunAt != lastFinetuneRunAt
+        )
+        let flaggedChanged = hasSeenLearningSnapshot && info.flaggedCount != lastLearningFlaggedCount
+        let swapCompleted = hasSeenLearningSnapshot && info.adapterSwapSeq != lastAdapterSwapSeq
+
+        hasSeenLearningSnapshot = true
+        wasTeacherRunning = info.teacherRunning
+        wasFinetuneRunning = info.finetuneRunning
+        lastTeacherRunAt = info.teacherLastRunAt
+        lastFinetuneRunAt = info.finetuneLastRunAt
+        lastLearningFlaggedCount = info.flaggedCount
+        lastAdapterSwapSeq = info.adapterSwapSeq
+
+        store.learning = info
+        store.status.flaggedCount = max(info.flaggedCount, 0)
+
+        if info.isBusy {
+            ensureFastLearningPoll()
+        } else {
+            learningPollTimer?.invalidate()
+            learningPollTimer = nil
+        }
+
+        // Refresh each job's dependent views independently (including deferred adapter swaps).
+        if teacherFinished || flaggedChanged {
+            refreshLibrary()
+        }
+        if finetuneFinished || swapCompleted {
+            refreshConfig()
+            refreshStatusOnly()
+        }
+    }
+
+    private func refreshStatusOnly() {
+        guard store.engineReady else { return }
+        let engGen = engineGeneration
+        work.async { [self] in
+            let st = engineClient.request("status")
+            DispatchQueue.main.async { [self] in
+                guard engGen == engineGeneration, store.engineReady else { return }
+                if let st, st["ok"] as? Bool == true {
+                    store.status = EngineStatusInfo(st)
+                }
+            }
+        }
+    }
+
+    private func ensureFastLearningPoll() {
+        guard learningPollTimer == nil else { return }
+        learningPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLearning()
+            }
+        }
+    }
+
+    private func startLearningIdleTimer() {
+        learningIdleTimer?.invalidate()
+        learningIdleTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLearning()
+            }
+        }
+    }
+
+    private func stopLearningPolling() {
+        learningPollTimer?.invalidate()
+        learningPollTimer = nil
+        learningIdleTimer?.invalidate()
+        learningIdleTimer = nil
+        learningPollInFlight = false
+        hasSeenLearningSnapshot = false
+        wasTeacherRunning = false
+        wasFinetuneRunning = false
+        lastTeacherRunAt = ""
+        lastFinetuneRunAt = ""
+        lastLearningFlaggedCount = -1
+        lastAdapterSwapSeq = -1
     }
 
     private func refreshAll() {
@@ -786,6 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func quit() {
+        stopLearningPolling()
         engineClient.stop()
         exit(0)
     }
@@ -796,16 +993,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopLearningPolling()
         engineClient.stop()
     }
 }
 
 MainActor.assumeIsolated {
-    // Scope app-wide macOS controls (sidebar/list/table selection, switches,
-    // prominent buttons, focus rings) to Apple's native Graphite palette.
+    // Keep app-wide controls (selection, focus rings, switches) neutral Graphite
+    // while preserving native macOS red/yellow/green window traffic lights.
     UserDefaults.standard.set(-1, forKey: "AppleAccentColor")
     UserDefaults.standard.set("0.847059 0.847059 0.862745 Graphite", forKey: "AppleHighlightColor")
-    UserDefaults.standard.set(6, forKey: "AppleAquaColorVariant")
+    UserDefaults.standard.removeObject(forKey: "AppleAquaColorVariant")
 
     let app = NSApplication.shared
     #if DEBUG

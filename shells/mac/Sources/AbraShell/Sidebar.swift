@@ -1,6 +1,5 @@
-// Sidebar.swift — Native macOS sidebar navigation for the unified abra window.
-// Deliberately never paints a custom background so macOS vibrancy renders natively.
-// Uses explicit semantic icon foregrounds for high Light & Dark contrast.
+// Sidebar.swift — High-contrast monochrome sidebar navigation for the unified
+// abra window, sharing the exact ink/card/badge visual language of MenuBarPopover.
 
 import AppKit
 import SwiftUI
@@ -14,17 +13,21 @@ struct SidebarView: View {
             get: { store.selectedPane },
             set: { if let p = $0 { store.selectedPane = p } }
         )) {
-            Section("Library") {
+            Section {
                 sidebarRow(.history)
                 sidebarRow(.review, badge: store.status.flaggedCount)
                 sidebarRow(.dictionary)
                 sidebarRow(.memory)
+            } header: {
+                sectionLabel("Library")
             }
 
-            Section("Settings") {
+            Section {
                 sidebarRow(.general, dirty: draft.isDirty(for: .general))
                 sidebarRow(.speech, dirty: draft.isDirty(for: .speech))
                 sidebarRow(.learning, dirty: draft.isDirty(for: .learning))
+            } header: {
+                sectionLabel("Settings")
             }
         }
         .listStyle(.sidebar)
@@ -33,25 +36,35 @@ struct SidebarView: View {
         }
     }
 
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.8)
+            .foregroundStyle(AbraTheme.ink3)
+    }
+
     @ViewBuilder
     private func sidebarRow(_ pane: Pane, badge: Int = 0, dirty: Bool = false) -> some View {
         let selected = store.selectedPane == pane
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             Image(systemName: pane.icon)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.72))
+                .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? AbraTheme.ink : AbraTheme.ink2)
                 .frame(width: 18, alignment: .center)
             Text(pane.title)
-                .foregroundStyle(.primary)
-            if dirty {
-                Spacer(minLength: 4)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? AbraTheme.ink : AbraTheme.ink2)
+            Spacer(minLength: 4)
+            if badge > 0 {
+                AbraCountBadge(count: badge)
+            } else if dirty {
                 Circle()
-                    .fill(Color.primary.opacity(0.65))
+                    .fill(AbraTheme.ink)
                     .frame(width: 6, height: 6)
                     .accessibilityLabel("Unsaved changes")
             }
         }
-        .badge(badge)
+        .padding(.vertical, 2)
         .tag(pane)
     }
 }
@@ -61,7 +74,6 @@ private struct EngineStatusFooter: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider()
             if store.needsEngineRestart {
                 Button {
                     store.needsEngineRestart = false
@@ -70,39 +82,40 @@ private struct EngineStatusFooter: View {
                     Label("Restart Engine", systemImage: "arrow.triangle.2.circlepath")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(AbraPrimaryButtonStyle(compact: true))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 10)
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if store.errorMessage != nil {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.primary)
+                        AbraStatusDot(style: .warning, size: 7)
                         Text("Engine error")
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
                             .lineLimit(1)
                     } else if !store.engineReady {
                         ProgressView()
                             .controlSize(.mini)
                         Text(store.engineStateLabel)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink2)
                             .lineLimit(1)
                     } else {
+                        AbraStatusDot(style: .solid, size: 6.5)
                         Text("abra")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(AbraTheme.ink)
                     }
                     Spacer(minLength: 4)
-                    Text(store.isDevBuild ? "\(store.appVersion) dev" : store.appVersion)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    Text(store.isDevBuild ? "\(store.appVersion) dev" : "v\(store.appVersion)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(AbraTheme.ink3)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .abraCard(radius: 9)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
             }
         }
     }

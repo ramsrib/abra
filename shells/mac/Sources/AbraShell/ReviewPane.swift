@@ -63,15 +63,16 @@ struct MultiLineEditor: View {
 
     var body: some View {
         TextEditor(text: $text)
-            .font(.body)
+            .font(.system(size: 14))
+            .foregroundStyle(AbraTheme.ink)
             .scrollContentBackground(.hidden)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .frame(minHeight: minHeight, maxHeight: 220)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(.separator, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1)
             )
     }
 }
@@ -80,6 +81,13 @@ struct ClipAudioPlayerBar: View {
     @ObservedObject var player: ClipAudioPlayer
     let audioPath: String
     let fallbackDuration: Double
+
+    private static let barHeights: [CGFloat] = [
+        0.34, 0.58, 0.42, 0.78, 0.92, 0.64, 0.48, 0.85,
+        0.52, 0.36, 0.72, 0.96, 0.68, 0.44, 0.82, 0.60,
+        0.38, 0.76, 0.90, 0.56, 0.46, 0.80, 0.66, 0.40,
+        0.70, 0.88, 0.54, 0.36, 0.62, 0.74, 0.48, 0.32,
+    ]
 
     private var isActive: Bool { player.playingPath == audioPath }
     private var isPlaying: Bool { isActive && player.isPlaying }
@@ -95,31 +103,33 @@ struct ClipAudioPlayerBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Button {
                 player.toggle(path: audioPath)
             } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .frame(width: 26, height: 26)
-                    .background(Color.primary.opacity(0.09), in: Circle())
-                    .overlay(Circle().strokeBorder(.separator, lineWidth: 0.75))
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(AbraTheme.invInk)
+                    .frame(width: 28, height: 28)
+                    .background(AbraTheme.invFill, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help(isPlaying ? "Pause (Space)" : "Play recording (Space)")
 
             GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(height: 4)
-                    Capsule()
-                        .fill(Color.primary.opacity(0.60))
-                        .frame(width: max(4, geo.size.width * fraction), height: 4)
+                let bars = Self.barHeights
+                let playedIdx = Int((Double(bars.count) * fraction).rounded(.down))
+                HStack(alignment: .center, spacing: 2.5) {
+                    ForEach(0..<bars.count, id: \.self) { idx in
+                        let isPlayed = isActive && idx <= playedIdx && current > 0
+                        Capsule()
+                            .fill(isPlayed ? AbraTheme.ink : AbraTheme.fillMid)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: max(4, bars[idx] * 18))
+                    }
                 }
-                .frame(maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -129,34 +139,22 @@ struct ClipAudioPlayerBar: View {
                         }
                 )
             }
-            .frame(height: 20)
+            .frame(height: 22)
 
             Text("\(formatClock(current)) / \(formatClock(duration))")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 66, alignment: .trailing)
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(AbraTheme.ink2)
+                .frame(minWidth: 72, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 9)
+        .abraCard(radius: 10)
     }
 
     private func formatClock(_ t: Double) -> String {
         let secs = max(0, Int(t.rounded(.down)))
         return String(format: "%d:%02d", secs / 60, secs % 60)
-    }
-}
-
-struct KeycapBadge: View {
-    let label: String
-
-    var body: some View {
-        Text(label)
-            .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 4.5)
-            .padding(.vertical, 1)
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.secondary.opacity(0.45), lineWidth: 0.75))
     }
 }
 
@@ -256,32 +254,30 @@ struct ReviewPane: View {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(store.engineStateLabel)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(AbraTheme.ink2)
                         Spacer()
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(.quaternary.opacity(0.45))
-                    Divider()
+                    .background(AbraTheme.cardRaised)
+                    Rectangle().fill(AbraTheme.hairline).frame(height: 1)
                 }
 
                 if let err = errorBanner {
                     HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.primary)
+                        AbraStatusDot(style: .warning, size: 7)
                         Text(err)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
                         Spacer()
                         Button("Dismiss") { errorBanner = nil }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
+                            .buttonStyle(AbraGhostButtonStyle(compact: true))
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.06))
-                    Divider()
+                    .background(AbraTheme.cardRaised)
+                    Rectangle().fill(AbraTheme.hairline).frame(height: 1)
                 }
 
                 if store.reviewItems.isEmpty {
@@ -401,9 +397,10 @@ struct ReviewPane: View {
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
 
-            Divider()
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
         }
     }
 
@@ -419,30 +416,34 @@ struct ReviewPane: View {
             if store.reviewNextCursor != nil {
                 HStack {
                     Text("Showing \(store.reviewItems.count) of \(totalRemaining)")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(AbraTheme.ink3)
                     Spacer()
                     Button("Load more") {
                         store.onLoadMoreReview?()
                     }
-                    .controlSize(.small)
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
                 .padding(.vertical, 6)
             }
         }
         .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .background(AbraTheme.card)
     }
 
     private func reviewListRow(_ item: ReviewItem) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(item.snippetAttributed)
-                .font(.body)
+                .font(.system(size: 13))
                 .lineLimit(2)
                 .truncationMode(.tail)
 
             HStack(spacing: 5) {
                 if !item.project.isEmpty {
                     Text(item.project)
+                        .fontWeight(.medium)
                 }
                 if !item.project.isEmpty && !item.relativeAge.isEmpty {
                     Text("·")
@@ -454,11 +455,12 @@ struct ReviewPane: View {
                 Text(String(format: "%.1fs", item.durationS))
                 Spacer(minLength: 0)
             }
-            .font(.callout.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.system(size: 11.5, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(AbraTheme.ink3)
         }
         .padding(.vertical, 6)
-        .frame(minHeight: 52, alignment: .leading)
+        .frame(minHeight: 54, alignment: .leading)
     }
 
     // MARK: Inspector Column
@@ -500,13 +502,16 @@ struct ReviewPane: View {
                     if !item.project.isEmpty {
                         if !item.relativeAge.isEmpty { Text("·") }
                         Text(item.project)
+                            .fontWeight(.medium)
+                            .foregroundStyle(AbraTheme.ink)
                     }
                     Spacer()
                     Text(String(format: "%.1fs", item.durationS))
-                        .font(.callout.monospacedDigit())
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
                 }
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5))
+                .foregroundStyle(AbraTheme.ink2)
                 .help(debugTooltip)
 
                 // Inline audio player (only when WAV file is on disk)
@@ -519,10 +524,11 @@ struct ReviewPane: View {
                 }
 
                 if isEditing {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Edit transcript")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("EDIT TRANSCRIPT")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(AbraTheme.ink3)
                         MultiLineEditor(text: $editDraft, minHeight: 112)
                             .focused($editorFocused)
                     }
@@ -530,52 +536,62 @@ struct ReviewPane: View {
                     // Focused inline diff card (single source of truth)
                     Text(item.diffAttributed)
                         .font(.system(size: 15))
-                        .lineSpacing(4)
+                        .lineSpacing(5)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(16)
+                        .abraCard(radius: 12)
 
                     DisclosureGroup("Show pasted & suggested", isExpanded: $showComparison) {
                         VStack(alignment: .leading, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Pasted")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("PASTED")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(AbraTheme.ink3)
                                 Text(item.finalText)
-                                    .font(.body)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(AbraTheme.ink2)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Suggested")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("SUGGESTED")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(AbraTheme.ink3)
                                 Text(item.teacherText)
-                                    .font(.body)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(AbraTheme.ink)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        .padding(.top, 8)
+                        .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .abraCard(radius: 10)
+                        .padding(.top, 8)
                     }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(AbraTheme.ink2)
                 }
             }
             .padding(20)
         }
+        .background(AbraTheme.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                Divider()
+                Rectangle().fill(AbraTheme.hairlineStrong).frame(height: 1)
                 HStack(spacing: 10) {
                     if isEditing {
                         Button("Cancel") {
                             cancelEdit()
                         }
+                        .buttonStyle(AbraGhostButtonStyle())
                         .keyboardShortcut(.cancelAction)
                         .disabled(isBusy)
 
@@ -584,33 +600,35 @@ struct ReviewPane: View {
                         Button {
                             submitSingle(item, decision: "edit", custom: editDraft)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Text("Save")
-                                KeycapBadge(label: "⌘↩")
+                                AbraKeycap(label: "⌘↩")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AbraPrimaryButtonStyle())
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(isBusy || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         Button {
                             submitSingle(item, decision: "reject", custom: nil)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Text("Reject")
-                                KeycapBadge(label: "R")
+                                AbraKeycap(label: "R")
                             }
                         }
+                        .buttonStyle(AbraSecondaryButtonStyle())
                         .disabled(isBusy)
 
                         Button {
                             beginEdit(item)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Text("Edit")
-                                KeycapBadge(label: "E")
+                                AbraKeycap(label: "E")
                             }
                         }
+                        .buttonStyle(AbraSecondaryButtonStyle())
                         .disabled(isBusy)
 
                         Spacer()
@@ -618,19 +636,18 @@ struct ReviewPane: View {
                         Button {
                             submitSingle(item, decision: "approve", custom: nil)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Text("Approve")
-                                KeycapBadge(label: "A")
+                                AbraKeycap(label: "A")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AbraPrimaryButtonStyle())
                         .disabled(isBusy)
                     }
                 }
-                .controlSize(.large)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
-                .background(.bar)
+                .background(AbraTheme.cardRaised)
             }
         }
     }
@@ -693,13 +710,14 @@ struct ReviewPane: View {
                 .padding(16)
             }
 
-            Divider()
+            Rectangle().fill(AbraTheme.hairlineStrong).frame(height: 1)
 
             HStack(spacing: 10) {
                 Button("Reject \(included.count)…") {
                     pendingBulkBatch = included
                     confirmBulkReject = true
                 }
+                .buttonStyle(AbraSecondaryButtonStyle())
                 .disabled(included.isEmpty || isBulkBusy || !store.engineReady)
 
                 Spacer()
@@ -708,86 +726,90 @@ struct ReviewPane: View {
                     pendingBulkBatch = included
                     confirmBulkApprove = true
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(AbraPrimaryButtonStyle())
                 .disabled(included.isEmpty || isBulkBusy || !store.engineReady)
             }
-            .controlSize(.large)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .background(.bar)
+            .background(AbraTheme.cardRaised)
         }
+        .background(AbraTheme.canvas)
     }
 
     private func undoToast(_ undo: ReviewSessionUndo) -> some View {
         HStack(spacing: 10) {
             Text(undo.actionLabel)
-                .font(.callout)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(AbraTheme.invInk)
             Button("Undo ⌘Z") {
                 store.onReviewUndo?(undo.clipId, undo.reviewedAt) { err in
                     if let err { errorBanner = err }
                 }
             }
-            .buttonStyle(.borderless)
-            .font(.callout.weight(.semibold))
+            .buttonStyle(.plain)
+            .font(.system(size: 12.5, weight: .bold))
+            .foregroundStyle(AbraTheme.invInk)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.separator, lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+        .background(AbraTheme.invFill, in: Capsule())
+        .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
     }
 
     // MARK: Empty States
 
     private var emptyAllCaughtUp: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Image(systemName: "checkmark.seal")
-                .font(.system(size: 38))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(AbraTheme.ink2)
             Text("All caught up")
-                .font(.title3.weight(.semibold))
-            Text("\(store.status.verifiedClipCount) verified clips · Approved clips teach memory and improve voice adaptation.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink)
+            Text("\(max(store.learning.verifiedClips, store.status.verifiedClipCount)) verified clips · Approved clips teach memory and improve voice adaptation.")
+                .font(.system(size: 13))
+                .foregroundStyle(AbraTheme.ink2)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 400)
             Button("How review items appear") {
                 showTeacherHelp = true
             }
-            .buttonStyle(.link)
-            .font(.callout)
+            .buttonStyle(AbraGhostButtonStyle(compact: true))
             .popover(isPresented: $showTeacherHelp, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Shadow review")
-                        .font(.headline)
-                    Text(verbatim: "Run `abra-teacher` (or `make teacher`) from a terminal to audit recent dictations. Only substantive word differences show up here.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Text("Background review")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
+                    Text("Turn on “Review recordings automatically” in Personalization (or click Run now) to audit recent dictations. Only real word differences show up here.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(AbraTheme.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(14)
-                .frame(width: 300)
+                .frame(width: 310)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AbraTheme.canvas)
         .padding(32)
     }
 
     private var emptyNoMatches: some View {
         VStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 30))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(AbraTheme.ink2)
             Text("No matches")
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink)
             Button("Clear filters") {
                 searchText = ""
                 selectedProject = ""
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(AbraSecondaryButtonStyle())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AbraTheme.canvas)
     }
 
     // MARK: Actions & Keyboard Triage

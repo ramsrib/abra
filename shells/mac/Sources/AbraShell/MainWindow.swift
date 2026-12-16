@@ -30,6 +30,8 @@ struct DetailRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AbraTheme.canvas)
+        .tint(AbraTheme.ink)
     }
 }
 
@@ -70,7 +72,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     private func makeWindow() -> NSWindow {
         let split = NSSplitViewController()
 
-        let sidebarVC = NSHostingController(rootView: SidebarView(store: store, draft: draft))
+        let sidebarVC = NSHostingController(rootView: SidebarView(store: store, draft: draft).tint(AbraTheme.ink))
         sidebarVC.sizingOptions = []
         let sideItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
         sideItem.minimumThickness = 200
@@ -149,7 +151,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
 
     private func updateWindowChrome() {
         guard let w = window else { return }
-        w.title = store.selectedPane.title
+        w.title = store.selectedPane.isSettings ? "" : store.selectedPane.title
         switch store.selectedPane {
         case .review:
             let n = max(store.status.flaggedCount, store.reviewTotal)

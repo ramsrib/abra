@@ -178,15 +178,16 @@ private func buildDiffAttributed(
         switch seg.kind {
         case "delete":
             piece.strikethroughStyle = .single
-            piece.foregroundColor = Color.secondary
+            piece.foregroundColor = AbraTheme.ink3
         case "insert":
-            piece.foregroundColor = Color.primary
+            piece.foregroundColor = AbraTheme.ink
             if highlightBackground {
-                piece.backgroundColor = Color.primary.opacity(0.11)
+                piece.backgroundColor = AbraTheme.fillMid
+                piece.underlineStyle = .single
             }
             piece.inlinePresentationIntent = .stronglyEmphasized
         default:
-            break
+            piece.foregroundColor = AbraTheme.ink
         }
         out.append(piece)
     }
@@ -374,7 +375,9 @@ struct EngineStatusInfo: Equatable {
     var clipStatusCounts: [String: Int] = [:]
 
     var verifiedClipCount: Int {
-        (clipStatusCounts["teacher_approved"] ?? 0) + (clipStatusCounts["user_edit"] ?? 0)
+        (clipStatusCounts["teacher_approved"] ?? 0)
+            + (clipStatusCounts["user_edit"] ?? 0)
+            + (clipStatusCounts["teacher_agreed"] ?? 0)
     }
 
     var shortSttName: String {
@@ -439,10 +442,13 @@ struct EngineConfigInfo: Equatable {
     var repairFallbackModel: String = ""
     var hasRepairApiKey: Bool = false
     var hasFallbackApiKey: Bool = false
+    var hasTeacherApiKey: Bool = false
     var contextEnabled: Bool = true
     var includeScreenLines: Bool = false
     var memoryEnabled: Bool = true
     var editWatcherEnabled: Bool = true
+    var autoTeacherEnabled: Bool = false
+    var autoFinetuneEnabled: Bool = false
     var activeAdapterExists: Bool = false
     var activeAdapterName: String = ""
     var previousAdapterExists: Bool = false
@@ -464,13 +470,78 @@ struct EngineConfigInfo: Equatable {
         self.repairFallbackModel = d["repair_fallback_model"] as? String ?? ""
         self.hasRepairApiKey = d["has_repair_api_key"] as? Bool ?? false
         self.hasFallbackApiKey = d["has_fallback_api_key"] as? Bool ?? false
+        self.hasTeacherApiKey = d["has_teacher_api_key"] as? Bool ?? false
         self.contextEnabled = d["context_enabled"] as? Bool ?? true
         self.includeScreenLines = d["include_screen_lines"] as? Bool ?? false
         self.memoryEnabled = d["memory_enabled"] as? Bool ?? true
         self.editWatcherEnabled = d["edit_watcher_enabled"] as? Bool ?? true
+        self.autoTeacherEnabled = d["auto_teacher_enabled"] as? Bool ?? false
+        self.autoFinetuneEnabled = d["auto_finetune_enabled"] as? Bool ?? false
         self.activeAdapterExists = d["active_adapter_exists"] as? Bool ?? false
         self.activeAdapterName = d["active_adapter_name"] as? String ?? ""
         self.previousAdapterExists = d["previous_adapter_exists"] as? Bool ?? false
+    }
+}
+
+struct LearningStatusInfo: Equatable {
+    var autoTeacherEnabled: Bool = false
+    var autoFinetuneEnabled: Bool = false
+    var teacherRunning: Bool = false
+    var finetuneRunning: Bool = false
+    var teacherPaused: Bool = false
+    var teacherLastRunAt: String = ""
+    var teacherLastStatus: String = "idle"
+    var teacherLastError: String = ""
+    var teacherLastProcessed: Int = 0
+    var teacherLastAgreed: Int = 0
+    var teacherLastFlagged: Int = 0
+    var teacherLastNoise: Int = 0
+    var finetuneLastRunAt: String = ""
+    var finetuneLastStatus: String = "idle"
+    var finetuneLastError: String = ""
+    var finetuneLastWerBefore: Double? = nil
+    var finetuneLastWerAfter: Double? = nil
+    var finetunePromoted: Bool = false
+    var verifiedClips: Int = 0
+    var unreviewedClips: Int = 0
+    var flaggedCount: Int = 0
+    var minClipsForFinetune: Int = 50
+    var finetuneSupported: Bool = true
+    var adapterSwapSeq: Int = 0
+    var adapterSwapPending: Bool = false
+    var finetuneLogPath: String = "~/Library/Logs/abra-finetune.log"
+
+    var isBusy: Bool { teacherRunning || finetuneRunning || adapterSwapPending }
+
+    init() {}
+
+    init(_ d: [String: Any]) {
+        self.autoTeacherEnabled = d["auto_teacher_enabled"] as? Bool ?? false
+        self.autoFinetuneEnabled = d["auto_finetune_enabled"] as? Bool ?? false
+        self.teacherRunning = d["teacher_running"] as? Bool ?? false
+        self.finetuneRunning = d["finetune_running"] as? Bool ?? false
+        self.teacherPaused = d["teacher_paused"] as? Bool ?? false
+        self.teacherLastRunAt = d["teacher_last_run_at"] as? String ?? ""
+        self.teacherLastStatus = d["teacher_last_status"] as? String ?? "idle"
+        self.teacherLastError = d["teacher_last_error"] as? String ?? ""
+        self.teacherLastProcessed = d["teacher_last_processed"] as? Int ?? 0
+        self.teacherLastAgreed = d["teacher_last_agreed"] as? Int ?? 0
+        self.teacherLastFlagged = d["teacher_last_flagged"] as? Int ?? 0
+        self.teacherLastNoise = d["teacher_last_noise"] as? Int ?? 0
+        self.finetuneLastRunAt = d["finetune_last_run_at"] as? String ?? ""
+        self.finetuneLastStatus = d["finetune_last_status"] as? String ?? "idle"
+        self.finetuneLastError = d["finetune_last_error"] as? String ?? ""
+        self.finetuneLastWerBefore = d["finetune_last_wer_before"] as? Double
+        self.finetuneLastWerAfter = d["finetune_last_wer_after"] as? Double
+        self.finetunePromoted = d["finetune_promoted"] as? Bool ?? false
+        self.verifiedClips = d["verified_clips"] as? Int ?? 0
+        self.unreviewedClips = d["unreviewed_clips"] as? Int ?? 0
+        self.flaggedCount = d["flagged_count"] as? Int ?? 0
+        self.minClipsForFinetune = d["min_clips_for_finetune"] as? Int ?? 50
+        self.finetuneSupported = d["finetune_supported"] as? Bool ?? true
+        self.adapterSwapSeq = d["adapter_swap_seq"] as? Int ?? 0
+        self.adapterSwapPending = d["adapter_swap_pending"] as? Bool ?? false
+        self.finetuneLogPath = d["finetune_log_path"] as? String ?? "~/Library/Logs/abra-finetune.log"
     }
 }
 
@@ -638,6 +709,7 @@ final class AbraStore: ObservableObject {
     @Published var needsEngineRestart = false
     @Published var status = EngineStatusInfo()
     @Published var config = EngineConfigInfo()
+    @Published var learning = LearningStatusInfo()
     @Published var configLoaded = false
     @Published var latestClip: RecentClipItem? = nil
     @Published var recentClips: [RecentClipItem] = []
@@ -719,6 +791,8 @@ final class AbraStore: ObservableObject {
     var onReviewUndo: ((Int, String, @escaping (String?) -> Void) -> Void)?
     var onSaveConfig: (([String: Any], Bool, @escaping (String?) -> Void) -> Void)?
     var onRollbackAdapter: ((@escaping (String?) -> Void) -> Void)?
+    var onRunTeacherNow: ((@escaping (String?) -> Void) -> Void)?
+    var onRunFinetuneNow: ((@escaping (String?) -> Void) -> Void)?
     var onRestartEngine: (() -> Void)?
     var onQuit: (() -> Void)?
 

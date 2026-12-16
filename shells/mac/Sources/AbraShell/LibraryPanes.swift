@@ -48,49 +48,55 @@ struct HistoryPane: View {
                 Spacer()
 
                 if let msg = statusMessage {
-                    Label(msg, systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        AbraStatusDot(style: .solid, size: 6)
+                        Text(msg)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
+                    }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
 
-            Divider()
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
             if let err = errorMessage {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.primary)
-                    Text(err).font(.callout).foregroundStyle(.primary)
+                    AbraStatusDot(style: .warning, size: 7)
+                    Text(err).font(.system(size: 12.5, weight: .medium)).foregroundStyle(AbraTheme.ink)
                     Spacer()
-                    Button("Dismiss") { errorMessage = nil }.buttonStyle(.borderless).font(.caption)
+                    Button("Dismiss") { errorMessage = nil }
+                        .buttonStyle(AbraGhostButtonStyle(compact: true))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06))
-                Divider()
+                .background(AbraTheme.cardRaised)
+                Rectangle().fill(AbraTheme.hairline).frame(height: 1)
             }
 
             if filteredClips.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: searchText.isEmpty ? "waveform" : "magnifyingglass")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(AbraTheme.ink2)
                     Text(searchText.isEmpty ? "No dictations recorded yet" : "No matching dictations")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
                     if searchText.isEmpty {
                         Text("Hold \(store.hotkey.shortLabel) to dictate. Every clip shows up here for playback, copy, or correction.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 13))
+                            .foregroundStyle(AbraTheme.ink2)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 380)
                     } else {
                         Button("Clear search") { searchText = "" }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(AbraSecondaryButtonStyle())
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
             } else {
                 HSplitView {
                     historyListColumn
@@ -128,15 +134,17 @@ struct HistoryPane: View {
     private var historyListColumn: some View {
         List(selection: $selectedId) {
             ForEach(filteredClips) { clip in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(clip.displayText)
-                        .font(.body)
+                        .font(.system(size: 13))
+                        .foregroundStyle(AbraTheme.ink)
                         .lineLimit(2)
                         .truncationMode(.tail)
 
                     HStack(spacing: 5) {
                         if !clip.project.isEmpty {
                             Text(clip.project)
+                                .fontWeight(.medium)
                             Text("·")
                         }
                         if !clip.relativeAge.isEmpty {
@@ -146,13 +154,17 @@ struct HistoryPane: View {
                         Text(String(format: "%.1fs", clip.durationS))
                         Spacer(minLength: 4)
                         if !clip.corrected.isEmpty {
-                            Text("Edited")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("EDITED")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(AbraTheme.ink2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 4))
                         }
                     }
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(AbraTheme.ink3)
                 }
                 .padding(.vertical, 6)
                 .tag(clip.clipId)
@@ -161,16 +173,19 @@ struct HistoryPane: View {
             if store.recentNextCursor != nil {
                 HStack {
                     Text("Showing \(store.recentClips.count) of \(max(store.recentTotal, store.recentClips.count))")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(AbraTheme.ink3)
                     Spacer()
                     Button("Load more") { store.onLoadMoreHistory?() }
-                        .controlSize(.small)
+                        .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
                 .padding(.vertical, 6)
             }
         }
         .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .background(AbraTheme.card)
     }
 
     @ViewBuilder
@@ -186,18 +201,22 @@ struct HistoryPane: View {
                         if !clip.project.isEmpty {
                             if !clip.relativeAge.isEmpty { Text("·") }
                             Text(clip.project)
+                                .fontWeight(.medium)
+                                .foregroundStyle(AbraTheme.ink)
                         }
                         if !clip.corrected.isEmpty {
                             Text("·")
                             Text("Edited")
-                                .fontWeight(.medium)
+                                .fontWeight(.semibold)
+                                .foregroundStyle(AbraTheme.ink)
                         }
                         Spacer()
                         Text(String(format: "%.1fs", clip.durationS))
-                            .font(.callout.monospacedDigit())
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
                     }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(AbraTheme.ink2)
                     .help(debugTooltip)
 
                     if !clip.audioPath.isEmpty {
@@ -209,63 +228,71 @@ struct HistoryPane: View {
                     }
 
                     if isEditing {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(clip.corrected.isEmpty ? "Correct transcript" : "Edit correction")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(clip.corrected.isEmpty ? "CORRECT TRANSCRIPT" : "EDIT CORRECTION")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.8)
+                                .foregroundStyle(AbraTheme.ink3)
                             MultiLineEditor(text: $editDraft, minHeight: 104)
                             Text("Saving updates correction memory and marks this clip verified for voice adaptation.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(AbraTheme.ink3)
                         }
                     } else {
                         Text(clip.displayText)
                             .font(.system(size: 15))
-                            .lineSpacing(4)
+                            .foregroundStyle(AbraTheme.ink)
+                            .lineSpacing(5)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(16)
+                            .abraCard(radius: 12)
 
                         if !clip.corrected.isEmpty && clip.corrected != clip.finalText {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Pasted")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("PASTED")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(AbraTheme.ink3)
                                 Text(clip.finalText)
-                                    .font(.body)
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(AbraTheme.ink2)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            .padding(.top, 2)
                         }
 
                         if clip.repaired && clip.rawText != clip.finalText {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Raw transcript")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("RAW TRANSCRIPT")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(AbraTheme.ink3)
                                 Text(clip.rawText)
-                                    .font(.body)
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(AbraTheme.ink2)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            .padding(.top, 2)
                         }
                     }
                 }
                 .padding(20)
             }
+            .background(AbraTheme.canvas)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
-                    Divider()
+                    Rectangle().fill(AbraTheme.hairlineStrong).frame(height: 1)
                     HStack(spacing: 10) {
                         if isEditing {
                             Button("Cancel") {
                                 editingClipId = nil
                                 editDraft = ""
                             }
+                            .buttonStyle(AbraGhostButtonStyle())
                             .keyboardShortcut(.cancelAction)
                             .disabled(savingEdit)
 
@@ -274,15 +301,25 @@ struct HistoryPane: View {
                             Button {
                                 submitCorrection(clip)
                             } label: {
-                                HStack(spacing: 6) {
+                                HStack(spacing: 7) {
                                     Text(savingEdit ? "Saving…" : "Save Correction")
-                                    KeycapBadge(label: "⌘↩")
+                                    AbraKeycap(label: "⌘↩")
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AbraPrimaryButtonStyle())
                             .keyboardShortcut(.return, modifiers: .command)
                             .disabled(savingEdit || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         } else {
+                            Button {
+                                editingClipId = clip.clipId
+                                editDraft = clip.displayText
+                            } label: {
+                                Text(clip.corrected.isEmpty ? "Correct…" : "Edit Correction…")
+                            }
+                            .buttonStyle(AbraSecondaryButtonStyle())
+
+                            Spacer()
+
                             Button {
                                 let pb = NSPasteboard.general
                                 pb.clearContents()
@@ -294,22 +331,12 @@ struct HistoryPane: View {
                             } label: {
                                 Text(copiedClipId == clip.clipId ? "Copied" : "Copy")
                             }
-
-                            Spacer()
-
-                            Button {
-                                editingClipId = clip.clipId
-                                editDraft = clip.displayText
-                            } label: {
-                                Text(clip.corrected.isEmpty ? "Correct…" : "Edit Correction…")
-                            }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AbraPrimaryButtonStyle())
                         }
                     }
-                    .controlSize(.large)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)
-                    .background(.bar)
+                    .background(AbraTheme.cardRaised)
                 }
             }
         }
@@ -379,12 +406,12 @@ struct DictionaryPane: View {
                 Spacer()
 
                 if !deletableSelected.isEmpty {
-                    Button(role: .destructive) {
+                    Button {
                         deleteSelected(deletableSelected)
                     } label: {
                         Label("Delete (\(deletableSelected.count))", systemImage: "trash")
                     }
-                    .controlSize(.regular)
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
 
                 Button {
@@ -392,60 +419,72 @@ struct DictionaryPane: View {
                 } label: {
                     Label("Add Rule", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(AbraPrimaryButtonStyle(compact: true))
                 .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
                     addRulePopover
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
 
-            Divider()
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
             if let err = dictError {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.primary)
-                    Text(err).font(.callout).foregroundStyle(.primary)
+                    AbraStatusDot(style: .warning, size: 7)
+                    Text(err).font(.system(size: 12.5, weight: .medium)).foregroundStyle(AbraTheme.ink)
                     Spacer()
-                    Button("Dismiss") { dictError = nil }.buttonStyle(.borderless).font(.caption)
+                    Button("Dismiss") { dictError = nil }
+                        .buttonStyle(AbraGhostButtonStyle(compact: true))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06))
-                Divider()
+                .background(AbraTheme.cardRaised)
+                Rectangle().fill(AbraTheme.hairline).frame(height: 1)
             }
 
             if rows.isEmpty && !searchText.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(AbraTheme.ink2)
                     Text("No matching rules")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
                     Button("Clear search") { searchText = "" }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(AbraSecondaryButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Heard", value: \.heard) { rule in
                         Text(rule.heard)
-                            .foregroundStyle(rule.builtin ? .secondary : .primary)
+                            .foregroundStyle(rule.builtin ? AbraTheme.ink3 : AbraTheme.ink)
                     }
                     TableColumn("Replace with", value: \.replacement) { rule in
                         Text(rule.replacement)
-                            .fontWeight(rule.builtin ? .regular : .medium)
-                            .foregroundStyle(rule.builtin ? .secondary : .primary)
+                            .fontWeight(rule.builtin ? .regular : .semibold)
+                            .foregroundStyle(rule.builtin ? AbraTheme.ink2 : AbraTheme.ink)
                     }
                     TableColumn("Source") { rule in
                         Text(rule.builtin ? "Built-in" : "You")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(rule.builtin ? AbraTheme.ink3 : AbraTheme.ink2)
                     }
                     .width(min: 72, ideal: 92, max: 112)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
+                .scrollContentBackground(.hidden)
+                .background(AbraTheme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(AbraTheme.hairline, lineWidth: 1)
+                )
+                .padding(16)
+                .background(AbraTheme.canvas)
                 .contextMenu(forSelectionType: DictRule.ID.self) { ids in
                     let targets = rows.filter { ids.contains($0.id) && !$0.builtin }
                     if !targets.isEmpty {
@@ -466,7 +505,8 @@ struct DictionaryPane: View {
     private var addRulePopover: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Add dictionary rule")
-                .font(.headline)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink)
             TextField("Heard (e.g. ctu)", text: $newHeard)
                 .textFieldStyle(.roundedBorder)
             TextField("Replace with (e.g. CPU)", text: $newReplacement)
@@ -475,8 +515,9 @@ struct DictionaryPane: View {
             HStack {
                 Spacer()
                 Button("Cancel") { showAddPopover = false }
+                    .buttonStyle(AbraGhostButtonStyle(compact: true))
                 Button("Add") { addRule() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(AbraPrimaryButtonStyle(compact: true))
                     .disabled(
                         newHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || newReplacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -485,6 +526,7 @@ struct DictionaryPane: View {
         }
         .padding(16)
         .frame(width: 300)
+        .background(AbraTheme.canvas)
     }
 
     private func addRule() {
@@ -554,94 +596,112 @@ struct MemoryPane: View {
                 Spacer()
 
                 if !visibleSelection.isEmpty {
-                    Button(role: .destructive) {
+                    Button {
                         requestForget(visibleSelection)
                     } label: {
                         Label("Forget (\(visibleSelection.count))", systemImage: "trash")
                     }
+                    .buttonStyle(AbraSecondaryButtonStyle(compact: true))
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
+            .background(AbraTheme.cardRaised)
 
-            Divider()
+            Rectangle().fill(AbraTheme.hairline).frame(height: 1)
 
             if let err = errorMessage {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.primary)
-                    Text(err).font(.callout).foregroundStyle(.primary)
+                    AbraStatusDot(style: .warning, size: 7)
+                    Text(err).font(.system(size: 12.5, weight: .medium)).foregroundStyle(AbraTheme.ink)
                     Spacer()
-                    Button("Dismiss") { errorMessage = nil }.buttonStyle(.borderless).font(.caption)
+                    Button("Dismiss") { errorMessage = nil }
+                        .buttonStyle(AbraGhostButtonStyle(compact: true))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06))
-                Divider()
+                .background(AbraTheme.cardRaised)
+                Rectangle().fill(AbraTheme.hairline).frame(height: 1)
             }
 
             if store.memoryEntries.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "bookmark")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(AbraTheme.ink2)
                     Text("No learned corrections yet")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
                     Text("Approve items in Review, correct clips in History, or edit pasted prompts in Temple — abra learns automatically.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(AbraTheme.ink2)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 400)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
             } else if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(AbraTheme.ink2)
                     Text("No matching corrections")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
                     Button("Clear search") { searchText = "" }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(AbraSecondaryButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AbraTheme.canvas)
             } else {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("Heard", value: \.heard) { entry in
                         Text(entry.heard)
+                            .foregroundStyle(AbraTheme.ink2)
                     }
                     TableColumn("Replace with", value: \.corrected) { entry in
                         Text(entry.corrected)
-                            .fontWeight(.medium)
-                            .foregroundStyle(.primary)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(AbraTheme.ink)
                     }
                     TableColumn("Project", value: \.contextHint) { entry in
                         Text(entry.contextHint.isEmpty ? "—" : entry.contextHint)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AbraTheme.ink2)
                     }
                     .width(min: 70, ideal: 96, max: 130)
                     TableColumn("Uses", value: \.count) { entry in
                         Text("\(entry.count)")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AbraTheme.ink2)
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     .width(min: 44, ideal: 54, max: 68)
                     TableColumn("Last seen", value: \.lastSeenAt) { entry in
                         Text(formatMemoryDate(entry.lastSeenAt))
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AbraTheme.ink3)
                             .help(String(entry.lastSeenAt.prefix(19)))
                     }
                     .width(min: 70, ideal: 86, max: 108)
                     TableColumn("Learned from", value: \.source) { entry in
                         Text(prettySource(entry.source))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(AbraTheme.ink3)
                     }
                     .width(min: 80, ideal: 96, max: 118)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
+                .scrollContentBackground(.hidden)
+                .background(AbraTheme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(AbraTheme.hairline, lineWidth: 1)
+                )
+                .padding(16)
+                .background(AbraTheme.canvas)
                 .contextMenu(forSelectionType: MemoryEntry.ID.self) { ids in
                     let targets = ids.intersection(Set(rows.map(\.id)))
                     if !targets.isEmpty {

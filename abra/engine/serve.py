@@ -411,6 +411,7 @@ def handle_request(
             "id": rid,
             "ok": True,
             "active_adapter": str(target) if target else "",
+            "reloaded": is_managed,
         }
     if cmd == "learning_status":
         sched = getattr(engine, "scheduler", None)
@@ -427,6 +428,8 @@ def handle_request(
                 backend_name=getattr(engine.stt, "backend_name", ""),
             )
             learning = tmp_sched.snapshot()
+        learning["adapter_swap_seq"] = int(getattr(engine, "_adapter_swap_seq", 0))
+        learning["adapter_swap_pending"] = bool(getattr(engine, "_adapter_swap_pending", False))
         return {"id": rid, "ok": True, "learning": learning}
     if cmd == "learning_run_teacher":
         if engine.config.minimal:
@@ -618,6 +621,8 @@ def main() -> None:
     swap_lock = threading.Lock()
     active_utterances = 0
     pending_swap: list[tuple[str, bool]] = []  # (adapter_path, persist_active_if_unset)
+    engine._adapter_swap_seq = 0
+    engine._adapter_swap_pending = False
 
     def _emit(payload: dict) -> None:
         line = json.dumps(payload, allow_nan=False)
@@ -659,12 +664,14 @@ def main() -> None:
                     )
             except Exception:
                 pass
+        engine._adapter_swap_seq = int(getattr(engine, "_adapter_swap_seq", 0)) + 1
         return True
 
     def _request_adapter_swap(target_path: str, *, persist_active_if_unset: bool) -> bool:
         with swap_lock:
             if streams or active_utterances > 0:
                 pending_swap[:] = [(target_path, persist_active_if_unset)]
+                engine._adapter_swap_pending = True
                 return False
             return _apply_swap_locked(target_path, persist_active_if_unset=persist_active_if_unset)
 
@@ -673,6 +680,7 @@ def main() -> None:
             if streams or active_utterances > 0 or not pending_swap:
                 return
             target_path, persist = pending_swap.pop(0)
+            engine._adapter_swap_pending = bool(pending_swap)
             _apply_swap_locked(target_path, persist_active_if_unset=persist)
 
     scheduler = LearningScheduler(

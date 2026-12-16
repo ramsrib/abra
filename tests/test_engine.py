@@ -2781,6 +2781,24 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             sched_ft.stop()
             store.close()
 
+    def test_ui_monochrome_and_traffic_light_invariants(self):
+        """Guard against regressions that wash out buttons under Graphite or gray out traffic lights."""
+        shell_dir = Path(__file__).resolve().parent.parent / "shells" / "mac" / "Sources" / "AbraShell"
+        swift_files = sorted(shell_dir.glob("*.swift"))
+        self.assertTrue(swift_files, f"expected Swift files in {shell_dir}")
+        for sf in swift_files:
+            text = sf.read_text(encoding="utf-8")
+            self.assertNotIn(
+                ".borderedProminent",
+                text,
+                f"{sf.name} uses .borderedProminent which washes out under Graphite; use AbraPrimaryButtonStyle()",
+            )
+            self.assertNotIn(
+                'set(6, forKey: "AppleAquaColorVariant")',
+                text,
+                f"{sf.name} sets AppleAquaColorVariant=6 which grays out native macOS traffic lights",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ struct RecordingHUDView: View {
                     HStack(spacing: 2.5) {
                         ForEach(0..<5, id: \.self) { idx in
                             Capsule()
-                                .fill(Color.primary.opacity(0.92))
+                                .fill(AbraTheme.chalk)
                                 .frame(width: 2.5, height: max(4, store.hudLevels[idx] * 14))
                                 .animation(.easeOut(duration: 0.08), value: store.hudLevels[idx])
                         }
@@ -26,50 +26,51 @@ struct RecordingHUDView: View {
                     .frame(height: 14)
 
                     Text("Listening")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.88))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
                 .background(pillBackground)
             case .processing(let label):
                 HStack(spacing: 7) {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.72)
+                        .colorScheme(.dark)
                     Text(label)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
                 .background(pillBackground)
             case .done(let summary):
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.8))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
                     Text(summary)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5.5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(pillBackground)
             case .error(let message):
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.85))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
                     Text(message)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .foregroundStyle(.primary.opacity(0.92))
+                        .foregroundStyle(AbraTheme.chalk)
                 }
                 .frame(maxWidth: 280)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5.5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(pillBackground)
             }
         }
@@ -81,12 +82,12 @@ struct RecordingHUDView: View {
 
     private var pillBackground: some View {
         Capsule()
-            .fill(.ultraThinMaterial)
+            .fill(AbraTheme.obsidian)
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
             )
-            .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+            .shadow(color: Color.black.opacity(0.32), radius: 14, y: 6)
     }
 }
 

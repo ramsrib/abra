@@ -25,13 +25,16 @@ and personal LoRA adapters can fine-tune the model to your accent and vocabulary
   automatically from your edits and reviewed clips.
 - **Self-improving loop** — optional AI cleanup (`groq`, `gemini`, `anthropic`,
   or any OpenAI-compatible/local endpoint with automatic backup provider),
-  async Shadow Teacher (`abra-teacher`), keyboard-driven **Review** queue with
-  inline audio playback and undo, and on-device MLX LoRA voice adaptation
-  (`abra-finetune`) gated on held-out WER.
-- **Native macOS app** — calm monochromatic menu bar popover, optional floating
+  two-stage Shadow Teacher (`gemini-decision-2` gate + `gemini-4-neon`),
+  keyboard-driven **Review** queue with inline audio playback and undo, and
+  on-device MLX LoRA voice adaptation gated on held-out WER. Enable hands-free
+  background review and daily voice adaptation in **Personalization**, or drive
+  them manually via `abra-teacher` / `abra-finetune`.
+- **Native macOS app** — high-contrast monochrome menu bar popover and unified
+  sidebar window (**History**, **Review**, **Dictionary**, **Memory**,
+  **General**, **Models**, **Personalization**), optional obsidian floating
   recording indicator, hold-Fn (or Right ⌥ / Right ⌘) hotkey with combo
-  pass-through, unified sidebar window (**History**, **Review**, **Dictionary**,
-  **Memory**, **General**, **Models**, **Personalization**), and Open at login.
+  pass-through, and Open at login.
 
 ## Install
 
@@ -69,9 +72,14 @@ install -m 600 config.example.toml ~/.abra/config.toml
   and `groq` (with optional `gemini` backup), `gemini`, `anthropic`, or a local
   `openai_compat` endpoint such as Ollama. When enabled with a cloud provider,
   transcript text and enabled session context are sent to that provider.
-- **Enable voice adaptation:** once trained via `abra-finetune`, enable
-  **Use custom voice model** in Settings (or set
-  `adapter = "~/.abra/adapters/active"` under `[stt]`).
+- **Enable automatic review & voice adaptation (opt-in):** in **Settings ▸ Personalization**,
+  toggle **Review recordings automatically** (uploads recent recordings to your
+  configured Gemini teacher model every 6h while idle) and **Adapt voice model
+  automatically** (trains locally at most once per day on AC power when 25+ new
+  verified clips accumulate), or trigger **Run now** / **Train now** on demand.
+  Promoted voice models hot-load automatically when **Adapt voice model
+  automatically** is enabled (unless a custom adapter path is pinned) or when
+  `adapter = "~/.abra/adapters/active"` is set under `[stt]`.
 
 ### From source (development)
 
@@ -98,8 +106,9 @@ Swift menu bar app (`shells/mac`) and a Python terminal shell (`abra/shell`).
 - `abra/engine/` — pluggable `stt.py` (`cohere` / `parakeet` / `http`),
   `stream.py` (pause-chunked local streaming), `dictionary.py`, `context.py`
   (optional Temple control socket integration, degrades cleanly when absent),
-  `memory.py`, `repair.py`, `edit_watcher.py`, `teacher.py`, `lora.py`,
-  `eval.py`, `store.py`, and `serve.py`
+  `memory.py`, `repair.py`, `edit_watcher.py`, `teacher.py`, `scheduler.py`
+  (idle-gated background teacher & AC-power/process-group-supervised LoRA
+  trainer), `lora.py`, `eval.py`, `store.py`, and `serve.py`
 - `abra/cli/` — `abra-review` (1-key diff reviewer) and `abra-finetune`
   (on-device MLX QLoRA trainer with held-out WER promotion gate)
 - `shells/mac/` — native Swift/SwiftUI macOS app (menu bar popover, floating
@@ -124,8 +133,10 @@ Every dictation stores its wav + metadata (timings, model, audio levels,
 transcript) in `clips/` with owner-only permissions — local, gitignored, yours.
 Audio never leaves your Mac during dictation. Optional cloud features are
 explicitly opt-in: enabling a cloud AI cleanup provider sends transcript text
-and enabled session context to that provider, and running `abra-teacher` sends
-saved `.wav` clips to your configured teacher model (default Gemini) for audit.
+and enabled session context to that provider, and enabling **Review recordings
+automatically**, clicking **Run now** in **Personalization**, or running
+`abra-teacher` sends saved `.wav` clips and transcripts to your configured
+teacher model (default Gemini) for audit.
 Unedited sends are never treated as training ground truth; only verified edits
 or approved Shadow Teacher clips enter `~/.abra/memory.db` and `abra-finetune`.
 Delete `clips/` or `~/.abra/` anytime.

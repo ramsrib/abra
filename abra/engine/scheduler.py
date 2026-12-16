@@ -928,15 +928,15 @@ class LearningScheduler:
                         p.unlink(missing_ok=True)
                     except OSError:
                         pass
-            with self._state_lock:
-                self._finetune_running = False
-            if release_lock:
-                self._finetune_lock.release()
             if promoted_path and self._on_adapter_promoted is not None:
                 try:
                     self._on_adapter_promoted(promoted_path)
                 except Exception as e:
                     _log(f"scheduler: adapter reload callback failed ({safe_error_summary(e)})")
+            with self._state_lock:
+                self._finetune_running = False
+            if release_lock:
+                self._finetune_lock.release()
             self._notify()
 
     def _append_finetune_log(

@@ -1,7 +1,6 @@
-// MenuBarPopover.swift — Calm, monochromatic native macOS menu bar popover.
-// Relies on native NSPopover vibrancy (no painted opaque background), concise
-// 3-step typography, fixed-height action rows (zero layout jerk), and direct
-// access to Copy Last Dictation, History, Review, and Settings.
+// MenuBarPopover.swift — High-contrast monochrome menu bar popover sharing the
+// exact "Ink & Paper / Obsidian & Chalk" surfaces, cards, badges, and keycaps
+// of the Main Window.
 
 import AppKit
 import SwiftUI
@@ -32,22 +31,23 @@ private struct PopoverActionRow<Trailing: View>: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.primary.opacity(disabled ? 0.32 : 0.78))
-                    .frame(width: 16, alignment: .center)
+                    .font(.system(size: 13, weight: hovered && !disabled ? .medium : .regular))
+                    .foregroundStyle(disabled ? AbraTheme.ink3 : (hovered ? AbraTheme.ink : AbraTheme.ink2))
+                    .frame(width: 17, alignment: .center)
                 Text(title)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.primary.opacity(disabled ? 0.38 : 1.0))
+                    .font(.system(size: 13, weight: hovered && !disabled ? .medium : .regular))
+                    .foregroundStyle(disabled ? AbraTheme.ink3 : AbraTheme.ink)
                 Spacer()
                 trailing()
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(hovered && !disabled ? Color.primary.opacity(0.10) : Color.clear)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hovered && !disabled ? AbraTheme.fillSubtle : Color.clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .animation(.snappy(duration: 0.14), value: hovered)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -63,24 +63,24 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerRow
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 4)
                 .padding(.top, 2)
-                .padding(.bottom, 8)
+                .padding(.bottom, 10)
 
             if let err = store.errorMessage {
                 statusBanner(icon: "exclamationmark.triangle.fill", text: err)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 10)
             } else if !store.engineReady {
                 statusBanner(icon: "hourglass", text: store.engineStateLabel)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 10)
             }
 
             modelSummaryCard
-                .padding(.bottom, 8)
+                .padding(.bottom, 10)
 
             menuDivider
 
-            VStack(spacing: 1) {
+            VStack(spacing: 2) {
                 PopoverActionRow(
                     icon: copiedLast ? "checkmark" : "doc.on.doc",
                     title: copiedLast ? "Copied to Clipboard" : "Copy Last Dictation",
@@ -101,43 +101,37 @@ struct MenuBarPopoverView: View {
                     store.onOpenPane?(.review)
                 } trailing: {
                     if store.status.flaggedCount > 0 {
-                        Text("\(store.status.flaggedCount)")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        AbraCountBadge(count: store.status.flaggedCount)
                     }
                 }
 
                 PopoverActionRow(icon: "gearshape", title: "Settings…") {
                     store.onOpenPane?(.general)
                 } trailing: {
-                    Text("⌘,")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
+                    AbraKeycap(label: "⌘,")
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
 
             menuDivider
 
             PopoverActionRow(icon: "power", title: "Quit abra") {
                 store.onQuit?()
             } trailing: {
-                Text("⌘Q")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.secondary)
+                AbraKeycap(label: "⌘Q")
             }
             .keyboardShortcut("q", modifiers: .command)
-            .padding(.top, 4)
+            .padding(.top, 6)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
-        .frame(width: 272)
+        .padding(12)
+        .frame(width: 280)
+        .background(AbraTheme.canvas)
     }
 
     private var menuDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.12))
+            .fill(AbraTheme.hairline)
             .frame(height: 1)
             .padding(.horizontal, 4)
     }
@@ -145,93 +139,104 @@ struct MenuBarPopoverView: View {
     // MARK: Header
 
     private var headerRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
+            AbraStatusDot(
+                style: store.errorMessage != nil ? .warning : (store.engineReady ? .solid : .ring),
+                size: 7
+            )
             Text("abra")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink)
             if store.isDevBuild {
                 Text("DEV")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(AbraTheme.invInk)
                     .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.09), in: Capsule())
+                    .padding(.vertical, 1.5)
+                    .background(AbraTheme.invFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            } else {
+                Text("v\(store.appVersion)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(AbraTheme.ink3)
             }
             Spacer()
-            Text("Hold \(store.hotkey.shortLabel)")
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text("Hold")
+                    .font(.system(size: 11))
+                    .foregroundStyle(AbraTheme.ink3)
+                AbraKeycap(label: store.hotkey.shortLabel)
+            }
         }
     }
 
     private func statusBanner(icon: String, text: String) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(AbraTheme.ink)
             Text(text)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.primary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(AbraTheme.ink)
                 .lineLimit(2)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        .abraCard(radius: 9, raised: true)
     }
 
-    // MARK: Clickable Model Summary (opens Models settings)
+    // MARK: Clickable Model Summary Card (opens Models settings)
 
     private var modelSummaryCard: some View {
         Button {
             store.onOpenPane?(.speech)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14)
-                    Text(store.engineReady ? store.status.shortSttName : "Loading model…")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer()
-                }
+            HStack(spacing: 10) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AbraTheme.ink)
+                    .frame(width: 28, height: 28)
+                    .background(AbraTheme.fillSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                HStack(spacing: 7) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14)
-                    Text(cleanupSummary)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(store.engineReady ? store.status.shortSttName : "Loading model…")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.ink)
                         .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer()
+
+                    HStack(spacing: 5) {
+                        AbraStatusDot(style: hasCleanup ? .solid : .ring, size: 5.5)
+                        Text(cleanupSummary)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(AbraTheme.ink2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(cardHovered ? AbraTheme.ink : AbraTheme.ink3)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                Color.primary.opacity(cardHovered ? 0.08 : 0.045),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .abraCard(radius: 10, raised: cardHovered)
+            .animation(.snappy(duration: 0.14), value: cardHovered)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { over in cardHovered = over }
         .help("Open Models settings")
     }
 
+    private var hasCleanup: Bool {
+        let prov = store.status.repairProvider.lowercased()
+        return store.engineReady && !prov.isEmpty && prov != "none"
+    }
+
     private var cleanupSummary: String {
-        guard store.engineReady else { return "—" }
+        guard store.engineReady else { return "Starting…" }
         let prov = store.status.repairProvider.lowercased()
         if prov.isEmpty || prov == "none" { return "On-device only" }
         switch prov {

@@ -18,57 +18,80 @@ enum SnapshotMode {
         let store = makeSampleStore()
         let draft = SettingsDraft(store: store)
 
-        // 1) Menu Bar Popover (Light & Dark — rendered over a realistic neutral surface)
+        // 1) Menu Bar Popover (Light & Dark)
         renderSwiftUI(
-            MenuBarPopoverView(store: store)
-                .background(Color(nsColor: .windowBackgroundColor)),
-            size: NSSize(width: 272, height: 240),
+            MenuBarPopoverView(store: store).tint(AbraTheme.ink),
+            size: NSSize(width: 280, height: 240),
             to: outDir.appendingPathComponent("popover-light.png"),
             autoHeight: true,
             appearance: .aqua
         )
         renderSwiftUI(
-            MenuBarPopoverView(store: store)
-                .background(Color(nsColor: .windowBackgroundColor)),
-            size: NSSize(width: 272, height: 240),
+            MenuBarPopoverView(store: store).tint(AbraTheme.ink),
+            size: NSSize(width: 280, height: 240),
             to: outDir.appendingPathComponent("popover-dark.png"),
             autoHeight: true,
             appearance: .darkAqua
         )
 
-        // 2) Unified Main Window across panes (Light & Dark)
+        // 1b) Floating Recording HUD pill over Light & Dark backdrops
+        store.hudPhase = .recording
+        store.hudLevels = [0.45, 0.82, 1.0, 0.72, 0.40]
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 220, height: 74),
+            to: outDir.appendingPathComponent("hud-light.png"),
+            autoHeight: true,
+            appearance: .aqua
+        )
+
+        // 2) Unified Main Window across ALL panes (Light & Dark)
         let panesToCapture: [(Pane, String, NSAppearance.Name)] = [
             (.general, "window-general-light.png", .aqua),
+            (.general, "window-general-dark.png", .darkAqua),
             (.speech, "window-speech-light.png", .aqua),
             (.speech, "window-speech-dark.png", .darkAqua),
             (.learning, "window-learning-light.png", .aqua),
+            (.learning, "window-learning-dark.png", .darkAqua),
             (.review, "window-review-light.png", .aqua),
             (.review, "window-review-dark.png", .darkAqua),
             (.history, "window-history-light.png", .aqua),
+            (.history, "window-history-dark.png", .darkAqua),
             (.dictionary, "window-dictionary-light.png", .aqua),
+            (.dictionary, "window-dictionary-dark.png", .darkAqua),
             (.memory, "window-memory-light.png", .aqua),
+            (.memory, "window-memory-dark.png", .darkAqua),
         ]
         for (pane, name, app) in panesToCapture {
             store.selectedPane = pane
             renderUnifiedWindow(
                 store: store,
                 draft: draft,
-                size: NSSize(width: 960, height: 640),
+                size: NSSize(width: 960, height: 660),
                 to: outDir.appendingPathComponent(name),
                 appearance: app
             )
         }
 
-        // 3) Settings dirty state with inset Save & Restart bar
+        // 3) Personalization dirty state (Save & Restart bar) in Light & Dark
         let dirtyDraft = SettingsDraft(store: store)
-        dirtyDraft.repairModel = "llama-3.3-70b-versatile"
-        store.selectedPane = .speech
+        dirtyDraft.useActiveAdapter.toggle()
+        store.selectedPane = .learning
         renderUnifiedWindow(
             store: store,
             draft: dirtyDraft,
-            size: NSSize(width: 960, height: 640),
-            to: outDir.appendingPathComponent("window-speech-dirty-light.png"),
+            size: NSSize(width: 960, height: 660),
+            to: outDir.appendingPathComponent("window-learning-dirty-light.png"),
             appearance: .aqua
+        )
+        renderUnifiedWindow(
+            store: store,
+            draft: dirtyDraft,
+            size: NSSize(width: 960, height: 660),
+            to: outDir.appendingPathComponent("window-learning-dirty-dark.png"),
+            appearance: .darkAqua
         )
 
         print("snapshots written to \(outDir.path)")
@@ -88,6 +111,7 @@ enum SnapshotMode {
         s.status = EngineStatusInfo([
             "stt_backend": "cohere",
             "stt_model": "mlx-community/cohere-transcribe-2.0-8bit",
+            "stt_adapter": "~/.abra/adapters/20261215-233202-cohere-r4",
             "repair_provider": "groq",
             "repair_model": "qwen/qwen3.8-27b",
             "context_enabled": true,
@@ -101,11 +125,15 @@ enum SnapshotMode {
                 "flagged": 148,
             ],
         ])
+        let nowIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600 * 2))
+        let oldIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600 * 18))
+
         s.config = EngineConfigInfo([
             "config_path": "~/.abra/config.toml",
             "minimal": false,
             "stt_backend": "cohere",
             "stt_model": "mlx-community/cohere-transcribe-2.0-8bit",
+            "stt_adapter": "~/.abra/adapters/active",
             "repair_enabled": true,
             "repair_provider": "groq",
             "repair_model": "qwen/qwen3.8-27b",
@@ -113,15 +141,40 @@ enum SnapshotMode {
             "repair_fallback_model": "gemini-3.5-flash-lite",
             "has_repair_api_key": true,
             "has_fallback_api_key": true,
+            "has_teacher_api_key": true,
             "context_enabled": true,
             "include_screen_lines": false,
             "memory_enabled": true,
             "edit_watcher_enabled": true,
-            "active_adapter_exists": false,
+            "auto_teacher_enabled": true,
+            "auto_finetune_enabled": true,
+            "active_adapter_exists": true,
+            "active_adapter_name": "20261215-233202-cohere-r4",
+            "previous_adapter_exists": true,
         ])
-
-        let nowIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600 * 2))
-        let oldIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600 * 18))
+        s.learning = LearningStatusInfo([
+            "auto_teacher_enabled": true,
+            "auto_finetune_enabled": true,
+            "teacher_running": false,
+            "finetune_running": false,
+            "teacher_paused": false,
+            "teacher_last_run_at": nowIso,
+            "teacher_last_status": "ok",
+            "teacher_last_processed": 30,
+            "teacher_last_agreed": 24,
+            "teacher_last_flagged": 4,
+            "teacher_last_noise": 2,
+            "finetune_last_run_at": oldIso,
+            "finetune_last_status": "promoted",
+            "finetune_last_wer_before": 0.1026,
+            "finetune_last_wer_after": 0.0667,
+            "finetune_promoted": true,
+            "verified_clips": 84,
+            "unreviewed_clips": 7,
+            "flagged_count": 148,
+            "min_clips_for_finetune": 50,
+            "finetune_supported": true,
+        ])
 
         s.recentClips = [
             RecentClipItem([
@@ -251,7 +304,7 @@ enum SnapshotMode {
         appearance: NSAppearance.Name
     ) {
         let split = NSSplitViewController()
-        let sideVC = NSHostingController(rootView: SidebarView(store: store, draft: draft))
+        let sideVC = NSHostingController(rootView: SidebarView(store: store, draft: draft).tint(AbraTheme.ink))
         sideVC.sizingOptions = []
         let side = NSSplitViewItem(sidebarWithViewController: sideVC)
         side.minimumThickness = 212
@@ -280,7 +333,7 @@ enum SnapshotMode {
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .visible
         win.toolbarStyle = .unified
-        win.title = store.selectedPane.title
+        win.title = store.selectedPane.isSettings ? "" : store.selectedPane.title
         win.subtitle = subtitle(for: store)
 
         let tbDel = SnapshotToolbarDelegate()
