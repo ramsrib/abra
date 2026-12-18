@@ -22,6 +22,8 @@ from typing import Callable, Protocol, runtime_checkable
 from .config import ContextConfig, DEFAULT_TEMPLE_SOCKET
 
 TEMPLE_PROTOCOL_VERSION = 6
+# The first protocol with `sessions.focused` (Temple 0.20.4).
+_FOCUSED_MIN_VERSION = 5
 _SOCKET_TIMEOUT_S = 0.15
 _GIT_CACHE_TTL_S = 15.0
 _TAIL_BYTES = 32_768
@@ -371,10 +373,15 @@ class TempleContextProvider:
         """Ask Temple for the session whose terminal has the keyboard
         (`sessions.focused`), with the lines it shows when `screen`. Temple
         answers `not_found` while a field, a sheet or an overlay has the
-        keyboard: then there is no session to use. Only a Temple that does
-        not know the command (`invalid`: older, or another protocol version)
-        is asked for its session list instead."""
+        keyboard: then there is no session to use. A Temple on protocol 5
+        is asked again in 5 (`sessions.focused` is unchanged there; 6 only
+        added fields). Only a Temple that does not know the command
+        (`invalid`: older) is asked for its session list instead."""
         resp = self._send_control({"command": "sessions.focused", "screen": screen})
+        version = resp.get("version") if isinstance(resp, dict) else None
+        if (isinstance(version, int) and _FOCUSED_MIN_VERSION <= version < TEMPLE_PROTOCOL_VERSION
+                and isinstance(resp.get("error"), dict)):
+            resp = self._send_control({"command": "sessions.focused", "screen": screen}, version=version)
         if not isinstance(resp, dict):
             return None, [], ""
         sess = resp.get("session")

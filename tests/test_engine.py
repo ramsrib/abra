@@ -725,6 +725,46 @@ class ReviewRegressionTests(unittest.TestCase):
 
 
 class Milestone3AndStreamingTests(unittest.TestCase):
+    def test_temple_protocol_5_is_asked_again_in_5(self):
+        """A Temple still on protocol 5 refuses a 6 request; `sessions.focused`
+        is unchanged in 5, so abra asks it there rather than fall back to the
+        session list (which loses the screen and the keyboard check)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "control.sock"
+            seen_reqs: list[dict] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            responses = [
+                {"version": 5, "error": {"code": "invalid", "message": "This temple command speaks protocol 6 and Temple speaks 5."}},
+                {"version": 5, "session": {"id": "local-1", "focused": True, "cli": "claude", "project": tmp,
+                                           "title": "t", "host": "", "state": "running"},
+                 "screen_lines": ["$ make test"]},
+            ]
+
+            def serve():
+                for resp in responses:
+                    conn, _ = srv.accept()
+                    seen_reqs.append(json.loads(conn.recv(4096).decode().strip()))
+                    conn.sendall((json.dumps(resp) + "\n").encode())
+                    conn.close()
+                srv.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            prov = TempleContextProvider(socket_path=sock_path, include_git_files=False,
+                                         include_screen_lines=True, frontmost_checker=lambda: True)
+            snap = prov.capture()
+            t.join(timeout=2)
+
+            self.assertEqual(seen_reqs, [
+                {"version": 6, "command": "sessions.focused", "screen": True},
+                {"version": 5, "command": "sessions.focused", "screen": True},
+            ])
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap.session_id, "local-1")
+            self.assertEqual(snap.screen_lines, ["$ make test"])
+
     def test_temple_sessions_context_viewport_and_remote_tab(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
