@@ -742,7 +742,7 @@ class Milestone3AndStreamingTests(unittest.TestCase):
                 # 2) Remote SSH tab (host != "") still returns viewport screen_lines
                 responses = [
                     {
-                        "version": 5,
+                        "version": 6,
                         "session": {
                             "id": "local-1",
                             "focused": True,
@@ -756,7 +756,7 @@ class Milestone3AndStreamingTests(unittest.TestCase):
                         "screen_lines": ["$ pytest tests/", "16 passed in 0.04s"],
                     },
                     {
-                        "version": 5,
+                        "version": 6,
                         "session": {
                             "id": "remote-1",
                             "focused": True,
@@ -770,10 +770,10 @@ class Milestone3AndStreamingTests(unittest.TestCase):
                     },
                     # A field or an overlay has the keyboard: no session, and
                     # no second request for the session list.
-                    {"version": 5, "error": {"code": "not_found", "message": "No session's terminal has the keyboard."}},
+                    {"version": 6, "error": {"code": "not_found", "message": "No session's terminal has the keyboard."}},
                     # After a paste: identity only, no screen.
                     {
-                        "version": 5,
+                        "version": 6,
                         "session": {"id": "local-1", "focused": True, "cli": "claude",
                                     "project": str(tmp_path), "title": "refactor engine", "host": "", "state": "running"},
                     },
@@ -801,10 +801,10 @@ class Milestone3AndStreamingTests(unittest.TestCase):
             t.join(timeout=2)
 
             self.assertEqual(seen_reqs, [
-                {"version": 5, "command": "sessions.focused", "screen": True},
-                {"version": 5, "command": "sessions.focused", "screen": True},
-                {"version": 5, "command": "sessions.focused", "screen": True},
-                {"version": 5, "command": "sessions.focused", "screen": False},
+                {"version": 6, "command": "sessions.focused", "screen": True},
+                {"version": 6, "command": "sessions.focused", "screen": True},
+                {"version": 6, "command": "sessions.focused", "screen": True},
+                {"version": 6, "command": "sessions.focused", "screen": False},
             ])
             self.assertIsNone(nothing)
             self.assertIsNotNone(after_paste)

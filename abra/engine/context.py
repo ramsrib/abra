@@ -21,7 +21,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from .config import ContextConfig, DEFAULT_TEMPLE_SOCKET
 
-TEMPLE_PROTOCOL_VERSION = 5
+TEMPLE_PROTOCOL_VERSION = 6
 _SOCKET_TIMEOUT_S = 0.15
 _GIT_CACHE_TTL_S = 15.0
 _TAIL_BYTES = 32_768
