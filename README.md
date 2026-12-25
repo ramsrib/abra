@@ -140,6 +140,11 @@ abra builds on ideas from other open-source dictation apps, both worth a look:
 - [VoiceInk](https://github.com/Beingpax/VoiceInk)
 - [Handy](https://github.com/cjpais/Handy)
 
+## Security
+
+Report a security problem privately, not in a public issue: see
+[SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE)

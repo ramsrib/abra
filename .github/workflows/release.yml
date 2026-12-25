@@ -11,7 +11,9 @@
 # Runs scripts/release.sh, the same as `make release` (build, sign, notarize, staple, zip, GitHub
 # release, tap bump) for the version in shells/mac/Sources/AbraShell/Info.plist.
 # This file only gives it what a releasing Mac has: the Developer ID identity,
-# the notary key and a tap checkout. Secrets: NOTES.md, "Releasing from GitHub".
+# the notary key and a tap checkout. The secrets live in the `release`
+# environment, which only `main` may deploy to, so no other branch can read
+# them (NOTES.md, "Releasing from GitHub: secrets").
 name: release
 
 on:
@@ -44,6 +46,7 @@ defaults:
 jobs:
   release:
     runs-on: xcode-27
+    environment: release
     timeout-minutes: 45
     steps:
       - name: Preflight
@@ -54,9 +57,9 @@ jobs:
           HAVE_TAP: ${{ secrets.TAP_DEPLOY_KEY != '' }}
         run: |
           [[ $REF == refs/heads/main ]] || { echo "::error::releases run from main, not $REF"; exit 1; }
-          [[ $HAVE_CERT == true ]] || { echo "::error::secrets DEVELOPER_ID_P12 and DEVELOPER_ID_P12_PASSWORD are not set"; exit 1; }
-          [[ $HAVE_NOTARY == true ]] || { echo "::error::secrets NOTARY_KEY_P8, NOTARY_KEY_ID and NOTARY_ISSUER are not all set"; exit 1; }
-          [[ $HAVE_TAP == true ]] || { echo "::error::secret TAP_DEPLOY_KEY (write deploy key on ramsrib/homebrew-tap) is not set"; exit 1; }
+          [[ $HAVE_CERT == true ]] || { echo "::error::secrets DEVELOPER_ID_P12 and DEVELOPER_ID_P12_PASSWORD are not set in the release environment"; exit 1; }
+          [[ $HAVE_NOTARY == true ]] || { echo "::error::secrets NOTARY_KEY_P8, NOTARY_KEY_ID and NOTARY_ISSUER are not all set in the release environment"; exit 1; }
+          [[ $HAVE_TAP == true ]] || { echo "::error::secret TAP_DEPLOY_KEY (write deploy key on ramsrib/homebrew-tap) is not set in the release environment"; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

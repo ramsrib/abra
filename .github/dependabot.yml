@@ -1,0 +1,16 @@
+# Dependency updates. Actions stay pinned to full commit SHAs (the repo
+# requires it); Dependabot moves the pin and its version comment together.
+# Review each update before merging: nothing here merges on its own.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
