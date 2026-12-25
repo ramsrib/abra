@@ -83,10 +83,13 @@ NOTES="Signed and notarized Abra.app.
 
 Install: \`brew install ramsrib/tap/abra\` — or download the zip, drag Abra.app
 to /Applications, and set up the engine per the README."
-# A draft is what a failed upload left behind: start it over. The tag is made
-# when the release is published, with the zip already attached.
+# Upload to a draft, then publish in a request of its own: GitHub makes the tag
+# at publish, with the zip already attached. A draft is what a failed upload
+# left behind: start it over. If the publish answer is lost, a rerun finds the
+# release published and only bumps the cask.
 [[ $state != draft ]] || gh release delete "v$VERSION" --yes
-gh release create "v$VERSION" "$ZIP" --target "$(git rev-parse HEAD)" \
+gh release create "v$VERSION" "$ZIP" --draft --target "$(git rev-parse HEAD)" \
     --title "abra $VERSION" --notes "$NOTES"
+gh release edit "v$VERSION" --draft=false
 
 bump_cask "$SHA"
