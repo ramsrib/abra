@@ -390,15 +390,34 @@ class Engine:
         with self._lock:
             return bool(fn(adapter_path))
 
+    def _repair_is_local(self) -> bool:
+        from urllib.parse import urlparse
+        target = getattr(self.repair, "_primary", self.repair)
+        if getattr(target, "provider_name", "") != "openai_compat":
+            return False
+        raw_url = getattr(target, "_url", "") or self.config.repair.base_url or ""
+        host = (urlparse(raw_url).hostname or "").lower()
+        return host in {"localhost", "127.0.0.1", "::1"}
+
+    def _repair_fallback_provider(self) -> str:
+        fb = getattr(self.repair, "_secondary", None)
+        if fb is None:
+            return ""
+        prov = str(getattr(fb, "provider_name", "") or "").strip().lower()
+        return "" if prov in ("", "none") else prov
+
     def status_dict(self) -> dict:
         """Machine-readable engine status (all snake_case keys)."""
         counts = self.store.count_by_status() if self.store else {}
         return {
+            "minimal": bool(self.config.minimal),
             "stt_backend": getattr(self.stt, "backend_name", "unknown"),
             "stt_model": self.model_id,
             "stt_adapter": getattr(self.stt, "adapter_path", ""),
             "repair_provider": self.repair.provider_name,
             "repair_model": self.repair.model,
+            "repair_is_local": self._repair_is_local(),
+            "repair_fallback_provider": self._repair_fallback_provider(),
             "context_enabled": not isinstance(self.context_provider, NullContextProvider),
             "memory_enabled": self.memory is not None,
             "memory_count": self.memory.count() if self.memory is not None else 0,

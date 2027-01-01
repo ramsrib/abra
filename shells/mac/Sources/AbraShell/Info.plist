@@ -23,6 +23,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>abra records while you hold the hotkey and transcribes entirely on-device.</string>
+	<string>abra records audio while you hold the push-to-talk hotkey or use hands-free dictation, and transcribes locally on-device by default.</string>
 </dict>
 </plist>

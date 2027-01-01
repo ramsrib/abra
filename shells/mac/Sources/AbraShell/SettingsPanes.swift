@@ -405,8 +405,8 @@ struct SpeechSettingsPane: View {
     var body: some View {
         SettingsScrollShell(draft: draft) {
             AbraSection(
-                label: "On-device transcription",
-                footer: "Audio is transcribed locally on Apple Silicon and never leaves your Mac for speech recognition."
+                label: "Speech recognition",
+                footer: sttPrivacySummary
             ) {
                 AbraSettingsRow(
                     icon: "waveform",
@@ -658,21 +658,80 @@ struct SpeechSettingsPane: View {
         return "Loading native CPU model…"
     }
 
+    private var sttPrivacySummary: String {
+        let hasRuntime = !store.status.sttBackend.isEmpty
+        if hasRuntime {
+            if store.status.sttBackend == "http" {
+                return "A custom remote speech server is active; recorded audio is posted to that HTTP endpoint."
+            }
+            return "Audio is transcribed locally on Apple Silicon (unless Background review is enabled separately in Personalization)."
+        }
+        if !draft.minimal && store.config.sttBackend == "http" {
+            return "A custom remote speech server is configured; recorded audio is posted to that HTTP endpoint."
+        }
+        return "Audio is transcribed locally on Apple Silicon by default (unless you configure a custom remote speech server or enable Background review)."
+    }
+
+    private func isLoopbackEndpoint(_ rawURL: String) -> Bool {
+        guard let host = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
     private var cleanupPrivacySummary: String {
+        let hasRuntime = !store.status.sttBackend.isEmpty
+        if hasRuntime {
+            let runtimeRepair = store.status.repairProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let runtimeRepairActive = !runtimeRepair.isEmpty && runtimeRepair != "none"
+            let runtimeFallback = store.status.repairFallbackProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let runtimeAutoTeacher = store.learning.autoTeacherEnabled
+
+            if runtimeRepairActive {
+                let isLocalRuntime = runtimeRepair == "openai_compat" && store.status.repairIsLocal
+                var line = isLocalRuntime
+                    ? "Active runtime sends transcript text and enabled context to your local endpoint."
+                    : "Active runtime sends transcript text and enabled context to \(displayProviderName(runtimeRepair))."
+                if !runtimeFallback.isEmpty {
+                    line += " \(displayProviderName(runtimeFallback)) is active as fallback if unavailable."
+                }
+                if !draft.repairEnabled || draft.minimal {
+                    line += " (Active via runtime override.)"
+                }
+                if runtimeAutoTeacher {
+                    line += " Background review is also active."
+                }
+                return line
+            }
+            if store.status.minimal {
+                return "Off while Minimal mode is active."
+            }
+            if runtimeAutoTeacher {
+                return "AI cleanup is off. Background review is active separately in Personalization."
+            }
+            return "AI cleanup is off. No transcript text is sent for cloud cleanup."
+        }
+
         if draft.minimal {
             return "Off while Minimal mode is enabled."
         }
         if !draft.repairEnabled {
-            return "Off. Transcripts stay 100% on this Mac."
+            if draft.autoTeacherEnabled {
+                return "AI cleanup is off. Background review is enabled separately in Personalization."
+            }
+            return "AI cleanup is off. No transcript text is sent for cloud cleanup."
         }
         let primaryName = displayProviderName(draft.repairProvider)
         let isLocalCustom = draft.repairProvider == "openai_compat"
-            && (draft.repairBaseUrl.contains("127.0.0.1") || draft.repairBaseUrl.contains("localhost"))
+            && isLoopbackEndpoint(draft.repairBaseUrl)
         var line = isLocalCustom
             ? "Sends transcript text and enabled context to your local endpoint."
             : "Sends transcript text and enabled context to \(primaryName)."
         if !draft.fallbackProvider.isEmpty {
             line += " \(displayProviderName(draft.fallbackProvider)) is used if unavailable."
+        }
+        if draft.autoTeacherEnabled {
+            line += " Background review is also active."
         }
         return line
     }
@@ -849,7 +908,7 @@ struct LearningSettingsPane: View {
                 AbraSettingsRow(
                     icon: "terminal",
                     title: "Use Temple project context",
-                    subtitle: "Reads the focused project name and recent git files when Temple is frontmost."
+                    subtitle: "Reads the focused project name, recent git files, and recent conversation turns when Temple is frontmost."
                 ) {
                     Toggle("Use Temple project context", isOn: $draft.contextEnabled)
                         .labelsHidden()

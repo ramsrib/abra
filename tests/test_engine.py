@@ -54,7 +54,13 @@ from abra.engine.lora import (
     rollback_adapter,
     save_adapter,
 )
-from abra.engine.memory import Correction, CorrectionMemory, extract_diff_pairs
+from abra.engine.memory import (
+    Correction,
+    CorrectionMemory,
+    extract_diff_pairs,
+    is_plausible_asr_pair,
+    phonetic_similarity,
+)
 from abra.engine.repair import (
     AnthropicRepairBackend,
     FallbackRepairBackend,
@@ -182,18 +188,551 @@ class MemoryTests(unittest.TestCase):
         # Unrelated completely different prompt yields no pairs
         self.assertEqual(extract_diff_pairs("hello world", "completely different sentence here"), [])
 
+        # Plausible ASR phonetic mishears vs human prose rewrites / stopword swaps / edit typos
+        for heard, corrected in [
+            ("clot", "Claude"),
+            ("tempo", "Temple"),
+            ("aux length", "oxlint"),
+            ("socks", "docs"),
+            ("wise", "voice"),
+            ("mission", "machine"),
+            ("connect", "collect"),
+            ("pool", "pull"),
+            ("Abroad", "Abra"),
+            ("Tool", "2"),
+            ("US", "ios"),
+            ("class", "sightglass"),
+            ("Have a good", "how about"),
+            ("temple", "Temple"),
+        ]:
+            self.assertTrue(
+                is_plausible_asr_pair(heard, corrected),
+                f"expected plausible: {heard!r} -> {corrected!r} (sim={phonetic_similarity(heard, corrected):.2f})",
+            )
+
+        for heard, corrected in [
+            ("hand", "fingure"),
+            ("suits", "works"),
+            ("pushed", "move"),
+            ("is", "before was"),
+            ("transcript", "audio but"),
+            ("the audio file", "both"),
+            ("chose me with", "says"),
+            ("man skin", "men"),
+            ("them", "that"),
+            ("from", "as"),
+            ("and", "send"),
+            ("Thank you", "if its extendable"),
+            ("a HTTP serving", "live"),
+            ("like when you actually", "the design"),
+        ]:
+            self.assertFalse(
+                is_plausible_asr_pair(heard, corrected),
+                f"expected noisy: {heard!r} -> {corrected!r} (sim={phonetic_similarity(heard, corrected):.2f})",
+            )
+
+        # Prose rewrites and stopword swaps inside an otherwise similar sentence are ignored
+        self.assertEqual(
+            extract_diff_pairs(
+                "This suits the audio file from the transcript.",
+                "This works both as the audio but.",
+            ),
+            [],
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             mem = CorrectionMemory(Path(tmp) / "memory.db")
+            # Passive user_edit stays staged at count=1 and activates at count>=2
             mem.record("clot", "Claude", context_hint="abra", source="user_edit")
+            self.assertEqual(mem.relevant("check this clot session", project="/Users/s/abra", limit=5), [])
             mem.record("clot", "Claude", context_hint="abra", source="user_edit")
+            # teacher_approved and manual activate immediately on count=1
             mem.record("aux length", "oxlint", context_hint="web-app", source="teacher_approved")
-            self.assertEqual(mem.count(), 2)
+            mem.record("socks", "docs", context_hint="abra", source="manual")
+            # Legacy noisy non-manual rows are hidden from relevant() and removed by prune_noisy()
+            mem.record("suits", "works", context_hint="abra", source="user_edit")
+            mem.record("suits", "works", context_hint="abra", source="user_edit")
+            mem.record("from", "as", context_hint="abra", source="user_edit")
+            mem.record("from", "as", context_hint="abra", source="user_edit")
+            # Explicit manual entries are never pruned even if non-phonetic
+            mem.record("foo", "bar_baz", context_hint="abra", source="manual")
+            self.assertEqual(mem.count(), 6)
 
-            top = mem.relevant("check this clot session", project="/Users/s/abra", limit=5)
+            top = mem.relevant("check this clot suits from socks", project="/Users/s/abra", limit=10)
+            returned = {(c.heard, c.corrected) for c in top}
+            self.assertIn(("clot", "Claude"), returned)
+            self.assertIn(("socks", "docs"), returned)
+            self.assertIn(("foo", "bar_baz"), returned)
+            self.assertNotIn(("suits", "works"), returned)
+            self.assertNotIn(("from", "as"), returned)
             self.assertEqual(top[0].heard, "clot")
             self.assertEqual(top[0].corrected, "Claude")
             self.assertEqual(top[0].count, 2)
             assert_all_snake_case_keys(self, top[0].to_dict())
+
+            pruned = mem.prune_noisy()
+            self.assertEqual({(c.heard, c.corrected) for c in pruned}, {("suits", "works"), ("from", "as")})
+            self.assertEqual(mem.count(), 4)
+            mem.close()
+
+    def test_memory_edge_cases_unicode_polarity_acronyms_undo_and_cancel_race(self):
+        # Polarity/negation flips and ordinary Title-Case stopword swaps are rejected
+        for heard, corrected in [
+            ("good", "bad"),
+            ("don't", "do"),
+            ("enable", "disable"),
+            ("unsafe", "safe"),
+            ("and", "Send"),
+            ("can", "Cancel"),
+            ("Tool", "2 отправь личное сообщение"),
+        ]:
+            self.assertFalse(is_plausible_asr_pair(heard, corrected), f"should reject {heard!r}->{corrected!r}")
+
+        # Passive single-word Cyrillic/unrelated and polarity swaps must NOT learn or mark user_edit
+        self.assertEqual(classify_submission("Tool", "2 отправь личное сообщение"), ("unrelated", []))
+        self.assertEqual(classify_submission("good", "bad"), ("unrelated", []))
+
+        # Single-word extract_diff_pairs works identically across passive, History, and Review
+        for h, c in [("Tool", "2"), ("US", "ios"), ("class", "sightglass"), ("clot", "Claude")]:
+            self.assertEqual(extract_diff_pairs(h, c), [(h, c)])
+
+        # Meaningful capitalization fixes are reachable; ordinary sentence-initial casing is ignored
+        self.assertEqual(extract_diff_pairs("check api today", "check API today"), [("api", "API")])
+        self.assertEqual(extract_diff_pairs("hello world", "Hello world"), [])
+        self.assertEqual(classify_submission("check api today", "check API today"), ("user_edit", [("api", "API")]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mem = CorrectionMemory(tmp_path / "memory.db")
+            store = Store(tmp_path / "clips")
+
+            # Acronym hints ("US" -> "ios") match case-sensitively on whole tokens only
+            mem.record("US", "ios", context_hint="abra", source="user_edit")
+            mem.record("US", "ios", context_hint="abra", source="user_edit")
+            self.assertEqual(mem.relevant("please help us", project="/tmp/abra"), [])
+            self.assertEqual(mem.relevant("business as usual", project="/tmp/abra"), [])
+            self.assertEqual(mem.relevant("music", project="/tmp/abra"), [])
+            self.assertEqual(mem.relevant("unrelated sentence", project="/tmp/abra"), [])
+            hit = mem.relevant("check US build", project="/tmp/other")
+            self.assertEqual([(c.heard, c.corrected) for c in hit], [("US", "ios")])
+
+            # Review undo MUST restore source back to `user_edit` (inactive at count=1)
+            mem.record("clot", "Claude", context_hint="abra", source="user_edit")
+            self.assertEqual(mem.relevant("open clot", project="/tmp/abra"), [])
+            mem.record("clot", "Claude", context_hint="abra", source="teacher_approved", decision_id="rev-1")
+            self.assertEqual(len(mem.relevant("open clot", project="/tmp/abra")), 1)
+            mem.undo_decision("rev-1")
+            row = [c for c in mem.list_all() if c.heard == "clot"][0]
+            self.assertEqual((row.count, row.source), (1, "user_edit"))
+            self.assertEqual(mem.relevant("open clot", project="/tmp/abra"), [])
+
+            # Same for manual Review edit undo
+            mem.record("clot", "Claude", context_hint="abra", source="manual", decision_id="rev-2")
+            self.assertEqual(len(mem.relevant("open clot", project="/tmp/abra")), 1)
+            mem.undo_decision("rev-2")
+            row2 = [c for c in mem.list_all() if c.heard == "clot"][0]
+            self.assertEqual((row2.count, row2.source), (1, "user_edit"))
+            self.assertEqual(mem.relevant("open clot", project="/tmp/abra"), [])
+
+            # History re-edit isolation: reverting clip A MUST NOT delete clip B's correction
+            seed = tmp_path / "vocab.toml"
+            seed.write_text("[replace]\n")
+            engine = Engine(
+                stt=FakeStt("clot"),
+                dictionary=Dictionary(seed, tmp_path / "user.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store,
+                keep_warm=False,
+            )
+            audio = np.zeros(SAMPLE_RATE, dtype=np.float32)
+            clip_a, _ = store.save_clip(
+                audio, raw_text="clot", final_text="clot",
+                started=time.time(), ended=time.time() + 1, idle_s=None,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            clip_b, _ = store.save_clip(
+                audio, raw_text="clot", final_text="clot",
+                started=time.time() + 2, ended=time.time() + 3, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            # Clear earlier staged clot row first
+            for e in mem.list_all():
+                if e.heard == "clot":
+                    mem.remove(e.id)
+            r1 = handle_request(engine, {"id": 1, "cmd": "correct_clip", "clip_id": clip_a, "corrected_text": "Claude"})
+            self.assertEqual(r1["learned"], [{"heard": "clot", "corrected": "Claude"}])
+            # Forget learned correction, then teach via clip B
+            clot_id = [e.id for e in mem.list_all() if e.heard == "clot"][0]
+            mem.remove(clot_id)
+            r2 = handle_request(engine, {"id": 2, "cmd": "correct_clip", "clip_id": clip_b, "corrected_text": "Claude"})
+            self.assertEqual(r2["learned"], [{"heard": "clot", "corrected": "Claude"}])
+            # Reverting clip A must NOT touch clip B's correction
+            handle_request(engine, {"id": 3, "cmd": "correct_clip", "clip_id": clip_a, "corrected_text": "clot"})
+            self.assertEqual([(e.heard, e.corrected) for e in mem.list_all() if e.heard == "clot"], [("clot", "Claude")])
+
+            # Re-confirming a legacy v0.3.4 count=1 `user_edit` promotes it to `manual` without double-counting
+            clip_legacy, _ = store.save_clip(
+                audio, raw_text="socks", final_text="socks",
+                started=time.time() + 4, ended=time.time() + 5, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            store.override_user_edit(clip_legacy, "docs")
+            mem.record("socks", "docs", context_hint="abra", source="user_edit")
+            self.assertFalse(any(e.heard == "socks" for e in mem.relevant("read socks", project="/tmp/abra")))
+            r_prom = handle_request(engine, {"id": 4, "cmd": "correct_clip", "clip_id": clip_legacy, "corrected_text": "docs"})
+            self.assertTrue(r_prom["ok"])
+            socks_row = [e for e in mem.list_all() if e.heard == "socks"][0]
+            self.assertEqual((socks_row.count, socks_row.source), (1, "manual"))
+            self.assertTrue(any(e.heard == "socks" for e in mem.relevant("read socks", project="/tmp/abra")))
+
+            # Deterministic cancellation-during-poll race test for EditWatcher.unwatch()
+            tx = tmp_path / "race.jsonl"
+            tx.write_text("")
+            clip_race, _ = store.save_clip(
+                audio, raw_text="check tempo logs", final_text="check tempo logs",
+                started=time.time() + 6, ended=time.time() + 7, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            ctx = ContextSnapshot(session_id="s-race", cli="claude", project="/tmp/abra", transcript_path=str(tx))
+            watcher = EditWatcher(store, mem, timeout_s=30)
+            off = watcher.snapshot_offset(ctx)
+            watcher.watch(clip_id=clip_race, final_text="check tempo logs", context=ctx, start_offset=off)
+            with tx.open("a") as f:
+                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "check Temple logs"}}) + "\n")
+
+            from abra.engine import edit_watcher as ew_mod
+            real_read = ew_mod.read_transcript_turns_with_offsets
+
+            def read_and_cancel(*args, **kwargs):
+                res = real_read(*args, **kwargs)
+                self.assertTrue(watcher.unwatch(clip_race))
+                return res
+
+            with mock.patch.object(ew_mod, "read_transcript_turns_with_offsets", side_effect=read_and_cancel):
+                self.assertEqual(watcher.poll_once(), 0)
+            race_row = store.db.execute("SELECT status, corrected FROM clips WHERE id=?", (clip_race,)).fetchone()
+            self.assertEqual(race_row, ("pending", None))
+            self.assertFalse(any(e.heard == "tempo" for e in mem.list_all()))
+
+            # Polarity/negation flips, curly apostrophes, multi-word flips, and sentence-boundary casing
+            self.assertEqual(
+                extract_diff_pairs("please enable logging for me", "please disable logs for me"),
+                [],
+            )
+            self.assertEqual(extract_diff_pairs("we don\u2019t go", "we do go"), [])
+            self.assertEqual(extract_diff_pairs("we cannot go", "we can go"), [])
+            self.assertEqual(extract_diff_pairs("Please do it", "please do it"), [])
+            self.assertEqual(extract_diff_pairs("check this. please go", "check this. Please go"), [])
+
+            # Non-loopback URL containing "localhost" in path must NOT initialize keyless openai_compat
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertIsInstance(
+                    create_repair(
+                        RepairConfig(
+                            enabled=True,
+                            provider="openai_compat",
+                            base_url="https://evil.example/localhost/v1",
+                            model="qwen",
+                        )
+                    ),
+                    NoopRepairBackend,
+                )
+
+            # 5-step History forget/reteach/unchanged-resave/revert isolation: Clip B survives
+            for e in mem.list_all():
+                if e.heard == "clot":
+                    mem.remove(e.id)
+            clip_a2, _ = store.save_clip(
+                audio, raw_text="clot", final_text="clot",
+                started=time.time() + 7, ended=time.time() + 8, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            clip_b2, _ = store.save_clip(
+                audio, raw_text="clot", final_text="clot",
+                started=time.time() + 8, ended=time.time() + 9, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            handle_request(engine, {"id": 50, "cmd": "correct_clip", "clip_id": clip_a2, "corrected_text": "Claude"})
+            for e in mem.list_all():
+                if e.heard == "clot":
+                    mem.remove(e.id)
+            handle_request(engine, {"id": 51, "cmd": "correct_clip", "clip_id": clip_b2, "corrected_text": "Claude"})
+            # Unchanged re-save on clip A must NOT steal clip B's ownership
+            handle_request(engine, {"id": 52, "cmd": "correct_clip", "clip_id": clip_a2, "corrected_text": "Claude"})
+            handle_request(engine, {"id": 53, "cmd": "correct_clip", "clip_id": clip_a2, "corrected_text": "clot"})
+            clot_rows = [e for e in mem.list_all() if e.heard == "clot"]
+            self.assertEqual(len(clot_rows), 1)
+            self.assertEqual((clot_rows[0].count, clot_rows[0].source), (1, "manual"))
+
+            # 2 passive observations -> promote A -> revert A -> B stays inactive user_edit at count=1
+            mem.remove(clot_rows[0].id)
+            store.override_user_edit(clip_a2, "Claude")
+            store.override_user_edit(clip_b2, "Claude")
+            mem.record("clot", "Claude", context_hint="abra", source="user_edit", decision_id=store.clip_contribution_id(clip_a2))
+            mem.record("clot", "Claude", context_hint="abra", source="user_edit", decision_id=store.clip_contribution_id(clip_b2))
+            handle_request(engine, {"id": 54, "cmd": "correct_clip", "clip_id": clip_a2, "corrected_text": "Claude"})
+            handle_request(engine, {"id": 55, "cmd": "correct_clip", "clip_id": clip_a2, "corrected_text": "clot"})
+            rem_clot = [e for e in mem.list_all() if e.heard == "clot"]
+            self.assertEqual(len(rem_clot), 1)
+            self.assertEqual((rem_clot[0].count, rem_clot[0].source), (1, "user_edit"))
+            self.assertFalse(any(e.heard == "clot" for e in mem.relevant("open clot", project="/tmp/abra")))
+
+            # Review approve -> History revert AND Review edit -> History revert remove superseded Review memory
+            for dec_kind, extra in (("approve", {}), ("edit", {"corrected_text": "open Claude now"})):
+                for e in mem.list_all():
+                    if e.heard == "clot":
+                        mem.remove(e.id)
+                c_rev, _ = store.save_clip(
+                    audio, raw_text="open clot now", final_text="open clot now",
+                    started=time.time() + 10, ended=time.time() + 11, idle_s=1.0,
+                    stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+                )
+                store.mark_teacher_result(c_rev, teacher_text="open Claude now", teacher_model="g4", agreed=False)
+                handle_request(engine, {"id": 60, "cmd": "review_decide", "clip_id": c_rev, "decision": dec_kind, **extra})
+                self.assertTrue(any(e.heard == "clot" for e in mem.list_all()))
+                handle_request(engine, {"id": 61, "cmd": "correct_clip", "clip_id": c_rev, "corrected_text": "open clot now"})
+                self.assertFalse(any(e.heard == "clot" for e in mem.list_all()))
+
+            # Corpus UUID isolation: two fresh Stores sharing one memory.db with IDENTICAL clip_id=1 never collide
+            store_x = Store(tmp_path / "clips_x")
+            store_y = Store(tmp_path / "clips_y")
+            self.assertNotEqual(store_x.corpus_id, store_y.corpus_id)
+            eng_x = Engine(
+                stt=FakeStt("socks"),
+                dictionary=Dictionary(seed, tmp_path / "user_x.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store_x,
+                keep_warm=False,
+            )
+            eng_y = Engine(
+                stt=FakeStt("socks"),
+                dictionary=Dictionary(seed, tmp_path / "user_y.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=store_y,
+                keep_warm=False,
+            )
+            c_s1, _ = store_x.save_clip(
+                audio, raw_text="socks", final_text="socks",
+                started=time.time() + 20, ended=time.time() + 21, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            c_s2, _ = store_y.save_clip(
+                audio, raw_text="socks", final_text="socks",
+                started=time.time() + 22, ended=time.time() + 23, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            self.assertEqual(c_s1, c_s2)
+            for e in mem.list_all():
+                if e.heard == "socks":
+                    mem.remove(e.id)
+            handle_request(eng_x, {"id": 70, "cmd": "correct_clip", "clip_id": c_s1, "corrected_text": "docs"})
+            handle_request(eng_y, {"id": 71, "cmd": "correct_clip", "clip_id": c_s2, "corrected_text": "docs"})
+            handle_request(eng_y, {"id": 72, "cmd": "correct_clip", "clip_id": c_s2, "corrected_text": "socks"})
+            socks_left = [e for e in mem.list_all() if e.heard == "socks"]
+            self.assertEqual(len(socks_left), 1)
+            self.assertEqual((socks_left[0].count, socks_left[0].source), (1, "manual"))
+
+            # Multi-clip watcher contribution isolation: clip A forget -> multi-clip learns -> resave A -> revert A
+            for e in mem.list_all():
+                if e.heard == "tempo":
+                    mem.remove(e.id)
+            c_m0, _ = store_x.save_clip(
+                audio, raw_text="check tempo logs", final_text="check tempo logs",
+                started=time.time() + 24, ended=time.time() + 25, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            handle_request(eng_x, {"id": 73, "cmd": "correct_clip", "clip_id": c_m0, "corrected_text": "check Temple logs"})
+            for e in mem.list_all():
+                if e.heard == "tempo":
+                    mem.remove(e.id)
+            tx_multi = tmp_path / "multi.jsonl"
+            tx_multi.write_text("")
+            c_m1, _ = store_x.save_clip(
+                audio, raw_text="check tempo", final_text="check tempo",
+                started=time.time() + 26, ended=time.time() + 27, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            c_m2, _ = store_x.save_clip(
+                audio, raw_text="logs today", final_text="logs today",
+                started=time.time() + 28, ended=time.time() + 29, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            ctx_m = ContextSnapshot(session_id="sm", cli="claude", project="/tmp/abra", transcript_path=str(tx_multi))
+            w_m = EditWatcher(store_x, mem, timeout_s=30)
+            off_m = w_m.snapshot_offset(ctx_m)
+            w_m.watch(clip_id=c_m1, final_text="check tempo", context=ctx_m, start_offset=off_m)
+            w_m.watch(clip_id=c_m2, final_text="logs today", context=ctx_m, start_offset=off_m)
+            with tx_multi.open("a") as f:
+                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "check Temple logs today"}}) + "\n")
+            self.assertEqual(w_m.poll_once(), 2)
+            w_m.stop()
+            handle_request(eng_x, {"id": 74, "cmd": "correct_clip", "clip_id": c_m0, "corrected_text": "check Temple logs"})
+            handle_request(eng_x, {"id": 75, "cmd": "correct_clip", "clip_id": c_m0, "corrected_text": "check tempo logs"})
+            tempo_left = [e for e in mem.list_all() if e.heard == "tempo"]
+            self.assertEqual(len(tempo_left), 1)
+            self.assertEqual((tempo_left[0].count, tempo_left[0].source), (1, "user_edit"))
+            store_x.close()
+            store_y.close()
+
+            # Legacy v0.3.4 schema migration:
+            # (a) 1 passive + 1 teacher approval -> undo restores inactive user_edit
+            # (b) 1 passive + 1 teacher approval -> unchanged resave + revert leaves passive intact & inactive
+            # (c) 2 legacy passive observations -> reverting both clips removes correction completely
+            legacy_db = tmp_path / "legacy_memory.db"
+            con = sqlite3.connect(legacy_db)
+            con.executescript(
+                """
+                CREATE TABLE corrections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    heard TEXT NOT NULL, corrected TEXT NOT NULL,
+                    context_hint TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+                    UNIQUE(heard, corrected, context_hint)
+                );
+                CREATE TABLE contributions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id TEXT NOT NULL,
+                    correction_id INTEGER NOT NULL REFERENCES corrections(id) ON DELETE CASCADE
+                );
+                INSERT INTO corrections (id, heard, corrected, context_hint, source, count, created_at, last_seen_at)
+                VALUES (1, 'clot', 'Claude', 'abra', 'teacher_approved', 2, '2026-12-01', '2026-12-02');
+                INSERT INTO contributions (decision_id, correction_id) VALUES ('rev-legacy', 1);
+                INSERT INTO corrections (id, heard, corrected, context_hint, source, count, created_at, last_seen_at)
+                VALUES (2, 'wise', 'voice', 'abra', 'user_edit', 2, '2026-12-01', '2026-12-02');
+                """
+            )
+            con.commit()
+            con.close()
+            leg_mem = CorrectionMemory(legacy_db)
+            leg_store = Store(tmp_path / "legacy_clips")
+            leg_eng = Engine(
+                stt=FakeStt("clot"),
+                dictionary=Dictionary(seed, tmp_path / "leg_user.toml"),
+                context_provider=NullContextProvider(),
+                memory=leg_mem,
+                repair=NoopRepairBackend(),
+                store=leg_store,
+                keep_warm=False,
+            )
+            # (b) Migrated teacher approval + passive -> unchanged resave + revert leaves passive intact & inactive
+            c_leg_rev, _ = leg_store.save_clip(
+                audio, raw_text="open clot", final_text="open clot",
+                started=time.time() + 30, ended=time.time() + 31, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            leg_store.db.execute(
+                "UPDATE clips SET corrected='open Claude', status='teacher_approved', reviewed_at='rev-legacy' WHERE id=?",
+                (c_leg_rev,),
+            )
+            leg_store.db.commit()
+            handle_request(leg_eng, {"id": 80, "cmd": "correct_clip", "clip_id": c_leg_rev, "corrected_text": "open Claude"})
+            handle_request(leg_eng, {"id": 81, "cmd": "correct_clip", "clip_id": c_leg_rev, "corrected_text": "open clot"})
+            clot_leg = [e for e in leg_mem.list_all() if e.heard == "clot"]
+            self.assertEqual(len(clot_leg), 1)
+            self.assertEqual((clot_leg[0].count, clot_leg[0].source), (1, "user_edit"))
+            self.assertFalse(any(e.heard == "clot" for e in leg_mem.relevant("open clot", project="/tmp/abra")))
+
+            # (c) 2 legacy passive clips -> revert both -> removed completely
+            c_lp1, _ = leg_store.save_clip(
+                audio, raw_text="use wise", final_text="use wise",
+                started=time.time() + 32, ended=time.time() + 33, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            c_lp2, _ = leg_store.save_clip(
+                audio, raw_text="use wise", final_text="use wise",
+                started=time.time() + 34, ended=time.time() + 35, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            leg_store.override_user_edit(c_lp1, "use voice")
+            leg_store.override_user_edit(c_lp2, "use voice")
+            handle_request(leg_eng, {"id": 82, "cmd": "correct_clip", "clip_id": c_lp1, "corrected_text": "use wise"})
+            wise_mid = [e for e in leg_mem.list_all() if e.heard == "wise"]
+            self.assertEqual((wise_mid[0].count, wise_mid[0].source), (1, "user_edit"))
+            self.assertEqual(leg_mem.relevant("use wise", project="/tmp/abra"), [])
+            handle_request(leg_eng, {"id": 83, "cmd": "correct_clip", "clip_id": c_lp2, "corrected_text": "use wise"})
+            self.assertFalse(any(e.heard == "wise" for e in leg_mem.list_all()))
+
+            # (d) New clip edited while memory is disabled MUST NOT decrement an existing legacy observation
+            leg_mem.record("pool", "pull", context_hint="abra", source="user_edit")
+            leg_mem.record("pool", "pull", context_hint="abra", source="user_edit")
+            c_nomem, _ = leg_store.save_clip(
+                audio, raw_text="git pool", final_text="git pool",
+                started=time.time() + 36, ended=time.time() + 37, idle_s=1.0,
+                stt_ms=50, model_id="fake", session_id=1, temple_project="/tmp/abra",
+            )
+            from abra.engine.config import MemoryConfig
+            leg_eng_nomem = Engine(
+                config=AbraConfig(memory=MemoryConfig(enabled=False)),
+                stt=FakeStt("git pool"),
+                dictionary=Dictionary(seed, tmp_path / "leg_nomem.toml"),
+                context_provider=NullContextProvider(),
+                memory=None,
+                repair=NoopRepairBackend(),
+                store=leg_store,
+                keep_warm=False,
+            )
+            handle_request(leg_eng_nomem, {"id": 84, "cmd": "correct_clip", "clip_id": c_nomem, "corrected_text": "git pull"})
+            handle_request(leg_eng, {"id": 85, "cmd": "correct_clip", "clip_id": c_nomem, "corrected_text": "git pool"})
+            pool_rows = [e for e in leg_mem.list_all() if e.heard == "pool"]
+            self.assertEqual(len(pool_rows), 1)
+            self.assertEqual((pool_rows[0].count, pool_rows[0].source), (2, "user_edit"))
+
+            # Runtime status_dict exposes effective `minimal`, `repair_is_local`, and `repair_fallback_provider`
+            # without touching default ~/.abra/memory.db or spawning any network prewarm threads.
+            remote_rep = OpenAICompatRepairBackend("k", "qwen", base_url="https://api.example.com/v1")
+            remote_rep.prewarm = lambda: None
+            st_remote = Engine(
+                config=AbraConfig(
+                    minimal=False,
+                    memory=MemoryConfig(enabled=False),
+                    repair=RepairConfig(enabled=True, provider="openai_compat", base_url="https://api.example.com/v1", model="qwen"),
+                ),
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(seed, tmp_path / "r1.toml"),
+                context_provider=NullContextProvider(),
+                memory=None,
+                repair=remote_rep,
+                store=None,
+                keep_warm=False,
+            ).status_dict()
+            self.assertFalse(st_remote["minimal"])
+            self.assertFalse(st_remote["repair_is_local"])
+            self.assertEqual(st_remote["repair_fallback_provider"], "")
+
+            local_primary = OpenAICompatRepairBackend("", "qwen", base_url="http://127.0.0.1:11434/v1")
+            local_primary.prewarm = lambda: None
+            local_fb = FallbackRepairBackend(local_primary, FakeRepair(lambda s: s))
+            local_fb.prewarm = lambda: None
+            st_local_fb = Engine(
+                config=AbraConfig(
+                    minimal=False,
+                    memory=MemoryConfig(enabled=False),
+                    repair=RepairConfig(enabled=True, provider="openai_compat", base_url="http://127.0.0.1:11434/v1", model="qwen"),
+                ),
+                stt=FakeStt("hi"),
+                dictionary=Dictionary(seed, tmp_path / "r2.toml"),
+                context_provider=NullContextProvider(),
+                memory=None,
+                repair=local_fb,
+                store=None,
+                keep_warm=False,
+            ).status_dict()
+            self.assertTrue(st_local_fb["repair_is_local"])
+            self.assertEqual(st_local_fb["repair_fallback_provider"], "fake_llm")
+            assert_all_snake_case_keys(self, st_local_fb)
+
+            leg_store.close()
+            leg_mem.close()
+
+            watcher.stop()
+            store.close()
             mem.close()
 
 
@@ -373,20 +912,20 @@ class ContextAndEditWatcherTests(unittest.TestCase):
 
             # Case 2: real human edit -> saved as ground truth + immediately added to memory.db
             cid2, _ = store.save_clip(
-                audio, raw_text="we want temple", final_text="we want temple",
+                audio, raw_text="check tempo logs", final_text="check tempo logs",
                 started=time.time(), ended=time.time(), idle_s=None,
                 stt_ms=100, model_id="fake", session_id=1,
             )
             off2 = watcher.snapshot_offset(ctx)
-            watcher.watch(clip_id=cid2, final_text="we want temple", context=ctx, start_offset=off2)
+            watcher.watch(clip_id=cid2, final_text="check tempo logs", context=ctx, start_offset=off2)
             with tx.open("a") as f:
-                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "we own Temple"}}) + "\n")
+                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "check Temple logs"}}) + "\n")
             watcher.poll_once()
             row2 = store.db.execute("SELECT status, corrected FROM clips WHERE id=?", (cid2,)).fetchone()
-            self.assertEqual(row2, ("user_edit", "we own Temple"))
+            self.assertEqual(row2, ("user_edit", "check Temple logs"))
             self.assertEqual(mem.count(), 1)
-            self.assertEqual(mem.list_all()[0].heard, "want")
-            self.assertEqual(mem.list_all()[0].corrected, "own")
+            self.assertEqual(mem.list_all()[0].heard, "tempo")
+            self.assertEqual(mem.list_all()[0].corrected, "Temple")
             watcher.stop()
             store.close()
             mem.close()
@@ -418,7 +957,7 @@ class EngineStoreTeacherReviewTests(unittest.TestCase):
             seed.write_text('[replace]\n"a bra" = "abra"\n')
             user_vocab = tmp_path / "vocab.local.toml"
             mem = CorrectionMemory(tmp_path / "memory.db")
-            mem.record("clot", "Claude", context_hint="abra")
+            mem.record("clot", "Claude", context_hint="abra", source="manual")
             store = Store(tmp_path / "clips")
 
             fake_stt = FakeStt("check this clot session in a bra")
@@ -487,14 +1026,14 @@ class EngineStoreTeacherReviewTests(unittest.TestCase):
                 stt_ms=100, model_id="cohere", session_id=1, temple_project="/tmp/abra",
             )
             cid_bad, wav_bad = store.save_clip(
-                audio, raw_text="we want temple", final_text="we want temple",
+                audio, raw_text="check tempo logs", final_text="check tempo logs",
                 started=time.time() + 1, ended=time.time() + 1, idle_s=1.0,
                 stt_ms=100, model_id="cohere", session_id=1, temple_project="/tmp/abra",
             )
             store.mark_unedited_send(cid_ok)
             store.mark_unedited_send(cid_bad)
 
-            teacher = FakeTeacher({wav_ok.name: "Looks great.", wav_bad.name: "We own Temple."})
+            teacher = FakeTeacher({wav_ok.name: "Looks great.", wav_bad.name: "Check Temple logs."})
             items = run_teacher_batch(store, teacher, limit=10)
             by_id = {i.clip_id: i for i in items}
             self.assertEqual(by_id[cid_ok].status, "teacher_agreed")
@@ -509,11 +1048,11 @@ class EngineStoreTeacherReviewTests(unittest.TestCase):
             self.assertIn("[want -> own]", format_inline_diff("we want temple", "we own Temple"))
 
             learned = apply_review_decision(store, mem, flagged[0], decision="approve")
-            self.assertEqual(learned, [("want", "own")])
+            self.assertEqual(learned, [("tempo", "Temple")])
             self.assertEqual(store.list_flagged(), [])
             self.assertEqual(mem.count(), 1)
             row = store.db.execute("SELECT status, corrected FROM clips WHERE id=?", (cid_bad,)).fetchone()
-            self.assertEqual(row, ("teacher_approved", "We own Temple."))
+            self.assertEqual(row, ("teacher_approved", "Check Temple logs."))
             store.close()
             mem.close()
 
@@ -1468,11 +2007,11 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
                 stt_ms=120.0, model_id="cohere", session_id=1, temple_project="/tmp/abra",
             )
             c2, _ = store.save_clip(
-                audio, raw_text="we want temple", final_text="we want temple",
+                audio, raw_text="check tempo logs", final_text="check tempo logs",
                 started=time.time() + 3, ended=time.time() + 5, idle_s=1.0,
                 stt_ms=130.0, model_id="cohere", session_id=1, temple_project="/tmp/abra",
             )
-            store.mark_teacher_result(c2, teacher_text="we own Temple", teacher_model="g4", agreed=False)
+            store.mark_teacher_result(c2, teacher_text="check Temple logs", teacher_model="g4", agreed=False)
 
             # recent_clips
             r_rec = handle_request(engine, {"id": 1, "cmd": "recent_clips", "limit": 5})
@@ -1526,8 +2065,12 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             r_rd = handle_request(engine, {"id": 6, "cmd": "review_decide", "clip_id": c2, "decision": "approve"})
             self.assertTrue(r_rd["ok"])
             self.assertEqual(r_rd["remaining_flagged"], 0)
-            self.assertEqual(r_rd["learned"], [{"heard": "want", "corrected": "own"}])
+            self.assertEqual(r_rd["learned"], [{"heard": "tempo", "corrected": "Temple"}])
             assert_all_snake_case_keys(self, r_rd)
+
+            # Dictionary writes enforce owner-only 0600 permissions
+            engine.dictionary.add("socks", "docs")
+            self.assertEqual((tmp_path / "user.toml").stat().st_mode & 0o777, 0o600)
 
             # Clean install config_get MUST report repair_enabled=False, repair_provider='none'
             r_clean_cfg = handle_request(engine, {"id": 69, "cmd": "config_get"}, config_path=cfg_path)

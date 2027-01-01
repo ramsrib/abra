@@ -583,9 +583,8 @@ def _build_single_backend(
         "https://api.openai.com/v1" if p == "openai_compat" else ""
     )
     key = resolve_api_key(p, api_key, base_url=eff_url)
-    is_local_compat = p == "openai_compat" and (
-        "localhost" in eff_url or "127.0.0.1" in eff_url
-    )
+    parsed_host = (urlparse(eff_url).hostname or "").lower() if eff_url else ""
+    is_local_compat = p == "openai_compat" and parsed_host in {"localhost", "127.0.0.1", "::1"}
     if not key and not is_local_compat:
         _log(f"repair: disabled (no API key found for provider={p!r})")
         return NoopRepairBackend()

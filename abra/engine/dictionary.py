@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import tomllib
 from dataclasses import dataclass
@@ -66,6 +67,7 @@ class Dictionary:
         self._user: dict[str, str] = {}
         self._compiled: list[tuple[re.Pattern, str]] = []
         _migrate_legacy(user_path, seed_path)
+        _harden_user_permissions(user_path)
         self._refresh(force=True)
 
     # -- reading -----------------------------------------------------------
@@ -151,10 +153,7 @@ class Dictionary:
         return lines
 
     def _write(self, lines: list[str]) -> None:
-        self._user_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._user_path.with_suffix(".toml.tmp")
-        tmp.write_text("\n".join(lines).rstrip("\n") + "\n")
-        tmp.replace(self._user_path)  # atomic: a crash mid-write can't truncate
+        _atomic_write_private(self._user_path, "\n".join(lines).rstrip("\n") + "\n")
         self._refresh(force=True)
 
 
@@ -202,6 +201,41 @@ def _key_of(line: str) -> str | None:
     return key.lower()
 
 
+def _atomic_write_private(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _harden_user_permissions(target, include_file=False)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=".vocab.",
+        suffix=".tmp",
+    )
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        tmp.replace(target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _harden_user_permissions(user_path: Path, *, include_file: bool = True) -> None:
+    if user_path.parent.name == ".abra" and user_path.parent.exists() and not user_path.parent.is_symlink():
+        try:
+            os.chmod(user_path.parent, 0o700)
+        except OSError:
+            pass
+    if include_file and user_path.exists() and not user_path.is_symlink():
+        try:
+            os.chmod(user_path, 0o600)
+        except OSError:
+            pass
+
+
 def _migrate_legacy(user_path: Path, seed_path: Path) -> None:
     """Seed the shared user file from wherever rules used to live."""
     if user_path.exists():
@@ -210,8 +244,7 @@ def _migrate_legacy(user_path: Path, seed_path: Path) -> None:
     found = [p for p in candidates if p.exists() and p != user_path]
     if not found:
         return
-    user_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(found[0], user_path)
+    _atomic_write_private(user_path, found[0].read_text(encoding="utf-8"))
     print(f"dictionary: migrated {found[0]} → {user_path}",
           file=sys.stderr, flush=True)
     for other in found[1:]:

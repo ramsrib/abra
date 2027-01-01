@@ -24,7 +24,13 @@ from pathlib import Path
 from typing import Callable
 
 from .context import ContextSnapshot, read_transcript_turns_with_offsets
-from .memory import CorrectionMemory, extract_diff_pairs, normalize_words, similarity_ratio
+from .memory import (
+    CorrectionMemory,
+    extract_diff_pairs,
+    is_plausible_asr_pair,
+    normalize_words,
+    similarity_ratio,
+)
 from .store import Store
 
 _POLL_INTERVAL_S = 1.5
@@ -70,10 +76,14 @@ def classify_submission(pasted: str, submitted: str) -> tuple[str, list[tuple[st
     # Single-word clips (e.g. "clot" -> "Claude"): word similarity is 0.0 even for a valid fix.
     if len(pasted_words) == 1 and len(sub_words) == 1:
         p, s = pasted_words[0], sub_words[0]
-        # Simple character similarity to distinguish a typo fix from a totally unrelated command
+        pairs = extract_diff_pairs(pasted, submitted)
+        if pairs:
+            return ("user_edit", pairs)
+        # Character similarity still detects a non-phonetic human edit for clip ground truth
+        # without polluting personal memory with an implausible pair.
         char_sim = similarity_ratio(" ".join(p), " ".join(s))
         if char_sim >= 0.4:
-            return ("user_edit", [(pasted.strip(), submitted.strip())])
+            return ("user_edit", [])
         return ("unrelated", [])
 
     # If the user typed much more text around an unedited clip, don't misclassify it.
@@ -110,6 +120,7 @@ class EditWatcher:
         self._poll_interval_s = poll_interval_s
         self._on_learned = on_learned
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._watches: dict[Path, list[PendingWatch]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -172,8 +183,23 @@ class EditWatcher:
                     self._watches.pop(path, None)
         return removed
 
+    def cancel_and_sync(self, clip_id: int) -> bool:
+        """Unwatch `clip_id` and wait for any in-flight poll to finish writing.
+
+        Guarantees an explicit History edit never races with an in-progress
+        watcher poll committing a passive observation to store/memory.
+        """
+        removed = self.unwatch(clip_id)
+        with self._poll_lock:
+            pass
+        return removed
+
     def poll_once(self) -> int:
         """Check all active watches once (also directly callable in tests). Returns resolved count."""
+        with self._poll_lock:
+            return self._poll_once_locked()
+
+    def _poll_once_locked(self) -> int:
         now = time.monotonic()
         with self._lock:
             snapshot = {p: list(ws) for p, ws in self._watches.items()}
@@ -232,6 +258,20 @@ class EditWatcher:
 
             if best is not None:
                 _, subset, kind, pairs = best
+                subset_ids = {w.clip_id for w in subset}
+                # Atomically verify and claim the watched clips under lock so an
+                # in-flight `unwatch()` (`paste_cancel`) can never race with store/memory writes.
+                with self._lock:
+                    cur_ws = self._watches.get(path, [])
+                    live_ids = {w.clip_id for w in cur_ws}
+                    if not subset_ids <= live_ids:
+                        continue
+                    remaining = [w for w in cur_ws if w.clip_id not in subset_ids]
+                    if remaining:
+                        self._watches[path] = remaining
+                    else:
+                        self._watches.pop(path, None)
+
                 if len(subset) == 1:
                     w = subset[0]
                     if kind == "unedited_send" and self._store:
@@ -241,9 +281,14 @@ class EditWatcher:
                         if self._store.mark_user_edit(w.clip_id, submitted):
                             if self._memory and pairs:
                                 proj_hint = Path(w.project).name if w.project else ""
+                                did = self._store.clip_contribution_id(w.clip_id)
                                 for heard, corrected in pairs:
                                     self._memory.record(
-                                        heard, corrected, context_hint=proj_hint, source="user_edit"
+                                        heard,
+                                        corrected,
+                                        context_hint=proj_hint,
+                                        source="user_edit",
+                                        decision_id=did,
                                     )
                             _log(f"learned {len(pairs)} correction(s) from clip #{w.clip_id}")
                             if self._on_learned:
@@ -257,9 +302,17 @@ class EditWatcher:
                     elif kind == "user_edit" and self._store:
                         if self._memory and pairs:
                             proj_hint = Path(subset[0].project).name if subset[0].project else ""
+                            multi_did = (
+                                f"multi:{self._store.corpus_id}:"
+                                + ",".join(str(w.clip_id) for w in subset)
+                            )
                             for heard, corrected in pairs:
                                 self._memory.record(
-                                    heard, corrected, context_hint=proj_hint, source="user_edit"
+                                    heard,
+                                    corrected,
+                                    context_hint=proj_hint,
+                                    source="user_edit",
+                                    decision_id=multi_did,
                                 )
                             _log(f"learned {len(pairs)} correction(s) from multi-clip submission")
                             if self._on_learned:

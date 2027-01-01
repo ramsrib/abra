@@ -140,7 +140,7 @@ def apply_review_decision_with_revision(
                 row.final_text,
                 corrected,
                 context_hint=proj_hint,
-                source="user_edit",
+                source="manual",
                 decision_id=rev,
             )
             if memory

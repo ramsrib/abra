@@ -43,11 +43,11 @@ enum ReflexMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .dual:
-            return "Live words stream in the pill on CPU while you speak; Cohere + Live Repair cross-check both on release."
+            return "Live words stream on CPU while you speak; when AI cleanup is on, your speech engine cross-checks both on release."
         case .fast:
-            return "Instant native CPU transcription (~50 ms, ~200 MB RAM). Works immediately without waiting for MLX."
+            return "Instant native CPU transcription (~50 ms, ~200 MB extra RAM). Pastes directly and falls back to your Python engine if empty or unsupported."
         case .accurate:
-            return "Uses only the Python/MLX engine without the native streaming layer."
+            return "Uses only your configured Python speech engine without the native streaming layer."
         }
     }
 }
@@ -152,19 +152,17 @@ final class TinyASRModelManager {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let fm = FileManager.default
-                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                try ensurePrivateDirectory(directory)
                 let totalMB = Self.assets.reduce(0.0) { $0 + $1.approxMB }
                 var completedMB = 0.0
 
                 for asset in Self.assets {
                     let targetURL = directory.appendingPathComponent(asset.fileName)
-                    if forceRedownload && fm.fileExists(atPath: targetURL.path) {
-                        try? fm.removeItem(at: targetURL)
-                    }
                     if !forceRedownload,
                        fm.fileExists(atPath: targetURL.path),
                        let attrs = try? fm.attributesOfItem(atPath: targetURL.path),
                        let sz = attrs[.size] as? NSNumber, sz.int64Value > 100_000 {
+                        enforceOwnerOnlyFile(targetURL)
                         completedMB += asset.approxMB
                         progress(min(1.0, completedMB / totalMB), "Found \(asset.fileName)")
                         continue
@@ -184,6 +182,7 @@ final class TinyASRModelManager {
                     }
                     try? fm.removeItem(at: gzTmp)
                     try fm.moveItem(at: downloadedURL, to: gzTmp)
+                    enforceOwnerOnlyFile(gzTmp)
 
                     progress((completedMB + asset.approxMB * 0.92) / totalMB, "Verifying SHA-256…")
                     let actualSha = try sha256Hex(of: gzTmp)
@@ -197,11 +196,16 @@ final class TinyASRModelManager {
 
                     progress((completedMB + asset.approxMB * 0.96) / totalMB, "Extracting \(asset.fileName)…")
                     try gunzipFile(from: gzTmp, to: outTmp)
+                    enforceOwnerOnlyFile(outTmp)
 
+                    // Atomically swap verified extraction into place without ever deleting
+                    // a previously working file before verification succeeds.
                     if fm.fileExists(atPath: targetURL.path) {
-                        try fm.removeItem(at: targetURL)
+                        _ = try fm.replaceItemAt(targetURL, withItemAt: outTmp)
+                    } else {
+                        try fm.moveItem(at: outTmp, to: targetURL)
                     }
-                    try fm.moveItem(at: outTmp, to: targetURL)
+                    enforceOwnerOnlyFile(targetURL)
                     completedMB += asset.approxMB
                     progress(min(1.0, completedMB / totalMB), "Installed \(asset.fileName)")
                 }
@@ -209,6 +213,33 @@ final class TinyASRModelManager {
                 completion(.success(()))
             } catch {
                 completion(.failure(error))
+            }
+        }
+    }
+
+    private func ensurePrivateDirectory(_ dir: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var cursor = dir
+        for _ in 0..<4 {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cursor.path)
+            if cursor.lastPathComponent == ".abra" { break }
+            cursor.deleteLastPathComponent()
+        }
+    }
+
+    private func enforceOwnerOnlyFile(_ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func hardenExistingPermissions() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return }
+        try? ensurePrivateDirectory(directory)
+        for asset in Self.assets {
+            let url = directory.appendingPathComponent(asset.fileName)
+            if fm.fileExists(atPath: url.path) {
+                enforceOwnerOnlyFile(url)
             }
         }
     }
@@ -439,6 +470,7 @@ final class TinyASRRuntime {
                 )))
                 return
             }
+            modelManager.hardenExistingPermissions()
 
             let t0 = CFAbsoluteTimeGetCurrent()
             var errBuf = [CChar](repeating: 0, count: 512)

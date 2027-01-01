@@ -394,11 +394,14 @@ struct RecentClipItem: Identifiable, Equatable {
 }
 
 struct EngineStatusInfo: Equatable {
+    var minimal: Bool = false
     var sttBackend: String = ""
     var sttModel: String = ""
     var sttAdapter: String = ""
     var repairProvider: String = "none"
     var repairModel: String = ""
+    var repairIsLocal: Bool = false
+    var repairFallbackProvider: String = ""
     var contextEnabled: Bool = false
     var memoryEnabled: Bool = false
     var memoryCount: Int = 0
@@ -439,11 +442,14 @@ struct EngineStatusInfo: Equatable {
     init() {}
 
     init(_ d: [String: Any]) {
+        self.minimal = d["minimal"] as? Bool ?? false
         self.sttBackend = d["stt_backend"] as? String ?? ""
         self.sttModel = d["stt_model"] as? String ?? ""
         self.sttAdapter = d["stt_adapter"] as? String ?? ""
         self.repairProvider = d["repair_provider"] as? String ?? "none"
         self.repairModel = d["repair_model"] as? String ?? ""
+        self.repairIsLocal = d["repair_is_local"] as? Bool ?? false
+        self.repairFallbackProvider = d["repair_fallback_provider"] as? String ?? ""
         self.contextEnabled = d["context_enabled"] as? Bool ?? false
         self.memoryEnabled = d["memory_enabled"] as? Bool ?? false
         self.memoryCount = d["memory_count"] as? Int ?? 0

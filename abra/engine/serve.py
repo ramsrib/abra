@@ -127,11 +127,27 @@ def handle_request(
         corrected_text = str(req.get("corrected_text") or "").strip()
         if not corrected_text:
             raise ValueError("corrected_text must be non-empty")
+        if engine.edit_watcher is not None:
+            engine.edit_watcher.cancel_and_sync(cid)
         row = engine.store.get_clip(cid)
         if row is None:
             raise ValueError(f"clip #{cid} not found")
-        # Idempotent retry: identical correction does not double-count memory.
-        if row.corrected is not None and row.corrected.strip() == corrected_text:
+        before = row.final_text or row.transcript
+        prior_corrected = (row.corrected or "").strip()
+        prior_rev = engine.store.get_reviewed_at(cid)
+        was_nomem = engine.store.was_corrected_without_memory(cid)
+        did = engine.store.clip_contribution_id(cid)
+        # Idempotent retry: identical correction does not double-count memory,
+        # and safely promotes this clip's contribution (or an unowned pure-legacy
+        # observation) to `manual` without stealing contributions owned by other clips.
+        if row.corrected is not None and prior_corrected == corrected_text:
+            if engine.memory is not None and not was_nomem:
+                from .memory import extract_diff_pairs
+                hint = Path(row.temple_project).name if row.temple_project else ""
+                for h, c in extract_diff_pairs(before, corrected_text):
+                    engine.memory.promote_to_manual(
+                        h, c, context_hint=hint, decision_id=did, prior_decision_id=prior_rev
+                    )
             return {
                 "id": rid,
                 "ok": True,
@@ -139,17 +155,28 @@ def handle_request(
                 "learned": [],
                 "memory_count": engine.memory.count() if engine.memory is not None else 0,
             }
-        before = row.final_text or row.transcript
-        prior_corrected = (row.corrected or "").strip()
-        engine.store.override_user_edit(cid, corrected_text)
+        engine.store.override_user_edit(cid, corrected_text, memory_enabled=(engine.memory is not None))
         learned: list[dict] = []
         if engine.memory is not None:
             from .memory import extract_diff_pairs
             hint = Path(row.temple_project).name if row.temple_project else ""
-            if prior_corrected:
+            # Reverse contributions previously recorded by this exact clip across
+            # passive edits, History edits, and superseded Review approvals/edits.
+            _, reversed_pairs = engine.memory.undo_decision_with_pairs(did)
+            if prior_rev and prior_rev != did:
+                _, rev_pairs = engine.memory.undo_decision_with_pairs(prior_rev)
+                reversed_pairs |= rev_pairs
+            # Per-pair fallback for legacy v0.3.x observations lacking tracked
+            # contributions: only decrements unowned legacy slots (`owned < count`),
+            # never touching observations owned by other clips, Review rows, or
+            # edits previously saved while memory was disabled.
+            if prior_corrected and not was_nomem:
                 for old_h, old_c in extract_diff_pairs(before, prior_corrected):
-                    engine.memory.unrecord(old_h, old_c, context_hint=hint)
-            pairs = engine.memory.record_diff(before, corrected_text, context_hint=hint, source="user_edit")
+                    if (old_h.lower(), old_c) not in reversed_pairs:
+                        engine.memory.unrecord_legacy(old_h, old_c, context_hint=hint)
+            pairs = engine.memory.record_diff(
+                before, corrected_text, context_hint=hint, source="manual", decision_id=did
+            )
             learned = [{"heard": h, "corrected": c} for h, c in pairs]
         return {
             "id": rid,

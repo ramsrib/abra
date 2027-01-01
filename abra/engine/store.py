@@ -16,6 +16,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -63,6 +64,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     model       TEXT,
     load_ms     REAL,           -- from_pretrained wall time
     warmup_ms   REAL            -- first (kernel-compiling) inference wall time
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
 );
 """
 
@@ -175,10 +180,36 @@ class Store:
                     except sqlite3.OperationalError as e:
                         if "duplicate column name" not in str(e).lower():
                             raise
+            self.db.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('corpus_id', ?)",
+                (uuid.uuid4().hex,),
+            )
+            row = self.db.execute("SELECT value FROM meta WHERE key = 'corpus_id'").fetchone()
+            self.corpus_id: str = str(row[0]) if row else uuid.uuid4().hex
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
+
+    def clip_contribution_id(self, clip_id: int) -> str:
+        """Globally unique contribution key for `clip_id` in this corpus DB."""
+        return f"clip:{self.corpus_id}:{int(clip_id)}"
+
+    def get_reviewed_at(self, clip_id: int) -> str | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT reviewed_at FROM clips WHERE id = ?", (clip_id,)
+            ).fetchone()
+            if row is None or not row[0]:
+                return None
+            return str(row[0])
+
+    def was_corrected_without_memory(self, clip_id: int) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT review_learned_json FROM clips WHERE id = ?", (clip_id,)
+            ).fetchone()
+            return bool(row and row[0] == '{"memory_disabled":true}')
 
     def log_session(self, model: str, load_ms: float, warmup_ms: float) -> int:
         with self._lock:
@@ -265,21 +296,22 @@ class Store:
             self.db.commit()
             return cur.rowcount == 1
 
-    def override_user_edit(self, clip_id: int, corrected_text: str) -> bool:
+    def override_user_edit(self, clip_id: int, corrected_text: str, *, memory_enabled: bool = True) -> bool:
         """Record an explicit human correction from the UI (overrides automated/prior states)."""
         corrected_text = corrected_text.strip()
         if not corrected_text:
             return False
+        learned_marker = None if memory_enabled else '{"memory_disabled":true}'
         with self._lock:
             cur = self.db.execute(
                 """
                 UPDATE clips
                 SET corrected = ?, status = 'user_edit',
                     correction_source = 'user_edit', reviewed_at = ?,
-                    review_learned_json = NULL
+                    review_learned_json = ?
                 WHERE id = ?
                 """,
-                (corrected_text, f"{iso(time.time())}:{time.monotonic_ns()}", clip_id),
+                (corrected_text, f"{iso(time.time())}:{time.monotonic_ns()}", learned_marker, clip_id),
             )
             self.db.commit()
             return cur.rowcount == 1

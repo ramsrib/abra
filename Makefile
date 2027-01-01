@@ -66,6 +66,7 @@ app: # bundle Abra.app, sign with Developer ID, install to /Applications
 	cp shells/mac/Sources/AbraShell/Info.plist /Applications/Abra.app/Contents/Info.plist
 	mkdir -p /Applications/Abra.app/Contents/Resources
 	cp shells/mac/icon/AppIcon.icns /Applications/Abra.app/Contents/Resources/AppIcon.icns
+	cp THIRD_PARTY_LICENSES.txt /Applications/Abra.app/Contents/Resources/THIRD_PARTY_LICENSES.txt
 	codesign --force --options runtime \
 		--entitlements shells/mac/Entitlements.plist \
 		--sign "$(SIGN_ID)" /Applications/Abra.app

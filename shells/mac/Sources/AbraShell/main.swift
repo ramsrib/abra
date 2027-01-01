@@ -1147,6 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.startHandsFree()
             }
         }
+        tinyAsr.modelManager.hardenExistingPermissions()
         if store.tinyAsrInstalled && store.reflexMode != .accurate {
             loadTinyAsrIfNeeded()
         }

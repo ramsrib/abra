@@ -6,45 +6,48 @@
 replaceable.** Decided before feature work began so that features are never
 built on throwaway code.
 
-Rationale: every planned feature — personal dictionary, LLM cleanup,
+Original rationale: every planned feature — personal dictionary, LLM cleanup,
 context-aware formatting, vocabulary biasing, the corpus store — is
 text-and-data pipeline logic between STT output and paste. None of it touches
 the platform. The platform-coupled pieces (hotkey, mic, tones, paste, menu
-bar) are small, feature-free, and cheap to rewrite per shell generation.
+bar) started small, feature-free, and cheap to rewrite per shell generation
+(later extended in the daily-driver macOS shell with an optional native Swift
+TinyASR reflex layer for live captions, hands-free dictation, and voice editing).
 The STT bench therefore stops being an architecture gate: whichever backend
 wins becomes an engine-internal choice.
 
 ```
-┌─ shell (replaceable) ──────┐      ┌─ engine (permanent, Python) ──────────────────────┐
-│ hotkey · mic · tones ·     │ ───▶ │ Context ∥ STT → dictionary → Repair (optional)    │
-│ paste · menu bar           │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher      │
-└────────────────────────────┘      └───────────────────────────────────────────────────┘
-   abra/shell (Python)                 abra/engine
-   shells/mac (Swift, daily)           abra/cli (review, finetune)
+┌─ macOS shell (Swift + optional TinyASR) ──┐      ┌─ engine (permanent, Python) ──────────────────────┐
+│ hotkey · mic · tones · live pill ·        │ ───▶ │ Context ∥ STT → dictionary → Repair (optional)    │
+│ TinyASR (Fast / hands-free direct paste)  │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher      │
+│ · VoiceCommands (undo/edit/keys) · paste  │      └───────────────────────────────────────────────────┘
+└───────────────────────────────────────────┘         abra/engine
+   shells/mac (Swift, daily driver)                   abra/cli (review, finetune)
+   abra/shell (Python CLI fallback)
 ```
 
 ## Product thesis: local-owned STT + cloud self-improving loop (2026-12-14)
 
-**STT stays local; cloud is strictly optional and used for non-critical acceleration and teaching.**
+**STT stays local by default; cloud and remote servers are strictly optional and used for non-critical acceleration and teaching.**
 
-- **Local STT = the owned, evolving core.** Keeping transcription on-device (`cohere-transcribe-2.0-8bit` default, swappable to `parakeet-tdt-0.6b-v3` for low-RAM mode) keeps audio private, works offline, and — crucially — gives us full control of the weights so on-device MLX QLoRA fine-tunes (`abra-finetune`) adapt the local model itself to the user's accent and vocabulary.
+- **Local STT = the owned, evolving core.** Keeping transcription on-device by default (`cohere-transcribe-2.0-8bit` default, swappable to `parakeet-tdt-0.6b-v3` for low-RAM mode, or a user-configured `http` endpoint) keeps audio private, works offline, and — crucially — gives us full control of the weights so on-device MLX QLoRA fine-tunes (`abra-finetune`) adapt the local model itself to the user's accent and vocabulary.
 - **Cloud = optional booster & teacher.** Fast cloud repair (`groq:qwen/qwen3.8-27b` ~180–280ms with automatic `gemini:gemini-3.5-flash-lite` fallback) bridges today's accuracy gap, and the async Shadow Teacher (`gemini-4-neon` on saved `.wav`s) catches mistakes without manual proofreading. Personal LoRA fine-tuning runs natively on Apple Silicon via MLX (no PyTorch or cloud GPU required), gated on strict held-out WER improvement.
 - **Everything optional & swappable.** Every heavy or networked component (`repair`, `context`, `memory`, `edit_watcher`, `keep_warm`) can be disabled independently in `~/.abra/config.toml` or all at once via `--minimal` / `minimal = true`. Switching STT between `cohere` and `parakeet` (lazy imports) never affects the rest of the pipeline.
 
 ### Self-improving loop invariants
 
-1. **Never treat an unedited send as ground truth.** Signal A (`edit_watcher.py`) watches the focused Temple session transcript after paste: identical submissions are marked `unedited_send` (not `corrected`) so hitting Enter on a typo never poisons memory or fine-tuning. Only actual human edits write `corrected` (`user_edit`) and immediately update `~/.abra/memory.db`.
+1. **Never treat an unedited send as ground truth.** Signal A (`edit_watcher.py`) optionally watches the focused terminal session transcript after paste when using Temple (an optional macOS terminal integration): identical submissions are marked `unedited_send` (not `corrected`) so hitting Enter on a typo never poisons memory or fine-tuning. Only actual human edits write `corrected` (`user_edit`) and record phonetically plausible ASR pairs into `~/.abra/memory.db` (filtering out prose rewrites, stopword swaps, and edit typos; passive `user_edit` pairs must recur at least twice before activating as Live Repair hints, while explicit History/Review fixes activate immediately).
 2. **Async Shadow Teacher catches bad sends (Signal B).** `abra-teacher` re-listens to unreviewed `.wav` files off the live path in two stages: an optional single-pass `DecisionGate` (`gemini-decision-2`, opt-out via `--no-gate`) triages non-speech clips as `noise` (excluded from LoRA training) and short-circuits clean matches as `teacher_agreed`, escalating only substantive errors to `gemini-4-neon`. On Stage-2 diffs, deterministic comparison requires exact canonical match (preserving identifiers, numeric signs, and punctuation; normalizing only case, optional trailing period, and non-negating contractions), and the audio-grounded A/B judge suppresses cosmetic differences and teacher hallucinations before marking `flagged` for `abra-review` or the in-app **Review** queue (1-key approve/edit into `memory.db` and verified ground truth; rejecting leaves `corrected = NULL`).
 3. **State-guarded DB updates.** Async teacher and review writes are guarded against `status` / `corrected IS NULL` so they can never overwrite a newer human correction.
-4. **Privacy & scoping.** Temple context is only captured when Temple is the frontmost macOS app (`lsappinfo`). Ambient provider API keys are strictly scoped to their vendor's official hostname (custom/local endpoints like Ollama never receive `OPENAI_API_KEY`). Corpus and memory directories/DBs use owner-only `0700`/`0600` permissions, and diagnostic logs never print raw correction text.
+4. **Privacy & scoping.** Optional Temple terminal context is only captured when Temple is the frontmost macOS app (`lsappinfo`). Ambient provider API keys are strictly scoped to their vendor's official hostname (custom/local endpoints like Ollama never receive `OPENAI_API_KEY`). Corpus, dictionary, memory, and TinyASR model directories/files use owner-only `0700`/`0600` permissions, and diagnostic logs never print raw correction text.
 
 ## Layout
 
 - `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `scheduler.py` (idle-gated background `auto_teacher` & AC-power/process-group-supervised `auto_finetune`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
 - `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
-- `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio: `Theme.swift` (unified Ink & Paper / Obsidian & Chalk monochrome palette, inverted primary buttons, custom switches, keycaps, cards), `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, hotkey tap, audio player, store), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + Voice Adaptation hero card + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift`, `RecordingHUD.swift`, and `#if DEBUG` `SnapshotMode.swift`.
-- `scripts/` — `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
+- `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio and optionally embedding a native Rust CPU reflex layer (`CTinyASR` + `TinyASR.swift`): `Theme.swift` (unified Ink & Paper / Obsidian & Chalk monochrome palette, inverted primary buttons, custom switches, keycaps, cards), `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, double-tap hotkey tap, coalesced clipboard paste, audio player, store), `TinyASR.swift` (standalone Swift wrapper over `libtinyasr.a` + SHA-256 model downloader + zero-VAD push-to-talk decode), `VoiceCommands.swift` (voice editing, self-correction parser, Last-Utterance Buffer, locale-independent Accessibility undo & keystroke injection), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + Voice Adaptation hero card + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift`, `RecordingHUD.swift` (live streaming captions + hands-free + action pills), and `#if DEBUG` `SnapshotMode.swift`.
+- `scripts/` — `build-tinyasr.sh` + `tinyasr_ptt_ext.rs` (sparse-clone & build pinned `dkaraush/tinyasr` static library), `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
 - `tests/` — offline unit & regression test suite (`make test`).
 - `experiments/` — disposable bench harnesses and A/B tests only.
 - `clips/` — the corpus (wavs + clips.db). Local-only, gitignored.
@@ -73,14 +76,17 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
 
 - `{"event": "ready", "model": …}` emitted once at startup
 - `ping` → liveness + model id
-- `transcribe {wav, started?, ended?, confirm_paste?}` → `{text, raw_text, stt_ms, repair_ms, duration_s, clip_id}`
+- `transcribe {wav, started?, ended?, confirm_paste?, secondary_transcript?}` → `{text, raw_text, stt_ms, repair_ms, duration_s, clip_id}`
   — `text` is post-dictionary + post-repair (paste this); `raw_text` is the STT output.
+  When `secondary_transcript` is supplied (Dual mode) and differs from the primary transcript,
+  Live Repair receives it as an `Alternate ASR` hint to resolve acoustic disagreements.
   When `confirm_paste: true`, the engine defers arming Signal A until the shell sends
   `paste_confirmed {clip_id}` right after paste (re-verifying frontmost focus and tab identity).
   The engine logs the clip to the corpus itself unless started with `--no-save`.
 - `paste_confirmed {clip_id}` → `{clip_id, armed}` — arms Signal A at the exact paste boundary.
+- `paste_cancel {clip_id}` → `{clip_id, cancelled}` — cancels a pending or armed Signal A edit watch (used when the user scratches or undoes a paste by voice so auto-learned edits stay aligned with audio; the recorded clip and transcript remain on disk).
 - `stream_start {stream_id?, started?}` / `stream_chunk {stream_id, format, pcm_b64}` /
-  `stream_end {stream_id, ended?, confirm_paste?}` / `stream_abort {stream_id}` —
+  `stream_end {stream_id, ended?, confirm_paste?, secondary_transcript?}` / `stream_abort {stream_id}` —
   optional pause-chunked local streaming over stdio (`f32` or `i16` 16 kHz mono PCM).
   Completed speech segments after ≥400 ms pauses (or 10 s cap) transcribe on a background
   worker thread while the user keeps speaking; `stream_end` transcribes only the final tail,
