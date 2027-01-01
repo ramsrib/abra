@@ -40,6 +40,13 @@ from typing import Callable
 from .config import ABRA_HOME, LearningConfig
 from .eval import export_verified_dataset
 from .lora import DEFAULT_ADAPTERS_DIR
+from .memory import CorrectionMemory
+from .memory_audit import (
+    DEFAULT_MEMORY_AUDIT_LOG_PATH,
+    MemoryAuditConfigError,
+    create_memory_auditor,
+    run_memory_audit,
+)
 from .repair import safe_error_summary
 from .store import Store, iso
 from .teacher import (
@@ -257,6 +264,9 @@ class LearningScheduler:
         finetune_cmd_builder: Callable[[Path, Path], list[str]] | None = None,
         teacher_factory: Callable[[LearningConfig], object] | None = None,
         gate_factory: Callable[[LearningConfig], object | None] | None = None,
+        memory: CorrectionMemory | None = None,
+        memory_auditor_factory: Callable[[LearningConfig], object | None] | None = None,
+        memory_audit_log_path: Path = DEFAULT_MEMORY_AUDIT_LOG_PATH,
         poll_s: float = _DEFAULT_POLL_S,
         teacher_idle_s: float = _DEFAULT_TEACHER_IDLE_S,
         finetune_idle_s: float = _DEFAULT_FINETUNE_IDLE_S,
@@ -282,6 +292,9 @@ class LearningScheduler:
         self._finetune_cmd_builder = finetune_cmd_builder or self._default_finetune_cmd
         self._teacher_factory = teacher_factory or create_teacher
         self._gate_factory = gate_factory or create_decision_gate
+        self._memory = memory
+        self._memory_auditor_factory = memory_auditor_factory or create_memory_auditor
+        self._memory_audit_log_path = memory_audit_log_path.expanduser()
         self._poll_s = max(0.05, float(poll_s))
         self._teacher_idle_s = max(0.0, float(teacher_idle_s))
         self._finetune_idle_s = max(0.0, float(finetune_idle_s))
@@ -294,6 +307,7 @@ class LearningScheduler:
         self._state_lock = threading.Lock()
         self._teacher_lock = threading.Lock()
         self._finetune_lock = threading.Lock()
+        self._memory_audit_lock = threading.Lock()
         # Single lifecycle lock coordinating shutdown flag, worker registration,
         # subprocess spawn, and active-proc publication so shutdown can never miss
         # a concurrent trainer launch. `_reap_lock` serializes termination + reaping.
@@ -306,6 +320,8 @@ class LearningScheduler:
         self._worker_threads: set[threading.Thread] = set()
         self._teacher_running = False
         self._finetune_running = False
+        self._memory_audit_running = False
+        self._last_memory_audit_dropped: list[dict] = []
         self._teacher_backoff_mult = 1
         self._state: dict = self._read_state_from_disk()
         self._started = False
@@ -360,6 +376,15 @@ class LearningScheduler:
             "finetune_last_wer_after": None,
             "finetune_promoted": False,
             "finetune_log_path": str(self._finetune_log_path),
+            "memory_audit_last_run_at": "",
+            "memory_audit_last_run_ts": 0.0,
+            "memory_audit_last_status": "idle",
+            "memory_audit_last_error": "",
+            "memory_audit_last_dry_run": False,
+            "memory_audit_last_checked": 0,
+            "memory_audit_last_proposed": 0,
+            "memory_audit_last_removed": 0,
+            "memory_audit_log_path": str(self._memory_audit_log_path),
         }
 
     def _read_state_from_disk(self) -> dict:
@@ -375,6 +400,7 @@ class LearningScheduler:
         except (OSError, json.JSONDecodeError):
             pass
         base["finetune_log_path"] = str(self._finetune_log_path)
+        base["memory_audit_log_path"] = str(self._memory_audit_log_path)
         return base
 
     def _merge_and_save_state(self, patch: dict) -> dict:
@@ -429,8 +455,15 @@ class LearningScheduler:
             snap = dict(disk)
             snap["teacher_running"] = self._teacher_running
             snap["finetune_running"] = self._finetune_running
+            snap["memory_audit_running"] = self._memory_audit_running
+            snap["memory_audit_last_items"] = list(self._last_memory_audit_dropped)
         snap["auto_teacher_enabled"] = self._config.auto_teacher
         snap["auto_finetune_enabled"] = self._config.auto_finetune
+        snap["auto_memory_audit_enabled"] = (
+            self._config.auto_teacher
+            and self._config.auto_memory_audit
+            and self._config.auto_memory_audit_interval_d > 0
+        )
         snap["auto_teacher_interval_h"] = self._config.auto_teacher_interval_h
         snap["auto_finetune_cooldown_h"] = self._config.auto_finetune_cooldown_h
         snap["auto_finetune_min_new_clips"] = self._config.auto_finetune_min_new_clips
@@ -576,6 +609,46 @@ class LearningScheduler:
                 self._finetune_lock.release()
                 self._notify()
 
+    def trigger_memory_audit_now(
+        self,
+        *,
+        dry_run: bool = False,
+        max_entries: int | None = None,
+        model_override: str | None = None,
+    ) -> bool:
+        """Start an immediate non-blocking memory drift audit in a background worker.
+
+        Returns False if an audit is already running, memory is disabled, or the
+        scheduler is stopping. Never blocks the engine stdio loop or live dictation.
+        """
+        if self._memory is None or self._stop_event.is_set():
+            return False
+        if not self._memory_audit_lock.acquire(blocking=False):
+            return False
+        started = False
+        try:
+            with self._state_lock:
+                self._memory_audit_running = True
+            started = self._spawn_worker(
+                "abra-memory-audit-manual",
+                lambda: self._execute_memory_audit_locked(
+                    release_lock=True,
+                    dry_run=dry_run,
+                    max_entries=max_entries,
+                    model_override=model_override,
+                    manual=True,
+                ),
+            )
+            if started:
+                self._notify()
+            return started
+        finally:
+            if not started:
+                with self._state_lock:
+                    self._memory_audit_running = False
+                self._memory_audit_lock.release()
+                self._notify()
+
     def _loop(self) -> None:
         if self._stop_event.wait(min(self._poll_s, 15.0)):
             return
@@ -701,6 +774,8 @@ class LearningScheduler:
                         "teacher_last_flagged": flagged,
                         "teacher_last_noise": noise,
                     })
+                    if not manual:
+                        self._maybe_run_periodic_memory_audit(now)
                 except TeacherConfigError as e:
                     now = time.time()
                     self._merge_and_save_state({
@@ -745,6 +820,134 @@ class LearningScheduler:
                 self._teacher_running = False
             if release_lock:
                 self._teacher_lock.release()
+            self._notify()
+
+    def _should_run_memory_audit(self, now: float) -> bool:
+        if (
+            self._memory is None
+            or not self._config.auto_teacher
+            or not self._config.auto_memory_audit
+            or self._config.auto_memory_audit_interval_d <= 0
+        ):
+            return False
+        disk = self._read_state_from_disk()
+        last_ts = float(disk.get("memory_audit_last_run_ts") or 0.0)
+        interval_s = self._config.auto_memory_audit_interval_d * 86400.0
+        if last_ts > 0 and (now - last_ts) < interval_s:
+            return False
+        return any(c.source != "manual" for c in self._memory.list_all())
+
+    def _maybe_run_periodic_memory_audit(self, now: float) -> None:
+        """Fail-safe periodic drift audit piggybacking on scheduled auto-teacher.
+
+        Completely isolated from the teacher's try/except so no error here can
+        corrupt a successful teacher run or trigger teacher backoff.
+        """
+        try:
+            if self._stop_event.is_set() or not self._should_run_memory_audit(now):
+                return
+            if not self._memory_audit_lock.acquire(blocking=False):
+                return
+            with self._state_lock:
+                self._memory_audit_running = True
+            self._notify()
+            self._execute_memory_audit_locked(
+                release_lock=True,
+                dry_run=False,
+                max_entries=None,
+                model_override=None,
+                manual=False,
+            )
+        except Exception as e:
+            _log(f"scheduler: periodic memory audit check failed ({safe_error_summary(e)})")
+
+    def _execute_memory_audit_locked(
+        self,
+        *,
+        release_lock: bool,
+        dry_run: bool,
+        max_entries: int | None,
+        model_override: str | None,
+        manual: bool,
+    ) -> None:
+        try:
+            if self._memory is None or self._stop_event.is_set():
+                return
+            lock_path = self._memory.db_path.parent / ".memory_audit.lock"
+            with _try_nonblocking_flock(lock_path) as got_lock:
+                if not got_lock:
+                    return
+                try:
+                    if not manual and not self._should_run_memory_audit(time.time()):
+                        return
+                    cfg_for_audit = self._config
+                    if model_override:
+                        from dataclasses import replace as _dc_replace
+                        cfg_for_audit = _dc_replace(cfg_for_audit, memory_audit_model=model_override)
+                    auditor = self._memory_auditor_factory(cfg_for_audit)
+                    if auditor is None:
+                        return
+                    report = run_memory_audit(
+                        self._memory,
+                        auditor,
+                        dry_run=dry_run,
+                        max_entries=max_entries,
+                        audit_log_path=self._memory_audit_log_path,
+                    )
+                    now = time.time()
+                    dropped_items = [it.to_dict() for it in report.items if it.verdict == "drop"][:100]
+                    with self._state_lock:
+                        self._last_memory_audit_dropped = dropped_items
+                    try:
+                        patch: dict = {
+                            "memory_audit_last_run_at": iso(now) or "",
+                            "memory_audit_last_status": "dry_run" if dry_run else "ok",
+                            "memory_audit_last_error": "",
+                            "memory_audit_last_dry_run": bool(dry_run),
+                            "memory_audit_last_checked": report.checked,
+                            "memory_audit_last_proposed": report.dropped,
+                            "memory_audit_last_removed": 0 if dry_run else report.dropped,
+                        }
+                        if not dry_run:
+                            patch["memory_audit_last_run_ts"] = now
+                        self._merge_and_save_state(patch)
+                    except Exception as state_err:
+                        _log(f"scheduler: memory audit state save failed ({safe_error_summary(state_err)})")
+                except MemoryAuditConfigError as e:
+                    now = time.time()
+                    try:
+                        # Config errors make no network call, so never advance
+                        # `memory_audit_last_run_ts` (adding a key works right away).
+                        self._merge_and_save_state({
+                            "memory_audit_last_run_at": iso(now) or "",
+                            "memory_audit_last_status": "error",
+                            "memory_audit_last_error": str(e),
+                            "memory_audit_last_dry_run": bool(dry_run),
+                        })
+                    except Exception:
+                        pass
+                    _log(f"scheduler: memory audit skipped ({e})")
+                except Exception as e:
+                    now = time.time()
+                    err = safe_error_summary(e)
+                    try:
+                        err_patch: dict = {
+                            "memory_audit_last_run_at": iso(now) or "",
+                            "memory_audit_last_status": "error",
+                            "memory_audit_last_error": err,
+                            "memory_audit_last_dry_run": bool(dry_run),
+                        }
+                        if not dry_run:
+                            err_patch["memory_audit_last_run_ts"] = now
+                        self._merge_and_save_state(err_patch)
+                    except Exception:
+                        pass
+                    _log(f"scheduler: memory audit error ({err})")
+        finally:
+            with self._state_lock:
+                self._memory_audit_running = False
+            if release_lock:
+                self._memory_audit_lock.release()
             self._notify()
 
     def _execute_finetune_locked(self, *, release_lock: bool, manual: bool) -> None:

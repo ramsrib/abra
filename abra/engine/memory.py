@@ -905,6 +905,21 @@ class CorrectionMemory:
             self._db.commit()
             return cur.rowcount > 0
 
+    def remove_non_manual(self, correction_id: int) -> bool:
+        """Atomically remove a correction ONLY if its source is not `manual`.
+
+        Uses a single conditional DELETE relying on `PRAGMA foreign_keys=ON`
+        and `ON DELETE CASCADE` on `contributions` so cross-process concurrent
+        promotions to `manual` cannot lose their contribution rows.
+        """
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM corrections WHERE id = ? AND source != 'manual'",
+                (correction_id,),
+            )
+            self._db.commit()
+            return cur.rowcount > 0
+
     def close(self) -> None:
         with self._lock:
             self._db.close()

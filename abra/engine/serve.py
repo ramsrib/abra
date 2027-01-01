@@ -57,6 +57,7 @@ import soundfile as sf
 
 from .config import (
     AbraConfig,
+    _strict_bool,
     load_config,
     persisted_stt_model,
     sanitized_config_dict,
@@ -64,6 +65,7 @@ from .config import (
     set_adapter_if_unset,
 )
 from .core import DEFAULT_CLIPS_DIR, Engine
+from .memory_audit import create_memory_auditor
 from .scheduler import LearningScheduler
 from .store import resolve_clips_dir
 from .stream import StreamSession
@@ -195,6 +197,36 @@ def handle_request(
         deleted = engine.memory.remove(mid)
         entries = [c.to_dict() for c in engine.memory.list_all()]
         return {"id": rid, "ok": True, "deleted": deleted, "entries": entries}
+    if cmd == "memory_audit":
+        if engine.config.minimal:
+            raise ValueError("memory audit is disabled in minimal mode")
+        if engine.memory is None:
+            raise ValueError("correction memory is disabled")
+        sched = getattr(engine, "scheduler", None)
+        if sched is None:
+            raise ValueError("background learning scheduler is not active")
+        dry_run_raw = req.get("dry_run", False)
+        dry_run = _strict_bool(dry_run_raw, field="dry_run")
+        max_entries_raw = req.get("max_entries")
+        if max_entries_raw is None:
+            max_entries: int | None = None
+        elif isinstance(max_entries_raw, bool):
+            raise ValueError("invalid max_entries: expected integer")
+        else:
+            max_entries = max(1, min(int(max_entries_raw), 500))
+        model_override = str(req.get("model") or "").strip() or None
+        started = sched.trigger_memory_audit_now(
+            dry_run=dry_run,
+            max_entries=max_entries,
+            model_override=model_override,
+        )
+        return {
+            "id": rid,
+            "ok": True,
+            "started": started,
+            "dry_run": dry_run,
+            "learning": sched.snapshot(),
+        }
     if cmd == "review_list":
         from ..cli.review import diff_segments, format_inline_diff
         limit = max(1, min(int(req.get("limit", 500)), 1000))
@@ -718,6 +750,7 @@ def main() -> None:
             engine._adapter_swap_pending = bool(pending_swap)
             _apply_swap_locked(target_path, persist_active_if_unset=persist)
 
+    fb_gemini_key = cfg.repair.api_key if cfg.repair.provider == "gemini" else ""
     scheduler = LearningScheduler(
         store=engine.store,
         learning_config=cfg.learning,
@@ -730,6 +763,10 @@ def main() -> None:
             "override"
             if model_override_mismatch
             else getattr(engine.stt, "backend_name", "")
+        ),
+        memory=engine.memory,
+        memory_auditor_factory=lambda lcfg: create_memory_auditor(
+            lcfg, fallback_gemini_key=fb_gemini_key
         ),
         on_adapter_promoted=lambda path: _request_adapter_swap(path, persist_active_if_unset=True),
     )

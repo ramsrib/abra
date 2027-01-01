@@ -80,3 +80,9 @@ auto_teacher_batch = 30
 auto_finetune = false
 auto_finetune_cooldown_h = 24.0
 auto_finetune_min_new_clips = 25
+# Opt-in periodic LLM drift audit for non-manual correction memory entries
+# (piggybacks on scheduled auto_teacher; set interval to 0 or false to disable;
+# deletions are logged to ~/.abra/memory_audit.jsonl and manual rows are never touched):
+auto_memory_audit = false
+memory_audit_model = "gemini-3.5-flash-lite"
+auto_memory_audit_interval_d = 7.0

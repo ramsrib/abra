@@ -3498,6 +3498,324 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             assert_all_snake_case_keys(self, r_cancel)
             store.close()
 
+    def test_memory_audit_parse_and_fail_safe(self):
+        from abra.engine.memory_audit import parse_audit_decisions
+
+        raw = """```json
+        {"decisions": [
+            {"id": 1, "verdict": "drop", "reason": "prose rewrite\\nnot ASR"},
+            {"id": 2, "verdict": "drop", "reason": "first"},
+            {"id": 2, "verdict": "keep", "reason": "conflicting keep wins"},
+            {"id": 999, "verdict": "drop", "reason": "hallucinated id"},
+            {"id": true, "verdict": "drop", "reason": "bool id ignored"},
+            {"id": 3, "verdict": "maybe", "reason": "unknown verdict defaults keep"}
+        ]}
+        ```"""
+        decisions, ignored = parse_audit_decisions(raw, {1, 2, 3, 4})
+        self.assertEqual(ignored, 2)
+        self.assertEqual(decisions[1], ("drop", "prose rewrite not ASR"))
+        self.assertEqual(decisions[2], ("keep", "conflicting keep wins"))
+        self.assertEqual(decisions[3], ("keep", "unknown verdict defaults keep"))
+        self.assertNotIn(4, decisions)
+
+    def test_memory_audit_protects_manual_and_supports_dry_run(self):
+        from abra.engine.memory_audit import run_memory_audit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = CorrectionMemory(Path(tmp) / "memory.db")
+            mem.record("clot", "Claude", source="teacher_approved")
+            mem.record("socks", "docs", source="user_edit")
+            mem.record("custom term", "CustomTerm", source="manual")
+
+            by_heard = {c.heard: c for c in mem.list_all()}
+            manual_id = by_heard["custom term"].id
+            drop_id = by_heard["socks"].id
+            keep_id = by_heard["clot"].id
+
+            class FakeAuditor:
+                model = "gemini-test-audit"
+
+                def __init__(self, promote_mid_audit: bool = False):
+                    self.seen_ids: list[int] = []
+                    self._promote_mid_audit = promote_mid_audit
+
+                def audit(self, entries):
+                    self.seen_ids = [c.id for c in entries]
+                    if self._promote_mid_audit:
+                        mem.promote_to_manual("socks", "docs")
+                    # Attempt to drop both socks and the manual entry + a hallucinated ID.
+                    return (
+                        {
+                            drop_id: ("drop", "too broad"),
+                            keep_id: ("keep", "real ASR mishear"),
+                            manual_id: ("drop", "should be ignored"),
+                            9999: ("drop", "unknown"),
+                        },
+                        1,
+                    )
+
+            # Manual entry is never even sent to the auditor.
+            aud_dry = FakeAuditor()
+            rep_dry = run_memory_audit(mem, aud_dry, dry_run=True)
+            self.assertNotIn(manual_id, aud_dry.seen_ids)
+            self.assertEqual(rep_dry.checked, 2)
+            self.assertEqual(rep_dry.dropped, 1)
+            self.assertEqual(rep_dry.kept, 1)
+            self.assertEqual(rep_dry.skipped_manual, 1)
+            self.assertEqual(mem.count(), 3)
+            assert_all_snake_case_keys(self, rep_dry.to_dict())
+
+            # Concurrent manual promotion between snapshot and delete is protected atomically.
+            aud_race = FakeAuditor(promote_mid_audit=True)
+            rep_race = run_memory_audit(mem, aud_race, dry_run=False)
+            self.assertEqual(rep_race.dropped, 0)
+            self.assertEqual(rep_race.kept, 2)
+            self.assertEqual(mem.count(), 3)
+
+            # A fresh non-manual row is actually removed when dry_run=False and logged to 0600 JSONL.
+            mem.record("tempo", "Temple", source="user_edit", decision_id="d-tempo")
+            tempo_id = {c.heard: c for c in mem.list_all()}["tempo"].id
+            audit_log = Path(tmp) / "memory_audit.jsonl"
+
+            class DropTempoAuditor:
+                model = "gemini-test-audit"
+
+                def audit(self, entries):
+                    return ({tempo_id: ("drop", "drift")}, 0)
+
+            rep_apply = run_memory_audit(
+                mem, DropTempoAuditor(), dry_run=False, audit_log_path=audit_log
+            )
+            self.assertEqual(rep_apply.dropped, 1)
+            self.assertEqual(mem.count(), 3)
+            self.assertNotIn("tempo", {c.heard for c in mem.list_all()})
+            # Verify 0600 JSONL audit log recorded the deletion with snake_case keys
+            self.assertTrue(audit_log.is_file())
+            self.assertEqual(os.stat(audit_log).st_mode & 0o777, 0o600)
+            logged = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(logged), 1)
+            assert_all_snake_case_keys(self, logged[0])
+            self.assertEqual(logged[0]["heard"], "tempo")
+            self.assertEqual(logged[0]["corrected"], "Temple")
+            self.assertEqual(logged[0]["reason"], "drift")
+            # Unwritable audit log (directory path) fails closed BEFORE deleting any rows
+            mem.record("guardme", "GuardMe", source="user_edit")
+            guard_id = {c.heard: c for c in mem.list_all()}["guardme"].id
+
+            class DropGuardAuditor:
+                model = "gemini-test-audit"
+
+                def audit(self, entries):
+                    return ({guard_id: ("drop", "test")}, 0)
+
+            with self.assertRaises(OSError):
+                run_memory_audit(
+                    mem, DropGuardAuditor(), dry_run=False, audit_log_path=Path(tmp)
+                )
+            self.assertIn("guardme", {c.heard for c in mem.list_all()})
+
+            # Single-statement remove_non_manual leaves manual rows AND their contributions intact
+            mem.record("keepme", "KeepMe", source="manual", decision_id="d-manual")
+            keep_manual_id = {c.heard: c for c in mem.list_all()}["keepme"].id
+            self.assertFalse(mem.remove_non_manual(keep_manual_id))
+            self.assertEqual(mem.undo_decision("d-manual"), 1)
+            mem.close()
+
+    def test_memory_audit_protocol_nonblocking_and_minimal_guard(self):
+        from abra.engine.config import LearningConfig
+        from abra.engine.scheduler import LearningScheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mem = CorrectionMemory(tmp_path / "memory.db")
+            mem.record("clot", "Claude", source="teacher_approved")
+            mem.record("bar", "baz", source="user_edit")
+            bar_id = {c.heard: c for c in mem.list_all()}["bar"].id
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            class BlockingAuditor:
+                model = "gemini-audit-test"
+
+                def audit(self, entries):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return ({bar_id: ("drop", "noisy swap")}, 0)
+
+            audit_log = tmp_path / "memory_audit.jsonl"
+            sched = LearningScheduler(
+                store=None,
+                learning_config=LearningConfig(),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time(),
+                state_path=tmp_path / "learning_state.json",
+                adapters_dir=tmp_path / "adapters",
+                finetune_log_path=tmp_path / "ft.log",
+                memory=mem,
+                memory_auditor_factory=lambda _lcfg: BlockingAuditor(),
+                memory_audit_log_path=audit_log,
+            )
+
+            eng = Engine(
+                config=AbraConfig(),
+                stt=FakeStt("hello"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "vocab.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=None,
+                keep_warm=False,
+            )
+            eng.scheduler = sched
+
+            # Invalid boolean/max_entries rejected before spawning
+            with self.assertRaises(ValueError):
+                handle_request(eng, {"id": 11, "cmd": "memory_audit", "dry_run": "false"})
+            with self.assertRaises(ValueError):
+                handle_request(eng, {"id": 12, "cmd": "memory_audit", "max_entries": True})
+
+            # Non-blocking start returns immediately even while auditor is blocked
+            r_start = handle_request(eng, {"id": 13, "cmd": "memory_audit", "dry_run": False})
+            self.assertTrue(r_start["ok"])
+            self.assertTrue(r_start["started"])
+            assert_all_snake_case_keys(self, r_start)
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            # Subsequent ping & duplicate trigger succeed immediately without stalling
+            r_ping = handle_request(eng, {"id": 14, "cmd": "ping"})
+            self.assertTrue(r_ping["ok"])
+            r_dup = handle_request(eng, {"id": 15, "cmd": "memory_audit", "dry_run": False})
+            self.assertTrue(r_dup["ok"])
+            self.assertFalse(r_dup["started"])
+
+            # Release auditor and wait cleanly for worker completion
+            release.set()
+            sched.stop(timeout_s=5.0)
+            snap = sched.snapshot()
+            assert_all_snake_case_keys(self, snap)
+            self.assertEqual(snap["memory_audit_last_status"], "ok")
+            self.assertEqual(snap["memory_audit_last_removed"], 1)
+            self.assertEqual(mem.count(), 1)
+            self.assertTrue(audit_log.is_file())
+
+            # Minimal mode blocks memory_audit
+            eng_min = Engine(
+                config=AbraConfig().as_minimal(),
+                stt=FakeStt("hello"),
+                dictionary=Dictionary(Path("/dev/null"), tmp_path / "vocab.toml"),
+                context_provider=NullContextProvider(),
+                memory=mem,
+                repair=NoopRepairBackend(),
+                store=None,
+                keep_warm=False,
+            )
+            eng_min.scheduler = sched
+            with self.assertRaises(ValueError):
+                handle_request(eng_min, {"id": 16, "cmd": "memory_audit"})
+            mem.close()
+
+    def test_scheduler_periodic_memory_audit_piggyback(self):
+        from abra.engine.config import LearningConfig
+        from abra.engine.scheduler import LearningScheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = Store(tmp_path / "clips")
+            audio = np.ones(16_000, dtype=np.float32) * 0.05
+            store.save_clip(
+                audio,
+                raw_text="hello world",
+                final_text="hello world",
+                started=1.0,
+                ended=2.0,
+                idle_s=None,
+                stt_ms=10.0,
+                model_id="fake",
+                session_id=None,
+            )
+
+            mem = CorrectionMemory(tmp_path / "memory.db")
+            mem.record("badpair", "drift", source="user_edit")
+            mem.record("clot", "Claude", source="manual")
+            bad_id = {c.heard: c for c in mem.list_all()}["badpair"].id
+
+            class FakeTeacher:
+                model = "gemini-teacher-test"
+
+                def transcribe_audio(self, wav_path, *, context_summary="", vocab_terms=None):
+                    return "hello world"
+
+            audit_calls = 0
+
+            class FakeAuditor:
+                model = "gemini-audit-test"
+
+                def audit(self, entries):
+                    nonlocal audit_calls
+                    audit_calls += 1
+                    return ({bad_id: ("drop", "drift")}, 0)
+
+            # Default auto_memory_audit=False does NOT audit automatically on auto_teacher tick
+            sched_off = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(auto_teacher=True, auto_memory_audit=False),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time() - 300.0,
+                state_path=tmp_path / "state_off.json",
+                adapters_dir=tmp_path / "adapters",
+                finetune_log_path=tmp_path / "ft.log",
+                teacher_factory=lambda _cfg: FakeTeacher(),
+                gate_factory=lambda _cfg: None,
+                memory=mem,
+                memory_auditor_factory=lambda _cfg: FakeAuditor(),
+                memory_audit_log_path=tmp_path / "audit_off.jsonl",
+                teacher_idle_s=0.0,
+                teacher_min_clips=1,
+            )
+            self.assertFalse(sched_off._should_run_memory_audit(time.time()))
+
+            # Opt-in auto_memory_audit=True piggybacks on scheduled teacher tick and logs deletion
+            audit_log = tmp_path / "audit_on.jsonl"
+            sched = LearningScheduler(
+                store=store,
+                learning_config=LearningConfig(
+                    auto_teacher=True,
+                    auto_teacher_interval_h=0.25,
+                    auto_memory_audit=True,
+                    auto_memory_audit_interval_d=7.0,
+                ),
+                vocab_provider=lambda: [],
+                last_activity_fn=lambda: time.time() - 300.0,
+                state_path=tmp_path / "learning_state.json",
+                adapters_dir=tmp_path / "adapters",
+                finetune_log_path=tmp_path / "ft.log",
+                teacher_factory=lambda _cfg: FakeTeacher(),
+                gate_factory=lambda _cfg: None,
+                memory=mem,
+                memory_auditor_factory=lambda _cfg: FakeAuditor(),
+                memory_audit_log_path=audit_log,
+                teacher_idle_s=0.0,
+                teacher_min_clips=1,
+            )
+
+            sched.tick()
+            snap = sched.snapshot()
+            assert_all_snake_case_keys(self, snap)
+            self.assertEqual(snap["teacher_last_status"], "ok")
+            self.assertEqual(snap["memory_audit_last_status"], "ok")
+            self.assertEqual(snap["memory_audit_last_checked"], 1)
+            self.assertEqual(snap["memory_audit_last_removed"], 1)
+            self.assertEqual(audit_calls, 1)
+            self.assertEqual([c.heard for c in mem.list_all()], ["clot"])
+            self.assertTrue(audit_log.is_file())
+
+            # Adding another non-manual row does NOT re-audit within 7 days
+            mem.record("another", "row", source="user_edit")
+            self.assertFalse(sched._should_run_memory_audit(time.time()))
+            store.close()
+            mem.close()
+
 
 if __name__ == "__main__":
     unittest.main()

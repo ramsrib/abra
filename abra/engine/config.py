@@ -33,6 +33,7 @@ DEFAULT_REPAIR_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GROQ_REPAIR_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_TEACHER_MODEL = "gemini-4-neon"
 DEFAULT_TEACHER_GATE_MODEL = "gemini-decision-2"
+DEFAULT_MEMORY_AUDIT_MODEL = DEFAULT_REPAIR_MODEL
 DEFAULT_TEMPLE_SOCKET = Path.home() / "Library" / "Application Support" / "Temple" / "control.sock"
 
 _OPENAI_COMPAT_HOST_ENV: dict[str, tuple[str, ...]] = {
@@ -144,6 +145,9 @@ class LearningConfig:
     auto_finetune: bool = False
     auto_finetune_cooldown_h: float = 24.0
     auto_finetune_min_new_clips: int = 25
+    auto_memory_audit: bool = False
+    memory_audit_model: str = DEFAULT_MEMORY_AUDIT_MODEL
+    auto_memory_audit_interval_d: float = 7.0
 
 
 def _strict_bool(val: object, *, field: str) -> bool:
@@ -179,6 +183,7 @@ class AbraConfig:
                 edit_watcher=False,
                 auto_teacher=False,
                 auto_finetune=False,
+                auto_memory_audit=False,
             ),
             minimal=True,
         )
@@ -347,6 +352,11 @@ def load_config(path: Path | None = None) -> AbraConfig:
     auto_finetune = _truthy(os.environ.get("ABRA_AUTO_FINETUNE"))
     if auto_finetune is None:
         auto_finetune = _toml_bool(ln, "auto_finetune", False)
+    auto_memory_audit = _truthy(os.environ.get("ABRA_AUTO_MEMORY_AUDIT"))
+    if auto_memory_audit is None:
+        auto_memory_audit = _toml_bool(ln, "auto_memory_audit", False)
+    raw_audit_interval = float(ln.get("auto_memory_audit_interval_d", 7.0))
+    audit_interval_d = 0.0 if raw_audit_interval <= 0.0 else max(1.0, raw_audit_interval)
     learning = LearningConfig(
         edit_watcher=ew_enabled,
         edit_watch_timeout_s=int(ln.get("edit_watch_timeout_s", 120)),
@@ -364,6 +374,11 @@ def load_config(path: Path | None = None) -> AbraConfig:
         auto_finetune=auto_finetune,
         auto_finetune_cooldown_h=max(1.0, float(ln.get("auto_finetune_cooldown_h", 24.0))),
         auto_finetune_min_new_clips=max(1, int(ln.get("auto_finetune_min_new_clips", 25))),
+        auto_memory_audit=auto_memory_audit,
+        memory_audit_model=str(
+            os.environ.get("ABRA_MEMORY_AUDIT_MODEL", ln.get("memory_audit_model", DEFAULT_MEMORY_AUDIT_MODEL))
+        ),
+        auto_memory_audit_interval_d=audit_interval_d,
     )
 
     cfg = AbraConfig(stt=stt, repair=repair, context=context, memory=memory, learning=learning)
