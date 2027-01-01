@@ -81,6 +81,17 @@ struct MenuBarPopoverView: View {
             menuDivider
 
             VStack(spacing: 2) {
+                if (store.tinyAsrLoaded && store.handsFreeEnabled) || store.handsFreeActive {
+                    PopoverActionRow(
+                        icon: store.handsFreeActive ? "stop.circle.fill" : "waveform.circle",
+                        title: store.handsFreeActive ? "Stop Hands-Free" : "Start Hands-Free"
+                    ) {
+                        store.onToggleHandsFree?()
+                    } trailing: {
+                        AbraKeycap(label: store.handsFreeActive ? store.hotkey.shortLabel : "2× \(store.hotkey.shortLabel)")
+                    }
+                }
+
                 PopoverActionRow(
                     icon: copiedLast ? "checkmark" : "doc.on.doc",
                     title: copiedLast ? "Copied to Clipboard" : "Copy Last Dictation",

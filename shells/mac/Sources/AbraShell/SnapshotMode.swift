@@ -72,6 +72,38 @@ enum SnapshotMode {
         store.hudLiveCommitted = ""
         store.hudLivePartial = ""
 
+        // 1c) Hands-free idle & voice-edit action pill snapshots
+        store.hudPhase = .handsFree
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 280, height: 74),
+            to: outDir.appendingPathComponent("hud-handsfree-light.png"),
+            autoHeight: true,
+            appearance: .aqua
+        )
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 280, height: 74),
+            to: outDir.appendingPathComponent("hud-handsfree-dark.png"),
+            autoHeight: true,
+            appearance: .darkAqua
+        )
+        store.hudPhase = .action(icon: "arrow.uturn.backward", label: "Undid last paste")
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 240, height: 74),
+            to: outDir.appendingPathComponent("hud-action-dark.png"),
+            autoHeight: true,
+            appearance: .darkAqua
+        )
+        store.hudPhase = .hidden
+
         // 2) Unified Main Window across ALL panes (Light & Dark)
         let panesToCapture: [(Pane, String, NSAppearance.Name)] = [
             (.general, "window-general-light.png", .aqua),
@@ -120,7 +152,71 @@ enum SnapshotMode {
         )
 
         print("snapshots written to \(outDir.path)")
+        runVoiceCommandSelfChecks()
         return true
+    }
+
+    private static func runVoiceCommandSelfChecks() {
+        precondition(VoiceCommandParser.parse("Scratch that.", handsFree: false, voiceEditingEnabled: true) == .undoLastPaste)
+        precondition(VoiceCommandParser.parse("undo that!", handsFree: true, voiceEditingEnabled: true) == .undoLastPaste)
+        precondition(VoiceCommandParser.parse("Scratch that.", handsFree: false, voiceEditingEnabled: false) == .paste("Scratch that."))
+        precondition(VoiceCommandParser.parse("Never mind.", handsFree: false, voiceEditingEnabled: true) == .scratchCurrent)
+        precondition(VoiceCommandParser.parse("Cancel that.", handsFree: true, voiceEditingEnabled: true) == .scratchCurrent)
+        precondition(VoiceCommandParser.parse("Let's deploy now, scratch that.", handsFree: false, voiceEditingEnabled: true) == .scratchCurrent)
+        precondition(
+            VoiceCommandParser.parse("Let's refactor auth, scratch that, fix tests first.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Fix tests first.")
+        )
+        precondition(
+            VoiceCommandParser.parse("Scratch that, fix tests first.", handsFree: true, voiceEditingEnabled: true)
+            == .undoAndPaste("Fix tests first.")
+        )
+        precondition(VoiceCommandParser.parse("Wait, scratch that.", handsFree: true, voiceEditingEnabled: true) == .undoLastPaste)
+        precondition(VoiceCommandParser.parse("No, scratch that.", handsFree: true, voiceEditingEnabled: true) == .undoLastPaste)
+        precondition(VoiceCommandParser.parse("Actually, scratch that.", handsFree: true, voiceEditingEnabled: true) == .undoLastPaste)
+        // False-positive guards on ordinary English sentences
+        precondition(
+            VoiceCommandParser.parse("Scratch that off the list.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Scratch that off the list.")
+        )
+        precondition(
+            VoiceCommandParser.parse("Scratch that itch before it gets worse.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Scratch that itch before it gets worse.")
+        )
+        precondition(
+            VoiceCommandParser.parse("No, scratch that idea.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("No, scratch that idea.")
+        )
+        precondition(
+            VoiceCommandParser.parse("Don't forget that.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Don't forget that.")
+        )
+        precondition(
+            VoiceCommandParser.parse("I told them to never mind.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("I told them to never mind.")
+        )
+        precondition(
+            VoiceCommandParser.parse("Can you cancel that?", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Can you cancel that?")
+        )
+        precondition(
+            VoiceCommandParser.parse("Actually cancel that meeting with Bob.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Actually cancel that meeting with Bob.")
+        )
+        precondition(
+            VoiceCommandParser.parse("Don't scratch that surface.", handsFree: false, voiceEditingEnabled: true)
+            == .paste("Don't scratch that surface.")
+        )
+        precondition(VoiceCommandParser.parse("Stop listening.", handsFree: true, voiceEditingEnabled: true) == .stopHandsFree)
+        precondition(VoiceCommandParser.parse("Stop listening.", handsFree: false, voiceEditingEnabled: true) == .paste("Stop listening."))
+        precondition(VoiceCommandParser.parse("Press enter", handsFree: true, voiceEditingEnabled: true) == .keystroke(.enter))
+        precondition(VoiceCommandParser.parse("Press enter", handsFree: false, voiceEditingEnabled: true) == .paste("Press enter"))
+        precondition(VoiceCommandParser.parse("Send it.", handsFree: true, voiceEditingEnabled: true) == .keystroke(.enter))
+        precondition(VoiceCommandParser.parse("Send it.", handsFree: false, voiceEditingEnabled: true) == .paste("Send it."))
+        precondition(VoiceCommandParser.parse("New line.", handsFree: true, voiceEditingEnabled: true) == .keystroke(.newline))
+        precondition(VoiceCommandParser.cleanStreamingPreview("Check auth, scratch that, check tests", voiceEditingEnabled: true) == "Check tests")
+        precondition(VoiceCommandParser.cleanStreamingPreview("Check auth, scratch that", voiceEditingEnabled: true) == "")
+        print("voice command self-checks passed ✔")
     }
 
     private static func makeSampleStore() -> AbraStore {

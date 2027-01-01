@@ -381,7 +381,9 @@ final class TinyASRRuntime {
     private var partialWords: [String] = []
     private var lastEou: Double?
     private var activeSessionToken: Int = 0
+    private var queueActiveToken: Int = 0
     private var onStreamUpdate: ((TinyASRStreamSnapshot) -> Void)?
+    private var onStreamCommit: ((String, Double?) -> Void)?
     private var _isLoaded = false
     private var _loadMs: Double = 0
     private var _supportedLanguages: Set<String> = []
@@ -500,6 +502,7 @@ final class TinyASRRuntime {
             partialWords.removeAll()
             lastEou = nil
             onStreamUpdate = nil
+            onStreamCommit = nil
             stateLock.lock()
             _isLoaded = false
             _supportedLanguages = []
@@ -512,6 +515,7 @@ final class TinyASRRuntime {
         language: String = "en",
         hotwords: [String] = [],
         beam: UInt32 = 4,
+        onCommit: ((String, Double?) -> Void)? = nil,
         onUpdate: @escaping (TinyASRStreamSnapshot) -> Void
     ) -> Int {
         stateLock.lock()
@@ -525,10 +529,12 @@ final class TinyASRRuntime {
                 tinyasr_session_free(old)
                 activeSession = nil
             }
+            queueActiveToken = token
             committedWords.removeAll(keepingCapacity: true)
             partialWords.removeAll(keepingCapacity: true)
             lastEou = nil
             onStreamUpdate = onUpdate
+            onStreamCommit = onCommit
 
             guard let m = models else { return }
             var errBuf = [CChar](repeating: 0, count: 256)
@@ -548,14 +554,71 @@ final class TinyASRRuntime {
         return token
     }
 
+    /// Clear accumulated display text for a continuous hands-free session after a turn is pasted.
+    func resetCommittedDisplay(sessionToken: Int) {
+        queue.async { [self] in
+            stateLock.lock()
+            let valid = (sessionToken == activeSessionToken)
+            stateLock.unlock()
+            guard valid else { return }
+            committedWords.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Drain any remaining tail audio into the session, flush open words, and tear it down.
+    /// Token invalidation happens inside the serial queue block so previously queued `pushAudio`
+    /// chunks are processed before finishing.
+    func finishSession(
+        sessionToken: Int,
+        tailSamples: [Float] = [],
+        completion: @escaping (String) -> Void
+    ) {
+        queue.async { [self] in
+            #if ABRA_HAS_TINYASR
+            guard sessionToken == queueActiveToken, let sess = activeSession else {
+                completion("")
+                return
+            }
+            queueActiveToken = 0
+            stateLock.lock()
+            if sessionToken == activeSessionToken {
+                activeSessionToken += 1
+            }
+            stateLock.unlock()
+            var parts: [String] = []
+            if !tailSamples.isEmpty {
+                let pushPtr = tailSamples.withUnsafeBufferPointer { buf -> UnsafePointer<CChar>? in
+                    guard let base = buf.baseAddress else { return nil }
+                    return tinyasr_session_push(sess, base, buf.count)
+                }
+                if let pushPtr {
+                    let t = extractCommitText(from: String(cString: pushPtr))
+                    if !t.isEmpty { parts.append(t) }
+                }
+            }
+            if let rawPtr = tinyasr_session_finish(sess) {
+                let t = extractCommitText(from: String(cString: rawPtr))
+                if !t.isEmpty { parts.append(t) }
+            }
+            tinyasr_session_free(sess)
+            activeSession = nil
+            committedWords.removeAll(keepingCapacity: true)
+            partialWords.removeAll(keepingCapacity: true)
+            lastEou = nil
+            onStreamUpdate = nil
+            onStreamCommit = nil
+            completion(parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines))
+            #else
+            completion("")
+            #endif
+        }
+    }
+
     func pushAudio(_ samples: [Float], sessionToken: Int) {
         guard !samples.isEmpty else { return }
         queue.async { [self] in
             #if ABRA_HAS_TINYASR
-            stateLock.lock()
-            let valid = (sessionToken == activeSessionToken)
-            stateLock.unlock()
-            guard valid, let sess = activeSession else { return }
+            guard sessionToken == queueActiveToken, let sess = activeSession else { return }
             let rawPtr = samples.withUnsafeBufferPointer { buf -> UnsafePointer<CChar>? in
                 guard let base = buf.baseAddress else { return nil }
                 return tinyasr_session_push(sess, base, buf.count)
@@ -586,6 +649,7 @@ final class TinyASRRuntime {
             partialWords.removeAll(keepingCapacity: true)
             lastEou = nil
             onStreamUpdate = nil
+            onStreamCommit = nil
         }
     }
 
@@ -618,6 +682,7 @@ final class TinyASRRuntime {
                 partialWords.removeAll(keepingCapacity: true)
                 lastEou = nil
                 onStreamUpdate = nil
+                onStreamCommit = nil
             }
 
             guard let m = models, !allSamples.isEmpty else {
@@ -668,6 +733,23 @@ final class TinyASRRuntime {
 
     // MARK: - Session JSON event parser
 
+    private func extractCommitText(from json: String) -> String {
+        guard !json.isEmpty,
+              let data = json.data(using: .utf8),
+              let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return ""
+        }
+        var words: [String] = []
+        for ev in events {
+            guard let type = ev["type"] as? String else { continue }
+            if type == "commit" || type == "replace",
+               let ws = ev["words"] as? [[String: Any]] {
+                words.append(contentsOf: ws.compactMap { $0["text"] as? String }.filter { !$0.isEmpty })
+            }
+        }
+        return Self.cleanDisplay(words)
+    }
+
     private func applySessionEventsJSON(_ json: String) {
         guard !json.isEmpty,
               let data = json.data(using: .utf8),
@@ -676,6 +758,7 @@ final class TinyASRRuntime {
             return
         }
         var changed = false
+        var newlyCommitted: [String] = []
         for ev in events {
             guard let type = ev["type"] as? String else { continue }
             switch type {
@@ -684,6 +767,8 @@ final class TinyASRRuntime {
                     let texts = ws.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
                     if !texts.isEmpty {
                         committedWords.append(contentsOf: texts)
+                        newlyCommitted.append(contentsOf: texts)
+                        partialWords.removeAll(keepingCapacity: true)
                         changed = true
                     }
                 }
@@ -711,6 +796,17 @@ final class TinyASRRuntime {
                 }
             default:
                 break
+            }
+        }
+        if !newlyCommitted.isEmpty, let commitCb = onStreamCommit {
+            let committedText = Self.cleanDisplay(newlyCommitted)
+            let eou = lastEou
+            // Clear committed display words before emitting the snapshot so pasted text never flashes back.
+            committedWords.removeAll(keepingCapacity: true)
+            if !committedText.isEmpty {
+                DispatchQueue.main.async {
+                    commitCb(committedText, eou)
+                }
             }
         }
         guard changed else { return }

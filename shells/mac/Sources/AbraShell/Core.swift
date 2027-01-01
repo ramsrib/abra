@@ -585,8 +585,10 @@ struct LearningStatusInfo: Equatable {
 enum HudPhase: Equatable {
     case hidden
     case recording
+    case handsFree
     case processing(label: String)
     case done(summary: String)
+    case action(icon: String, label: String)
     case error(message: String)
 }
 
@@ -787,6 +789,7 @@ final class AbraStore: ObservableObject {
     @Published var tinyAsrDownloadProgress: Double = 0
     @Published var tinyAsrDownloadLabel: String = ""
     @Published var tinyAsrError: String?
+    @Published var handsFreeActive: Bool = false
 
     // Shell preferences (UserDefaults)
     @Published var reflexMode: ReflexMode = {
@@ -802,6 +805,19 @@ final class AbraStore: ObservableObject {
         UserDefaults.standard.object(forKey: "live_preview_enabled") as? Bool ?? true
     }() {
         didSet { UserDefaults.standard.set(livePreviewEnabled, forKey: "live_preview_enabled") }
+    }
+    @Published var handsFreeEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "hands_free_enabled") as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(handsFreeEnabled, forKey: "hands_free_enabled")
+            onHandsFreePrefChanged?(handsFreeEnabled)
+        }
+    }
+    @Published var voiceEditingEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "voice_editing_enabled") as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(voiceEditingEnabled, forKey: "voice_editing_enabled") }
     }
     @Published var hotkey: Hotkey = .saved {
         didSet {
@@ -861,6 +877,8 @@ final class AbraStore: ObservableObject {
     var onRestartEngine: (() -> Void)?
     var onDownloadTinyAsr: ((Bool) -> Void)?
     var onReflexModeChanged: ((ReflexMode) -> Void)?
+    var onHandsFreePrefChanged: ((Bool) -> Void)?
+    var onToggleHandsFree: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private var toastClearTask: DispatchWorkItem?
@@ -1145,6 +1163,10 @@ final class EngineClient {
         request("paste_confirmed", ["clip_id": clipId])
     }
 
+    func pasteCancel(clipId: Int) -> [String: Any]? {
+        request("paste_cancel", ["clip_id": clipId])
+    }
+
     func streamStart(streamId: String, started: Double) -> [String: Any]? {
         request("stream_start", ["stream_id": streamId, "started": started])
     }
@@ -1272,11 +1294,17 @@ final class AudioCapture {
         return chunk
     }
 
-    func drainReflexSamples() -> [Float] {
+    func drainReflexSamples(discardBuffer: Bool = false) -> [Float] {
         lock.lock(); defer { lock.unlock() }
         guard armed, samples.count > reflexStreamedCount else { return [] }
         let chunk = Array(samples[reflexStreamedCount..<samples.count])
-        reflexStreamedCount = samples.count
+        if discardBuffer {
+            samples.removeAll(keepingCapacity: true)
+            streamedCount = 0
+            reflexStreamedCount = 0
+        } else {
+            reflexStreamedCount = samples.count
+        }
         return chunk
     }
 
@@ -1453,28 +1481,56 @@ final class AudioCapture {
     }
 }
 
-// MARK: - paste injection
+// MARK: - paste injection (with coalesced clipboard save/restore)
 
-func pasteAtCursor(_ text: String) {
-    let pb = NSPasteboard.general
-    let old = pb.string(forType: .string)
-    pb.clearContents()
-    pb.setString(text, forType: .string)
+let abraSyntheticEventTag: Int64 = 0x4142_5241  // "ABRA"
 
-    let src = CGEventSource(stateID: .hidSystemState)
-    let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
-    let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
-    vDown?.flags = .maskCommand
-    vUp?.flags = .maskCommand
-    vDown?.post(tap: .cghidEventTap)
-    vUp?.post(tap: .cghidEventTap)
+@MainActor
+private final class PasteClipboardCoordinator {
+    static let shared = PasteClipboardCoordinator()
+    private var savedOriginal: String?
+    private var hasSavedOriginal = false
+    private var restoreWork: DispatchWorkItem?
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-        if let old {
-            pb.clearContents()
-            pb.setString(old, forType: .string)
+    func paste(_ text: String) {
+        let pb = NSPasteboard.general
+        restoreWork?.cancel()
+        if !hasSavedOriginal {
+            savedOriginal = pb.string(forType: .string)
+            hasSavedOriginal = true
         }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+
+        let src = CGEventSource(stateID: .privateState)
+        if let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true),
+           let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false) {
+            vDown.flags = .maskCommand
+            vUp.flags = .maskCommand
+            vDown.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+            vUp.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+            vDown.post(tap: .cghidEventTap)
+            vUp.post(tap: .cghidEventTap)
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let old = self.savedOriginal {
+                pb.clearContents()
+                pb.setString(old, forType: .string)
+            }
+            self.savedOriginal = nil
+            self.hasSavedOriginal = false
+            self.restoreWork = nil
+        }
+        restoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
     }
+}
+
+@MainActor
+func pasteAtCursor(_ text: String) {
+    PasteClipboardCoordinator.shared.paste(text)
 }
 
 // MARK: - global hotkey via CGEventTap
@@ -1517,11 +1573,24 @@ enum Hotkey: String, CaseIterable, Identifiable {
 
 final class HotkeyTap {
     var hotkey: Hotkey = .saved
+    var doubleTapEnabled: Bool = true
+    var isHandsFreeActive: Bool = false
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
     var onCombo: (() -> Void)?
+    var onDoubleTap: (() -> Void)?
+    var onHandsFreeStopTap: (() -> Void)?
+    var onExternalKeyDown: (() -> Void)?
     private var tap: CFMachPort?
     private var holding = false
+    private var didCombo = false
+    private var pressStartedInHandsFree = false
+    private var pressTime: CFTimeInterval = 0
+    private var lastShortTapReleaseTime: CFTimeInterval = 0
+
+    func resetDoubleTap() {
+        lastShortTapReleaseTime = 0
+    }
 
     func start() -> Bool {
         let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue)
@@ -1533,21 +1602,57 @@ final class HotkeyTap {
                 return Unmanaged.passUnretained(event)
             }
             if type == .keyDown {
+                // Ignore Abra's own synthetic Cmd+V / Backspace / Return events.
+                if event.getIntegerValueField(.eventSourceUserData) == abraSyntheticEventTag {
+                    return Unmanaged.passUnretained(event)
+                }
                 if me.holding {
                     me.holding = false
-                    DispatchQueue.main.async { me.onCombo?() }
+                    me.didCombo = true
+                    me.lastShortTapReleaseTime = 0
+                    if !me.pressStartedInHandsFree {
+                        DispatchQueue.main.async { me.onCombo?() }
+                    }
                 }
+                DispatchQueue.main.async { me.onExternalKeyDown?() }
                 return Unmanaged.passUnretained(event)
             }
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             if keyCode == me.hotkey.keyCode {
                 let pressed = event.flags.contains(me.hotkey.flag)
+                let now = CFAbsoluteTimeGetCurrent()
                 if pressed && !me.holding {
                     me.holding = true
-                    DispatchQueue.main.async { me.onPress?() }
+                    me.didCombo = false
+                    me.pressTime = now
+                    me.pressStartedInHandsFree = me.isHandsFreeActive
+                    if !me.pressStartedInHandsFree {
+                        DispatchQueue.main.async { me.onPress?() }
+                    }
                 } else if !pressed && me.holding {
                     me.holding = false
-                    DispatchQueue.main.async { me.onRelease?() }
+                    let held = now - me.pressTime
+                    let isShortTap = !me.didCombo && held < 0.28
+                    if me.pressStartedInHandsFree {
+                        me.pressStartedInHandsFree = false
+                        // Only a clean short tap stops hands-free; combos (e.g. Fn+arrow) pass through.
+                        // Always reset double-tap timer so double-tapping to stop never re-starts hands-free.
+                        if isShortTap {
+                            me.lastShortTapReleaseTime = 0
+                            DispatchQueue.main.async { me.onHandsFreeStopTap?() }
+                        }
+                    } else if isShortTap && me.doubleTapEnabled
+                        && me.lastShortTapReleaseTime > 0
+                        && (me.pressTime - me.lastShortTapReleaseTime) <= 0.35 {
+                        me.lastShortTapReleaseTime = 0
+                        DispatchQueue.main.async {
+                            me.onRelease?()
+                            me.onDoubleTap?()
+                        }
+                    } else {
+                        me.lastShortTapReleaseTime = isShortTap ? now : 0
+                        DispatchQueue.main.async { me.onRelease?() }
+                    }
                 }
             }
             return Unmanaged.passUnretained(event)

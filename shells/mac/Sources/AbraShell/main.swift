@@ -34,6 +34,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var streamTimer: DispatchSourceTimer?
     private var reflexTimer: DispatchSourceTimer?
     private var activeReflexToken: Int?
+    private var handsFreeActive = false
+    private var handsFreeToken: Int?
+    private var handsFreeSessionId: Int = 0
+    private var flushingHandsFreeId: Int?
+    private var handsFreeIdleTimer: DispatchWorkItem?
+    private var mouseClickMonitor: Any?
+    private let lastPasteBuffer = LastPasteBuffer()
     private var learningPollTimer: Timer?
     private var learningIdleTimer: Timer?
     private var learningPollInFlight = false
@@ -106,7 +113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             store.engineReady = true
             store.errorMessage = nil
             store.engineStateLabel = "Ready"
-            setIcon("mic", help: "abra: ready")
+            if !handsFreeActive {
+                setIcon("mic", help: "abra: ready")
+            }
             refreshAll()
             startLearningIdleTimer()
         }
@@ -121,7 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             stopLearningPolling()
             currentStreamId = nil
             work.async { [self] in activeStreamId = nil }
-            setIcon("hourglass", help: "abra: engine restarting…")
+            if !handsFreeActive {
+                setIcon("hourglass", help: "abra: engine restarting…")
+            }
         }
         engineClient.onGaveUp = { [self] in
             engineGeneration += 1
@@ -927,7 +938,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             fail("event tap refused — grant Input Monitoring, then relaunch")
             return
         }
+        hotkey.doubleTapEnabled = store.handsFreeEnabled
+        hotkey.isHandsFreeActive = handsFreeActive
+        hotkey.onExternalKeyDown = { [self] in
+            lastPasteBuffer.clear()
+        }
+        if mouseClickMonitor == nil {
+            mouseClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.lastPasteBuffer.clear()
+                }
+            }
+        }
+        hotkey.onHandsFreeStopTap = { [self] in
+            guard handsFreeActive else { return }
+            stopHandsFree(flush: true, reason: "Hands-free off")
+        }
         hotkey.onPress = { [self] in
+            guard !handsFreeActive else { return }
             let canFastDictate = store.reflexMode == .fast && activeTinyAsrLanguage() != nil
             guard store.engineReady || canFastDictate else { return }
             stopStreamTimer()
@@ -1018,7 +1046,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if let tok = reflexTok {
                         tinyAsr.cancelSession(sessionToken: tok)
                     }
-                    hud.hide()
+                    if isCurrent(id) && !handsFreeActive {
+                        hud.hide()
+                    }
                     if let sid {
                         work.async { [self] in
                             if activeStreamId == sid {
@@ -1027,7 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             }
                         }
                     }
-                    if isCurrent(id), !captureFailed {
+                    if isCurrent(id), !handsFreeActive, !captureFailed {
                         setIcon("mic", help: "abra: ready (clip too short)")
                     }
                     return
@@ -1043,6 +1073,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 finishCapture(streamId: sid, reflexToken: reflexTok, remaining: remaining, all: all,
                               started: started, ended: ended, id: id)
             }
+        }
+        hotkey.onDoubleTap = { [self] in
+            guard store.handsFreeEnabled, !handsFreeActive else { return }
+            startHandsFree()
         }
     }
 
@@ -1084,10 +1118,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.onReflexModeChanged = { [weak self] mode in
             guard let self else { return }
             if mode == .accurate {
+                if self.handsFreeActive {
+                    self.stopHandsFree(flush: false, reason: "Hands-free off")
+                }
                 self.tinyAsr.unload()
                 self.store.tinyAsrLoaded = false
             } else {
                 self.loadTinyAsrIfNeeded()
+            }
+        }
+        store.onHandsFreePrefChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.hotkey.doubleTapEnabled = enabled
+            if !enabled && self.handsFreeActive {
+                self.stopHandsFree(flush: false, reason: "Hands-free off")
+            }
+        }
+        store.onToggleHandsFree = { [weak self] in
+            guard let self else { return }
+            self.popover.performClose(nil)
+            if self.handsFreeActive {
+                self.stopHandsFree(flush: true, reason: "Hands-free off")
+            } else {
+                // Return focus to the previously active app when starting from the menu bar.
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
+                    NSApp.hide(nil)
+                }
+                self.startHandsFree()
             }
         }
         if store.tinyAsrInstalled && store.reflexMode != .accurate {
@@ -1132,6 +1189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func downloadTinyAsrModels(forceRedownload: Bool = false) {
         guard !store.tinyAsrDownloading else { return }
         if forceRedownload {
+            if handsFreeActive {
+                stopHandsFree(flush: false, reason: "Hands-free off")
+            }
             tinyAsr.unload()
             store.tinyAsrLoaded = false
         }
@@ -1188,7 +1248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let hotwords = hotwordList()
         let tok = tinyAsr.beginSession(language: language, hotwords: hotwords, beam: 4) { [weak self] snap in
             guard let self, self.recording, self.captureId == id, showLive else { return }
-            self.hud.updateLiveTranscript(committed: snap.committed, partial: snap.partial)
+            let editing = self.store.voiceEditingEnabled
+            let cleanCommitted = VoiceCommandParser.cleanStreamingPreview(snap.committed, voiceEditingEnabled: editing)
+            let cleanPartial = VoiceCommandParser.cleanStreamingPreview(snap.partial, voiceEditingEnabled: editing)
+            self.hud.updateLiveTranscript(committed: cleanCommitted, partial: cleanPartial)
         }
         activeReflexToken = tok
 
@@ -1207,6 +1270,329 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func stopReflexTimer() {
         reflexTimer?.cancel()
         reflexTimer = nil
+    }
+
+    // MARK: Hands-free continuous dictation + voice editing
+
+    private func startHandsFree() {
+        guard !handsFreeActive else { return }
+        guard let lang = activeTinyAsrLanguage() else {
+            let msg = store.tinyAsrInstalled
+                ? "Switch Voice mode to Dual or Fast in Settings → Models for hands-free"
+                : "Download TinyASR in Settings → Models for hands-free mode"
+            store.showToast(msg)
+            hud.showError("TinyASR needed for hands-free")
+            return
+        }
+
+        // Cancel any lingering short-tap capture from the double-tap gesture.
+        pendingStartTone?.cancel()
+        pendingStartTone = nil
+        stopStreamTimer()
+        stopReflexTimer()
+        if let tok = activeReflexToken {
+            activeReflexToken = nil
+            tinyAsr.cancelSession(sessionToken: tok)
+        }
+        if let sid = currentStreamId {
+            currentStreamId = nil
+            work.async { [self] in
+                if activeStreamId == sid {
+                    activeStreamId = nil
+                    _ = engineClient.streamAbort(streamId: sid)
+                }
+            }
+        }
+        recording = false
+        captureId += 1
+        let id = captureId
+        handsFreeSessionId = id
+        flushingHandsFreeId = nil
+        handsFreeActive = true
+        hotkey.isHandsFreeActive = true
+        hotkey.resetDoubleTap()
+        store.handsFreeActive = true
+        setIcon("waveform.circle.fill", help: "abra: hands-free listening (tap \(store.hotkey.shortLabel) to stop)")
+
+        if store.soundsEnabled {
+            playTone("record-start.wav")
+        }
+
+        audio.arm { [self] live in
+            guard id == captureId, handsFreeActive else { return }
+            guard live else {
+                stopHandsFree(flush: false, reason: "Mic failed to start")
+                return
+            }
+
+            let hotwords = hotwordList()
+            let tok = tinyAsr.beginSession(
+                language: lang,
+                hotwords: hotwords,
+                beam: 4,
+                onCommit: { [weak self] committedText, _ in
+                    guard let self else { return }
+                    guard self.captureId == id || self.flushingHandsFreeId == id else { return }
+                    if self.handsFreeActive {
+                        self.resetHandsFreeIdleTimer()
+                        self.hud.clearLiveTranscript()
+                    }
+                    self.handleUtterance(committedText, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
+                },
+                onUpdate: { [weak self] snap in
+                    guard let self, self.handsFreeActive, self.captureId == id else { return }
+                    if !snap.isEmpty {
+                        self.resetHandsFreeIdleTimer()
+                    }
+                    guard self.store.livePreviewEnabled else { return }
+                    let editing = self.store.voiceEditingEnabled
+                    let cleanC = VoiceCommandParser.cleanStreamingPreview(snap.committed, voiceEditingEnabled: editing)
+                    let cleanP = VoiceCommandParser.cleanStreamingPreview(snap.partial, voiceEditingEnabled: editing)
+                    self.hud.updateLiveTranscript(committed: cleanC, partial: cleanP)
+                }
+            )
+            handsFreeToken = tok
+            hud.showHandsFree { [audio = self.audio] in
+                audio.currentLevel()
+            }
+            resetHandsFreeIdleTimer()
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + 0.16, repeating: 0.16, leeway: .milliseconds(20))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let chunk = self.audio.drainReflexSamples(discardBuffer: true)
+                guard !chunk.isEmpty else { return }
+                self.tinyAsr.pushAudio(chunk, sessionToken: tok)
+            }
+            reflexTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopHandsFree(flush: Bool, reason: String) {
+        guard handsFreeActive else { return }
+        handsFreeActive = false
+        hotkey.isHandsFreeActive = false
+        hotkey.resetDoubleTap()
+        store.handsFreeActive = false
+        handsFreeIdleTimer?.cancel()
+        handsFreeIdleTimer = nil
+        stopReflexTimer()
+        let tok = handsFreeToken
+        handsFreeToken = nil
+
+        // Drain any remaining <160ms tail audio BEFORE cancelling capture so final words are never dropped.
+        let tailAudio = flush ? audio.drainReflexSamples(discardBuffer: true) : []
+        audio.cancelCapture()
+
+        let prevSessionId = handsFreeSessionId
+        captureId += 1
+        let stopId = captureId
+
+        if store.soundsEnabled {
+            playTone("record-stop.wav")
+        }
+        setIcon("mic", help: "abra: ready")
+
+        if flush, let tok {
+            flushingHandsFreeId = prevSessionId
+            tinyAsr.finishSession(sessionToken: tok, tailSamples: tailAudio) { [weak self] tail in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.flushingHandsFreeId == prevSessionId {
+                        self.flushingHandsFreeId = nil
+                    }
+                    if !tail.isEmpty {
+                        self.handleUtterance(tail, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
+                    }
+                    if self.captureId == stopId && !self.recording && !self.handsFreeActive {
+                        self.hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+                    }
+                }
+            }
+        } else {
+            flushingHandsFreeId = nil
+            if let tok {
+                tinyAsr.cancelSession(sessionToken: tok)
+            }
+            hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+        }
+    }
+
+    private func resetHandsFreeIdleTimer() {
+        handsFreeIdleTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.handsFreeActive else { return }
+            self.stopHandsFree(flush: false, reason: "Hands-free paused")
+        }
+        handsFreeIdleTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: item)
+    }
+
+    /// Execute a finalized utterance through VoiceCommandParser (voice editing,
+    /// hands-free commands, app-aware undo, or clean paste with Last-Utterance tracking).
+    private func handleUtterance(
+        _ rawText: String,
+        handsFree: Bool,
+        applyLocalDict: Bool,
+        clipId: Int?,
+        latencyTag: String
+    ) {
+        let action = VoiceCommandParser.parse(
+            rawText,
+            handsFree: handsFree,
+            voiceEditingEnabled: store.voiceEditingEnabled
+        )
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let abraFrontmost = (frontBundle == Bundle.main.bundleIdentifier)
+
+        switch action {
+        case .stopHandsFree:
+            stopHandsFree(flush: false, reason: "Hands-free off")
+
+        case .scratchCurrent:
+            if let clipId {
+                work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+            }
+            if store.soundsEnabled { playTone("voice-undo.wav") }
+            if !handsFree { setIcon("mic", help: "abra: scratched") }
+            hud.showAction(icon: "arrow.uturn.backward", label: "Scratched", returnToHandsFree: handsFree)
+
+        case .undoLastPaste:
+            if let clipId {
+                work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+            }
+            guard !abraFrontmost, let rec = lastPasteBuffer.peekUndoable(forApp: frontBundle) else {
+                if !handsFree { setIcon("mic", help: "abra: nothing to undo") }
+                hud.showAction(icon: "arrow.uturn.backward", label: "Nothing to undo", returnToHandsFree: handsFree)
+                return
+            }
+            switch undoPastedUtterance(rec) {
+            case .tooLongForTerminal:
+                if !handsFree { setIcon("mic", help: "abra: too long to undo") }
+                hud.showAction(icon: "exclamationmark.triangle", label: "Too long to undo", returnToHandsFree: handsFree)
+            case .ok:
+                _ = lastPasteBuffer.popUndoable(forApp: frontBundle)
+                if let undoneClipId = rec.clipId {
+                    work.async { [self] in _ = engineClient.pasteCancel(clipId: undoneClipId) }
+                }
+                if store.soundsEnabled { playTone("voice-undo.wav") }
+                if !handsFree { setIcon("mic", help: "abra: undid last paste") }
+                hud.showAction(icon: "arrow.uturn.backward", label: "Undid last paste", returnToHandsFree: handsFree)
+            }
+
+        case .undoAndPaste(let replacement):
+            if let clipId {
+                work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+            }
+            let cleaned = applyLocalDict ? applyLocalDictionaryRules(replacement, rules: store.dictRules) : replacement
+            guard !abraFrontmost else {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(cleaned, forType: .string)
+                if !handsFree { setIcon("mic", help: "abra: copied") }
+                hud.showAction(icon: "doc.on.doc", label: "Copied", returnToHandsFree: handsFree)
+                return
+            }
+            var pasteDelayMs = 0
+            if let rec = lastPasteBuffer.peekUndoable(forApp: frontBundle) {
+                switch undoPastedUtterance(rec) {
+                case .tooLongForTerminal:
+                    if !cleaned.isEmpty {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(cleaned, forType: .string)
+                    }
+                    if !handsFree { setIcon("mic", help: "abra: copied (too long to undo)") }
+                    hud.showAction(icon: "doc.on.doc", label: "Copied — too long to undo", returnToHandsFree: handsFree)
+                    return
+                case .ok(_, let estMs):
+                    _ = lastPasteBuffer.popUndoable(forApp: frontBundle)
+                    if let undoneClipId = rec.clipId {
+                        work.async { [self] in _ = engineClient.pasteCancel(clipId: undoneClipId) }
+                    }
+                    pasteDelayMs = estMs
+                }
+            }
+            let performPaste: @MainActor @Sendable () -> Void = { [self] in
+                guard !cleaned.isEmpty else { return }
+                let toPaste = (handsFree && lastPasteBuffer.needsLeadingSpace(forApp: frontBundle))
+                    ? (" " + cleaned)
+                    : cleaned
+                pasteAtCursor(toPaste)
+                lastPasteBuffer.record(text: toPaste, appBundleId: frontBundle, clipId: nil)
+                if store.soundsEnabled { playTone("voice-commit.wav") }
+                if !handsFree { setIcon("mic", help: "abra: replaced — \(cleaned)") }
+                hud.showAction(icon: "arrow.uturn.backward", label: "Replaced", returnToHandsFree: handsFree)
+            }
+            if pasteDelayMs > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(pasteDelayMs)) {
+                    performPaste()
+                }
+            } else {
+                performPaste()
+            }
+
+        case .keystroke(let key):
+            guard !abraFrontmost else { return }
+            sendVoiceKeyAction(key)
+            switch key {
+            case .enter:
+                lastPasteBuffer.clear()
+            case .newline:
+                lastPasteBuffer.recordNewline(count: 1, appBundleId: frontBundle)
+            case .paragraph:
+                lastPasteBuffer.recordNewline(count: 2, appBundleId: frontBundle)
+            }
+            if store.soundsEnabled { playTone("voice-commit.wav") }
+            hud.showAction(icon: "return", label: key.feedbackLabel, returnToHandsFree: handsFree)
+
+        case .paste(let parsedText):
+            let wasRewrittenByVoiceEdit = (parsedText != rawText.trimmingCharacters(in: .whitespacesAndNewlines))
+            let text = applyLocalDict ? applyLocalDictionaryRules(parsedText, rules: store.dictRules) : parsedText
+            guard !text.isEmpty else {
+                if !handsFree {
+                    setIcon("mic", help: "abra: ready (heard nothing)")
+                    hud.hide()
+                }
+                return
+            }
+            if abraFrontmost {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                if !handsFree {
+                    setIcon("mic", help: "abra: copied (\(latencyTag))")
+                    hud.showDone(summary: "Copied")
+                    store.showToast("Copied transcript — switch app to paste")
+                } else {
+                    hud.showAction(icon: "doc.on.doc", label: "Copied", returnToHandsFree: true)
+                }
+                return
+            }
+
+            let toPaste = (handsFree && lastPasteBuffer.needsLeadingSpace(forApp: frontBundle))
+                ? (" " + text)
+                : text
+            let trackedClipId = wasRewrittenByVoiceEdit ? nil : clipId
+            pasteAtCursor(toPaste)
+            lastPasteBuffer.record(text: toPaste, appBundleId: frontBundle, clipId: trackedClipId)
+            if handsFree {
+                if store.soundsEnabled { playTone("voice-commit.wav") }
+            } else {
+                setIcon("mic", help: "abra: ready (\(latencyTag)) — \(text)")
+                hud.showDone(summary: "Done")
+                if let clipId {
+                    if wasRewrittenByVoiceEdit {
+                        // Never arm EditWatcher on voice-edited text so LoRA training data stays aligned with audio.
+                        work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+                    } else {
+                        work.async { [self] in _ = engineClient.pasteConfirmed(clipId: clipId) }
+                    }
+                }
+            }
+        }
     }
 
     private func applyLocalDictionaryRules(_ text: String, rules: [DictRule]) -> String {
@@ -1289,23 +1675,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         }
                         return
                     }
-                    let finalText = applyLocalDictionaryRules(res.text, rules: dictSnapshot)
                     let ms = Int(res.ms.rounded())
-                    let abraFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                        == Bundle.main.bundleIdentifier
-                    if !isCurrent(id) || abraFrontmost {
+                    if !isCurrent(id) {
+                        let finalText = applyLocalDictionaryRules(res.text, rules: dictSnapshot)
                         let pb = NSPasteboard.general
                         pb.clearContents()
                         pb.setString(finalText, forType: .string)
-                        if isCurrent(id) {
-                            setIcon("mic", help: "abra: copied (Fast \(ms)ms)")
-                            hud.showDone(summary: "Copied")
-                            store.showToast("Copied transcript — switch app to paste")
-                        }
                     } else {
-                        setIcon("mic", help: "abra: ready (Fast \(ms)ms) — \(finalText)")
-                        hud.showDone(summary: "Done")
-                        pasteAtCursor(finalText)
+                        handleUtterance(
+                            res.text,
+                            handsFree: false,
+                            applyLocalDict: true,
+                            clipId: nil,
+                            latencyTag: "Fast \(ms)ms"
+                        )
                     }
                 }
             }
@@ -1421,27 +1804,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     let sttMs = resp["stt_ms"] as? Double ?? 0
                     let repMs = resp["repair_ms"] as? Double ?? 0
                     let totalMs = Int((sttMs + repMs).rounded())
-                    let abraFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                        == Bundle.main.bundleIdentifier
-                    if !isCurrent(id) || abraFrontmost {
-                        // Never divert a transcript into abra's own popover/windows or a superseded clip.
+                    if !isCurrent(id) {
                         let pb = NSPasteboard.general
                         pb.clearContents()
                         pb.setString(text, forType: .string)
-                        if isCurrent(id) {
-                            setIcon("mic", help: "abra: copied (\(totalMs)ms)")
-                            hud.showDone(summary: "Copied")
-                            store.showToast("Copied transcript — switch app to paste")
-                        }
                     } else {
-                        setIcon("mic", help: "abra: ready (\(totalMs)ms) — \(text)")
-                        hud.showDone(summary: "Done")
-                        pasteAtCursor(text)
-                        if let clipId = resp["clip_id"] as? Int {
-                            work.async { [self] in
-                                _ = engineClient.pasteConfirmed(clipId: clipId)
-                            }
-                        }
+                        handleUtterance(
+                            text,
+                            handsFree: false,
+                            applyLocalDict: false,
+                            clipId: resp["clip_id"] as? Int,
+                            latencyTag: "\(totalMs)ms"
+                        )
                     }
                     refreshQuick()
                 } else {
@@ -1460,6 +1834,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func fail(_ msg: String) {
         FileHandle.standardError.write(Data("abra shell: \(msg)\n".utf8))
         store.errorMessage = msg
+        if handsFreeActive {
+            store.showToast(msg)
+            return
+        }
         setIcon("mic.badge.xmark", help: "abra: \(msg)")
         hud.showError(msg)
     }

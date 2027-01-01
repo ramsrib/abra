@@ -157,6 +157,21 @@ class EditWatcher:
                 self._thread.start()
         return True
 
+    def unwatch(self, clip_id: int) -> bool:
+        """Cancel an active watch (e.g. when the user undoes a paste by voice)."""
+        removed = False
+        with self._lock:
+            for path in list(self._watches.keys()):
+                ws = self._watches[path]
+                kept = [w for w in ws if w.clip_id != clip_id]
+                if len(kept) != len(ws):
+                    removed = True
+                if kept:
+                    self._watches[path] = kept
+                else:
+                    self._watches.pop(path, None)
+        return removed
+
     def poll_once(self) -> int:
         """Check all active watches once (also directly callable in tests). Returns resolved count."""
         now = time.monotonic()

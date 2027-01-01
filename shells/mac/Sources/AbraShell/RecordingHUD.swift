@@ -37,6 +37,54 @@ struct RecordingHUDView: View {
                 .padding(.horizontal, 13)
                 .padding(.vertical, 6.5)
                 .background(pillBackground)
+            case .handsFree:
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(AbraTheme.chalk)
+                        .frame(width: 6, height: 6)
+
+                    HStack(spacing: 2.5) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            Capsule()
+                                .fill(AbraTheme.chalk)
+                                .frame(width: 2.5, height: max(4, store.hudLevels[idx] * 14))
+                                .animation(.easeOut(duration: 0.08), value: store.hudLevels[idx])
+                        }
+                    }
+                    .frame(height: 14)
+
+                    if store.hudLiveCommitted.isEmpty && store.hudLivePartial.isEmpty {
+                        HStack(spacing: 4) {
+                            Text("Hands-free")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(AbraTheme.chalk)
+                            Text("·")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AbraTheme.chalk.opacity(0.45))
+                            Text("\(store.hotkey.shortLabel) to stop")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AbraTheme.chalk.opacity(0.58))
+                        }
+                    } else {
+                        liveTranscriptLabel
+                            .frame(maxWidth: 420, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
+                .background(pillBackground)
+            case .action(let icon, let label):
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(AbraTheme.chalk)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(pillBackground)
             case .processing(let label):
                 HStack(spacing: 7) {
                     ProgressView()
@@ -146,6 +194,7 @@ final class RecordingHUDController {
         p.level = .floating
         p.ignoresMouseEvents = true
         p.hidesOnDeactivate = false
+        p.canHide = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.contentView = hosting
         self.panel = p
@@ -163,12 +212,58 @@ final class RecordingHUDController {
         startMeter(levelProvider: levelProvider)
     }
 
+    func showHandsFree(levelProvider: @escaping () -> Float) {
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        lockedScreen = resolveCurrentScreen()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
+        store.hudPhase = .handsFree
+        presentPanel()
+        startMeter(levelProvider: levelProvider)
+    }
+
     func updateLiveTranscript(committed: String, partial: String) {
-        guard store.hudEnabled, case .recording = store.hudPhase else { return }
+        guard store.hudEnabled else { return }
+        switch store.hudPhase {
+        case .recording, .handsFree: break
+        default: return
+        }
         guard store.hudLiveCommitted != committed || store.hudLivePartial != partial else { return }
         store.hudLiveCommitted = committed
         store.hudLivePartial = partial
         presentPanel()
+    }
+
+    func clearLiveTranscript() {
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
+        if case .handsFree = store.hudPhase {
+            presentPanel()
+        }
+    }
+
+    func showAction(icon: String, label: String, returnToHandsFree: Bool = false) {
+        if !returnToHandsFree { stopMeter() }
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        store.hudPhase = .action(icon: icon, label: label)
+        presentPanel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if returnToHandsFree && self.store.handsFreeActive {
+                self.store.hudPhase = .handsFree
+                self.presentPanel()
+            } else {
+                self.hide()
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
     }
 
     func showProcessing(repairActive: Bool) {

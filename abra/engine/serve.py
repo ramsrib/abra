@@ -451,6 +451,10 @@ def handle_request(
         clip_id = req.get("clip_id")
         armed = bool(engine.confirm_paste(int(clip_id))) if clip_id is not None else False
         return {"id": rid, "ok": True, "clip_id": clip_id, "armed": armed}
+    if cmd == "paste_cancel":
+        clip_id = req.get("clip_id")
+        cancelled = bool(engine.cancel_paste(int(clip_id))) if clip_id is not None else False
+        return {"id": rid, "ok": True, "clip_id": clip_id, "cancelled": cancelled}
     if cmd == "transcribe":
         audio, sr = sf.read(req["wav"], dtype="float32")
         if audio.ndim > 1:

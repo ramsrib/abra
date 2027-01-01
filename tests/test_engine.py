@@ -2939,17 +2939,20 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             )
             r_end = handle_request(
                 eng,
-                {
-                    "id": 4,
-                    "cmd": "stream_end",
-                    "stream_id": "dual1",
-                    "secondary_transcript": "streamed alt 2",
-                },
+                {"id": 4, "cmd": "stream_end", "stream_id": "dual1", "secondary_transcript": "streamed alt 2"},
                 streams=streams,
             )
             self.assertTrue(r_end["ok"])
             self.assertEqual(seen_secondary[-1], "streamed alt 2")
             self.assertEqual(r_end["text"], "streamed alt 2")
+
+            # paste_cancel clears pending & armed watches cleanly
+            r_cancel = handle_request(
+                eng,
+                {"id": 5, "cmd": "paste_cancel", "clip_id": r_end["clip_id"]},
+            )
+            self.assertTrue(r_cancel["ok"])
+            assert_all_snake_case_keys(self, r_cancel)
             store.close()
 
 

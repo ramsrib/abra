@@ -302,6 +302,26 @@ struct GeneralSettingsPane: View {
                 }
 
                 AbraSettingsRow(
+                    icon: "waveform.circle",
+                    title: "Hands-free dictation",
+                    subtitle: "Double-tap \(store.hotkey.shortLabel) to dictate continuously. Tap again or say \"stop listening\" to stop."
+                ) {
+                    Toggle("Hands-free dictation", isOn: $store.handsFreeEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+
+                AbraSettingsRow(
+                    icon: "arrow.uturn.backward",
+                    title: "Voice editing",
+                    subtitle: "Say \"scratch that\" or \"undo that\" to erase the current thought or undo your last paste."
+                ) {
+                    Toggle("Voice editing", isOn: $store.voiceEditingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+
+                AbraSettingsRow(
                     icon: "waveform.badge.mic",
                     title: "Show recording indicator",
                     subtitle: "Floating capsule near the bottom edge while listening or transcribing."

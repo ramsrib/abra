@@ -369,6 +369,12 @@ class Engine:
             start_offset=pre_paste_offset,
         )
 
+    def cancel_paste(self, clip_id: int) -> bool:
+        """Cancel a pending or armed edit watch (e.g. after voice undo / scratch)."""
+        had_pending = self._pending_pastes.pop(clip_id, None) is not None
+        unwatched = self.edit_watcher.unwatch(clip_id) if self.edit_watcher is not None else False
+        return had_pending or unwatched
+
     def mark_user_activity(self) -> None:
         self._last_user_activity = time.time()
 
