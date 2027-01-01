@@ -43,7 +43,7 @@ enum ReflexMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .dual:
-            return "Live words stream on CPU while you speak; when AI cleanup is on, your speech engine cross-checks both on release."
+            return "Live words stream on CPU while you speak; when transcript refinement is on, both transcripts are cross-checked on release."
         case .fast:
             return "Instant native CPU transcription (~50 ms, ~200 MB extra RAM). Pastes directly and falls back to your Python engine if empty or unsupported."
         case .accurate:

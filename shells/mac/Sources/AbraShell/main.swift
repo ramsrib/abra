@@ -12,6 +12,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
+    private var popoverHost: NSHostingController<AnyView>!
     private var tooltip: StatusTooltip!
     private let store = AbraStore()
     nonisolated private let engineClient = EngineClient()
@@ -93,10 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pop.behavior = .transient
         pop.animates = true
         pop.delegate = self
-        pop.contentViewController = NSHostingController(
-            rootView: MenuBarPopoverView(store: store).tint(AbraTheme.ink)
+        let host = NSHostingController(
+            rootView: AnyView(MenuBarPopoverView(store: store).tint(AbraTheme.ink))
         )
+        host.sizingOptions = .preferredContentSize
+        pop.contentViewController = host
+        self.popoverHost = host
         self.popover = pop
+        syncPopoverContentSize()
 
         wireStoreCallbacks()
         setIcon("hourglass", help: "abra: setting up…")
@@ -172,6 +177,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Popover & UI wiring
 
+    private func syncPopoverContentSize() {
+        let fit = popoverHost.sizeThatFits(in: NSSize(width: 280, height: CGFloat.greatestFiniteMagnitude))
+        if fit.width > 0 && fit.height > 0 {
+            popover.contentSize = fit
+        }
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let btn = statusItem.button else { return }
         if popover.isShown {
@@ -179,7 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else {
             pendingActivateMainWindow = false
             refreshQuick()
-            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            syncPopoverContentSize()
+            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .maxY)
             if !recording {
                 NSApp.activate(ignoringOtherApps: true)
             }

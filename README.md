@@ -70,14 +70,14 @@ Need less memory? Switch to Parakeet TDT v3 (about 1.2 GB of RAM) or turn on **M
 
 With the optional ~34 MB native CPU engine (`tinyasr`, downloaded from `TelegramMessenger/TinyASR` on Hugging Face with SHA-256 verification from Settings → Models), abra shows words live inside the floating pill as you speak and gives you three modes:
 
-- **Dual (Live + Accurate):** streams live captions on CPU while you speak (~200 MB additional RAM for the native CPU layer). When AI cleanup is enabled, abra also runs a final native CPU pass on release (waiting up to 250 ms) and sends it alongside your configured Python engine's transcript whenever the two disagree after dictionary rules.
-- **Fast (Instant CPU):** uses the native CPU engine (~50 ms latency) and pastes directly from the Swift app, so dictation works right away even while the Python engine is still loading. Successful Fast and hands-free transcriptions bypass Python History, Review, and AI cleanup. If Fast decodes empty (when the configured Python engine is ready) or you dictate in a language outside TinyASR's `en`/`ru`/`uk` model, abra falls back to your configured Python engine (Cohere, Parakeet, or custom HTTP), which logs to History and applies your configured AI cleanup or remote server.
+- **Dual (Live + Accurate):** streams live captions on CPU while you speak (~200 MB additional RAM for the native CPU layer). When transcript refinement is enabled, abra also runs a final native CPU pass on release (waiting up to 250 ms) and sends it alongside your configured Python engine's transcript whenever the two disagree after dictionary rules.
+- **Fast (Instant CPU):** uses the native CPU engine (~50 ms latency) and pastes directly from the Swift app, so dictation works right away even while the Python engine is still loading. Successful Fast and hands-free transcriptions bypass Python History, Review, and transcript refinement. If Fast decodes empty (when the configured Python engine is ready) or you dictate in a language outside TinyASR's `en`/`ru`/`uk` model, abra falls back to your configured Python engine (Cohere, Parakeet, or custom HTTP), which logs to History and applies your configured transcript refinement or remote server.
 - **Accurate (MLX only):** runs your configured Python speech engine (Cohere, Parakeet, or custom HTTP) without the native CPU layer.
 
 ### Hands-free dictation
 
 - **Double-tap Fn** (or click **Start Hands-Free** in the menu bar) to dictate continuously without holding a key.
-- Sentences stream live in the pill and paste automatically as you pause (bypassing Python History, Review, and AI cleanup), with an automatic 5-minute idle pause.
+- Sentences stream live in the pill and paste automatically as you pause (bypassing Python History, Review, and transcript refinement), with an automatic 5-minute idle pause.
 - Single-tap **Fn**, click **Stop Hands-Free**, or say **"stop listening"** to stop.
 
 ### Always-on wake word (opt-in; available on `main`, upcoming release)
@@ -139,9 +139,9 @@ During an active hands-free session, these session and formatting controls stay 
   </picture>
 </p>
 
-### Optional AI cleanup
+### Optional transcript refinement
 
-Off by default. Turn it on in **Settings** (`⌘,`) to polish transcripts with Groq, Gemini, Anthropic, or any local OpenAI-compatible server (such as Ollama), with an optional backup provider.
+Off by default. Turn it on in **Settings → Models** (`⌘,`) to fix misheard words, stutters, and punctuation before pasting using Groq, Gemini, Anthropic, or any local OpenAI-compatible server (such as Ollama), with an optional backup provider.
 
 ### A native macOS app
 
@@ -160,12 +160,12 @@ Off by default. Turn it on in **Settings** (`⌘,`) to polish transcripts with G
 **Cloud features are strictly opt-in.** Nothing is sent to a cloud AI service or remote server unless you turn one of these on:
 
 - **Custom remote speech server:** posts recorded WAV audio to the HTTP server you configure.
-- **AI cleanup with a cloud provider:** sends transcript text along with your vocabulary, learned corrections, and any enabled session context to that provider.
+- **Transcript refinement with a cloud provider:** sends transcript text along with your vocabulary, learned corrections, and any enabled session context to that provider.
 - **Background review** (or clicking **Run now** in Personalization): uploads recent recordings, transcripts, vocabulary, and project metadata to your configured Gemini model to check for word mismatches.
 - **Optional LLM memory audit** (`abra-memory-audit`, including `--dry-run`, or `[learning] auto_memory_audit = true`): sends non-manual learned correction pairs from `~/.abra/memory.db` to your configured Gemini model to inspect for drift.
 - **Command hook:** posts your command transcript, frontmost app/window metadata, last paste, and (if opted in) selected text to the target you configure. In **Wake** trigger mode, unaddressed follow-up speech spoken while the engaged wake window is open is also routed to the hook (the rolling 10-second timeout can extend while a command runs and restarts when it finishes). For local command-line executables and `localhost` webhooks, abra delivers the event locally, but that program or local service may itself access the network or forward data elsewhere (Minimal mode blocks remote webhooks, not local programs).
 
-**Want local-only dictation?** Leave AI cleanup, Background review, LLM memory audit, Command hook, and custom remote speech server off, or turn on **Minimal mode** (disables remote transcription, remote command webhooks, and all cloud AI features; model downloads, update checks, and local command-line hooks are not sandboxed by Minimal mode). Note that **Always-on wake word** keeps the microphone active locally while enabled (including after returning to standby), shown clearly in the menu bar.
+**Want local-only dictation?** Leave transcript refinement, Background review, LLM memory audit, Command hook, and custom remote speech server off, or turn on **Minimal mode** (disables remote transcription, remote command webhooks, and all cloud AI features; model downloads, update checks, and local command-line hooks are not sandboxed by Minimal mode). Note that **Always-on wake word** keeps the microphone active locally while enabled (including after returning to standby), shown clearly in the menu bar.
 
 ## Build from source
 

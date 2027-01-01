@@ -245,8 +245,8 @@ struct MenuBarPopoverView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 5) {
-                        AbraStatusDot(style: hasCleanup ? .solid : .ring, size: 5.5)
-                        Text(cleanupSummary)
+                        AbraStatusDot(style: hasRefinement ? .solid : .ring, size: 5.5)
+                        Text(refinementSummary)
                             .font(.system(size: 11.5, weight: .regular))
                             .foregroundStyle(AbraTheme.ink2)
                             .lineLimit(1)
@@ -270,21 +270,24 @@ struct MenuBarPopoverView: View {
         .help("Open Models settings")
     }
 
-    private var hasCleanup: Bool {
+    private var hasRefinement: Bool {
         let prov = store.status.repairProvider.lowercased()
         return store.engineReady && !prov.isEmpty && prov != "none"
     }
 
-    private var cleanupSummary: String {
+    private var refinementSummary: String {
         guard store.engineReady else { return "Starting…" }
         let prov = store.status.repairProvider.lowercased()
-        if prov.isEmpty || prov == "none" { return "On-device only" }
+        if prov.isEmpty || prov == "none" { return "Refinement off" }
         switch prov {
-        case "groq": return "AI cleanup · Groq"
-        case "gemini": return "AI cleanup · Gemini"
-        case "anthropic": return "AI cleanup · Anthropic"
-        case "openai_compat": return "AI cleanup · Custom"
-        default: return "AI cleanup · \(prov.capitalized)"
+        case "groq": return "Refined by Groq"
+        case "gemini": return "Refined by Gemini"
+        case "anthropic": return "Refined by Anthropic"
+        case "openai_compat":
+            return (store.status.repairIsLocal && store.status.repairFallbackProvider.isEmpty)
+                ? "Refined locally"
+                : "Refined by Custom"
+        default: return "Refined by \(prov.capitalized)"
         }
     }
 

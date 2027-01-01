@@ -395,7 +395,7 @@ struct GeneralSettingsPane: View {
                 AbraSettingsRow(
                     icon: "bolt.slash",
                     title: "Minimal mode",
-                    subtitle: "On-device transcription only. Turns off AI cleanup, learning, and terminal context.",
+                    subtitle: "On-device transcription only. Turns off transcript refinement, learning, and terminal context.",
                     showDivider: false
                 ) {
                     Toggle("Minimal mode", isOn: $draft.minimal)
@@ -681,14 +681,14 @@ struct SpeechSettingsPane: View {
                 }
             }
 
-            AbraSection(label: "AI cleanup", footer: cleanupPrivacySummary) {
+            AbraSection(label: "Transcript refinement", footer: refinementPrivacySummary) {
                 AbraSettingsRow(
                     icon: "sparkles",
-                    title: "Clean up transcripts",
-                    subtitle: "Fixes proper nouns, technical terms, and punctuation after transcription.",
+                    title: "Refine transcripts",
+                    subtitle: "Fixes misheard words, stutters, and punctuation before pasting.",
                     showDivider: draft.repairEnabled
                 ) {
-                    Toggle("Clean up transcripts", isOn: $draft.repairEnabled)
+                    Toggle("Refine transcripts", isOn: $draft.repairEnabled)
                         .labelsHidden()
                         .toggleStyle(AbraToggleStyle())
                         .onChange(of: draft.repairEnabled) { _, enabled in
@@ -822,7 +822,7 @@ struct SpeechSettingsPane: View {
         return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 
-    private var cleanupPrivacySummary: String {
+    private var refinementPrivacySummary: String {
         let hasRuntime = !store.status.sttBackend.isEmpty
         if hasRuntime {
             let runtimeRepair = store.status.repairProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -850,9 +850,9 @@ struct SpeechSettingsPane: View {
                 return "Off while Minimal mode is active."
             }
             if runtimeAutoTeacher {
-                return "AI cleanup is off. Background review is active separately in Personalization."
+                return "Transcript refinement is off. Background review is active separately in Personalization."
             }
-            return "AI cleanup is off. No transcript text is sent for cloud cleanup."
+            return "Transcript refinement is off. No transcript text is sent for cloud refinement."
         }
 
         if draft.minimal {
@@ -860,9 +860,9 @@ struct SpeechSettingsPane: View {
         }
         if !draft.repairEnabled {
             if draft.autoTeacherEnabled {
-                return "AI cleanup is off. Background review is enabled separately in Personalization."
+                return "Transcript refinement is off. Background review is enabled separately in Personalization."
             }
-            return "AI cleanup is off. No transcript text is sent for cloud cleanup."
+            return "Transcript refinement is off. No transcript text is sent for cloud refinement."
         }
         let primaryName = displayProviderName(draft.repairProvider)
         let isLocalCustom = draft.repairProvider == "openai_compat"
@@ -1061,7 +1061,7 @@ struct LearningSettingsPane: View {
                 AbraSettingsRow(
                     icon: "text.alignleft",
                     title: "Include visible terminal text",
-                    subtitle: "Sends recent terminal lines to AI cleanup for technical accuracy. Never saved to disk.",
+                    subtitle: "Sends recent terminal lines to your refinement provider for technical accuracy. Never saved to disk.",
                     showDivider: false
                 ) {
                     Toggle("Include visible terminal text", isOn: $draft.includeScreenLines)
@@ -1393,6 +1393,7 @@ private struct SettingsScrollShell<Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.never)
+            .modifier(SoftTopScrollEdgeModifier())
         }
         .background(AbraTheme.canvas)
         .disabled(draft.phase == .saving)
@@ -1404,6 +1405,16 @@ private struct SettingsScrollShell<Content: View>: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: showBar)
+    }
+}
+
+private struct SoftTopScrollEdgeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            content
+        }
     }
 }
 

@@ -1122,7 +1122,7 @@ struct MemoryPane: View {
                 confirmForgetIds.removeAll()
             }
         } message: {
-            Text("These phrases will no longer be suggested during AI cleanup.")
+            Text("These phrases will no longer be applied during transcript refinement.")
         }
     }
 

@@ -37,7 +37,7 @@ struct DetailRootView: View {
         case .general:
             return "Push-to-talk hotkey, recording feedback, and system behavior"
         case .speech:
-            return "Local speech recognition and optional AI transcript cleanup"
+            return "Local speech recognition and optional transcript refinement"
         case .learning:
             return "Background review, on-device voice adaptation, and memory"
         }
@@ -118,9 +118,36 @@ struct DetailRootView: View {
         }
         .overlay(alignment: .top) {
             if usesTitlebarStrip {
-                detailHeaderBar
-                    .frame(height: topInset)
-                    .ignoresSafeArea(.container, edges: .top)
+                ZStack(alignment: .top) {
+                    if store.selectedPane.isSettings {
+                        // Modern macOS progressive frosted scroll-edge veil: keeps the
+                        // edge-to-edge translucent depth as cards scroll underneath while
+                        // preventing scrolled text from colliding with the pane title/subtitle.
+                        let feather: CGFloat = 16
+                        ZStack {
+                            Rectangle().fill(.ultraThinMaterial)
+                            Rectangle().fill(AbraTheme.canvas.opacity(0.82))
+                        }
+                        .frame(height: topInset + feather)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black, location: topInset / (topInset + feather)),
+                                    .init(color: .black.opacity(0.45), location: (topInset + feather * 0.45) / (topInset + feather)),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .allowsHitTesting(false)
+                    }
+
+                    detailHeaderBar
+                        .frame(height: topInset)
+                }
+                .ignoresSafeArea(.container, edges: .top)
             }
         }
         .tint(AbraTheme.ink)
