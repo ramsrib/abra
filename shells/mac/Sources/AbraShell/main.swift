@@ -39,6 +39,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var handsFreeSessionId: Int = 0
     private var flushingHandsFreeId: Int?
     private var handsFreeIdleTimer: DispatchWorkItem?
+    private var audioReady = false
+    private var wakeState: WakeListeningState = .off
+    private var wakeToken: Int?
+    private var wakeSessionId: Int = 0
+    private var flushingWakeId: Int?
+    private var processingCaptureId: Int?
+    private var wakeStartRetryCount = 0
+    private var wakeFollowUpTimer: DispatchWorkItem?
+    private var wakeResumeWork: DispatchWorkItem?
+    private var wakeReloadDebounce: DispatchWorkItem?
+    private var wakePreviewShowing = false
+    private var wakePausedBySystemSleep = false
+    private let wakeFollowUpSeconds: TimeInterval = 10.0
+    private var sleepObserver: Any?
+    private var wakeObserver: Any?
     private var mouseClickMonitor: Any?
     private let lastPasteBuffer = LastPasteBuffer()
     private var learningPollTimer: Timer?
@@ -113,8 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             store.engineReady = true
             store.errorMessage = nil
             store.engineStateLabel = "Ready"
-            if !handsFreeActive {
-                setIcon("mic", help: "abra: ready")
+            if !handsFreeActive && wakeState == .off && !recording {
+                restoreRestingIcon()
             }
             refreshAll()
             startLearningIdleTimer()
@@ -130,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             stopLearningPolling()
             currentStreamId = nil
             work.async { [self] in activeStreamId = nil }
-            if !handsFreeActive {
+            if !handsFreeActive && wakeState == .off {
                 setIcon("hourglass", help: "abra: engine restarting…")
             }
         }
@@ -908,7 +923,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 fail("mic unavailable: \(error.localizedDescription)")
                 return
             }
+            audioReady = true
             startHotkey()
+            registerSleepWakeObservers()
+            scheduleResumeWakeStandbyIfNeeded(delay: 0.1)
         }
     }
 
@@ -939,7 +957,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         hotkey.doubleTapEnabled = store.handsFreeEnabled
-        hotkey.isHandsFreeActive = handsFreeActive
+        syncHotkeyContinuousFlag()
         hotkey.onExternalKeyDown = { [self] in
             lastPasteBuffer.clear()
         }
@@ -951,13 +969,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         hotkey.onHandsFreeStopTap = { [self] in
-            guard handsFreeActive else { return }
-            stopHandsFree(flush: true, reason: "Hands-free off")
+            if handsFreeActive {
+                stopHandsFree(flush: true, reason: "Hands-free off")
+            } else if wakeState == .engaged {
+                returnToWakeStandby(flush: true, announce: true)
+            }
         }
         hotkey.onPress = { [self] in
-            guard !handsFreeActive else { return }
+            guard !handsFreeActive, wakeState != .engaged else { return }
             let canFastDictate = store.reflexMode == .fast && activeTinyAsrLanguage() != nil
             guard store.engineReady || canFastDictate else { return }
+            suspendWakeForForegroundCapture()
             stopStreamTimer()
             stopReflexTimer()
             captureId += 1
@@ -975,6 +997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     captureFailed = true
                     recording = false
                     fail("mic failed to start — see ~/Library/Logs/abra-shell.log")
+                    scheduleResumeWakeStandbyIfNeeded(delay: 1.0)
                     return
                 }
                 guard recording else { return }
@@ -1000,7 +1023,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         hotkey.onCombo = { [self] in
+            guard recording || captureFailed else { return }
             recording = false
+            captureFailed = false
             pendingStartTone?.cancel()
             pendingStartTone = nil
             stopStreamTimer()
@@ -1021,7 +1046,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                 }
             }
-            setIcon("mic", help: "abra: ready")
+            restoreRestingIcon()
+            scheduleResumeWakeStandbyIfNeeded()
         }
         hotkey.onRelease = { [self] in
             let armed = recording || captureFailed
@@ -1057,8 +1083,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             }
                         }
                     }
-                    if isCurrent(id), !handsFreeActive, !captureFailed {
-                        setIcon("mic", help: "abra: ready (clip too short)")
+                    if isCurrent(id), !handsFreeActive {
+                        if !captureFailed {
+                            restoreRestingIcon(statusNote: "abra: ready (clip too short)")
+                        }
+                        scheduleResumeWakeStandbyIfNeeded()
                     }
                     return
                 }
@@ -1067,7 +1096,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if let tok = reflexTok {
                         tinyAsr.cancelSession(sessionToken: tok)
                     }
-                    hud.hide()
+                    if isCurrent(id) {
+                        hud.hide()
+                        scheduleResumeWakeStandbyIfNeeded()
+                    }
                     return
                 }
                 finishCapture(streamId: sid, reflexToken: reflexTok, remaining: remaining, all: all,
@@ -1076,6 +1108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         hotkey.onDoubleTap = { [self] in
             guard store.handsFreeEnabled, !handsFreeActive else { return }
+            suspendWakeForForegroundCapture()
             startHandsFree()
         }
     }
@@ -1121,6 +1154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if self.handsFreeActive {
                     self.stopHandsFree(flush: false, reason: "Hands-free off")
                 }
+                if self.wakeState != .off {
+                    self.stopWakeStandby(reason: "Wake standby off")
+                }
                 self.tinyAsr.unload()
                 self.store.tinyAsrLoaded = false
             } else {
@@ -1144,7 +1180,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
                     NSApp.hide(nil)
                 }
+                self.suspendWakeForForegroundCapture()
                 self.startHandsFree()
+            }
+        }
+        store.onWakeWordPrefChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.wakeStartRetryCount = 0
+            if enabled {
+                self.scheduleResumeWakeStandbyIfNeeded(delay: 0.05, announce: true)
+            } else {
+                self.stopWakeStandby(reason: "Wake standby off")
+            }
+        }
+        store.onWakeWordChanged = { [weak self] _ in
+            guard let self, self.wakeState != .off else { return }
+            self.wakeReloadDebounce?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.wakeState != .off, self.store.wakeWordEnabled else { return }
+                self.suspendWakeForForegroundCapture()
+                self.startWakeStandby(announce: false)
+            }
+            self.wakeReloadDebounce = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        }
+        store.onToggleWakeStandby = { [weak self] in
+            guard let self else { return }
+            self.popover.performClose(nil)
+            switch self.wakeState {
+            case .off:
+                if !self.store.wakeWordEnabled {
+                    self.store.wakeWordEnabled = true
+                } else {
+                    self.startWakeStandby(announce: true)
+                }
+            case .standby:
+                self.store.wakeWordEnabled = false
+            case .engaged:
+                self.returnToWakeStandby(flush: false, announce: true)
             }
         }
         tinyAsr.modelManager.hardenExistingPermissions()
@@ -1176,8 +1249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     slog("tinyasr: loaded in \(Int(ms.rounded()))ms")
                     if !self.store.engineReady && self.store.reflexMode == .fast {
                         self.store.engineStateLabel = "Ready (Fast)"
-                        self.setIcon("mic", help: "abra: ready (Fast CPU)")
+                        self.restoreRestingIcon(statusNote: "abra: ready (Fast CPU)")
                     }
+                    self.scheduleResumeWakeStandbyIfNeeded(delay: 0.1)
                 case .failure(let err):
                     self.store.tinyAsrLoaded = false
                     self.store.tinyAsrError = err.localizedDescription
@@ -1192,6 +1266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if forceRedownload {
             if handsFreeActive {
                 stopHandsFree(flush: false, reason: "Hands-free off")
+            }
+            if wakeState != .off {
+                stopWakeStandby(reason: nil)
             }
             tinyAsr.unload()
             store.tinyAsrLoaded = false
@@ -1278,6 +1355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func startHandsFree() {
         guard !handsFreeActive else { return }
         guard let lang = activeTinyAsrLanguage() else {
+            audio.cancelCapture()
             let msg = store.tinyAsrInstalled
                 ? "Switch Voice mode to Dual or Fast in Settings → Models for hands-free"
                 : "Download TinyASR in Settings → Models for hands-free mode"
@@ -1374,7 +1452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func stopHandsFree(flush: Bool, reason: String) {
         guard handsFreeActive else { return }
         handsFreeActive = false
-        hotkey.isHandsFreeActive = false
+        syncHotkeyContinuousFlag()
         hotkey.resetDoubleTap()
         store.handsFreeActive = false
         handsFreeIdleTimer?.cancel()
@@ -1394,7 +1472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if store.soundsEnabled {
             playTone("record-stop.wav")
         }
-        setIcon("mic", help: "abra: ready")
+        restoreRestingIcon()
 
         if flush, let tok {
             flushingHandsFreeId = prevSessionId
@@ -1409,6 +1487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     if self.captureId == stopId && !self.recording && !self.handsFreeActive {
                         self.hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+                        self.scheduleResumeWakeStandbyIfNeeded()
                     }
                 }
             }
@@ -1418,6 +1497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 tinyAsr.cancelSession(sessionToken: tok)
             }
             hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+            scheduleResumeWakeStandbyIfNeeded()
         }
     }
 
@@ -1429,6 +1509,444 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         handsFreeIdleTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: item)
+    }
+
+    // MARK: Always-on wake standby & engaged follow-up window (Layer 3)
+
+    private func syncHotkeyContinuousFlag() {
+        hotkey.isHandsFreeActive = (handsFreeActive || wakeState == .engaged)
+    }
+
+    private func restoreRestingIcon(statusNote: String? = nil) {
+        if handsFreeActive {
+            setIcon("waveform.circle.fill", help: "abra: hands-free listening (tap \(store.hotkey.shortLabel) to stop)")
+        } else if wakeState == .engaged {
+            setIcon("waveform.circle.fill", help: "abra: awake — listening (say \"go to sleep\" or tap \(store.hotkey.shortLabel))")
+        } else if wakeState == .standby {
+            setIcon("ear", help: "abra: wake standby — say \"Hey \(store.effectiveWakeWord)\"")
+        } else {
+            setIcon("mic", help: statusNote ?? "abra: ready")
+        }
+    }
+
+    private func wakeHotwordList() -> [String] {
+        let w = store.effectiveWakeWord
+        var out = [w, "Hey \(w)"]
+        var seen = Set(out.map { $0.lowercased() })
+        for term in hotwordList() {
+            if seen.insert(term.lowercased()).inserted {
+                out.append(term)
+            }
+        }
+        return out
+    }
+
+    private func registerSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        if sleepObserver == nil {
+            sleepObserver = nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.wakePausedBySystemSleep = true
+                    self.wakeResumeWork?.cancel()
+                    self.wakeResumeWork = nil
+                    if self.handsFreeActive {
+                        self.stopHandsFree(flush: false, reason: "Hands-free paused")
+                    }
+                    if self.recording || self.captureFailed {
+                        self.hotkey.onCombo?()
+                    }
+                    if self.wakeState != .off {
+                        self.suspendWakeForForegroundCapture()
+                    }
+                    self.audio.cancelCapture()
+                    self.restoreRestingIcon()
+                }
+            }
+        }
+        if wakeObserver == nil {
+            wakeObserver = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.wakePausedBySystemSleep = false
+                    self.wakeStartRetryCount = 0
+                    self.scheduleResumeWakeStandbyIfNeeded(delay: 1.0)
+                }
+            }
+        }
+    }
+
+    private func suspendWakeForForegroundCapture() {
+        wakeResumeWork?.cancel()
+        wakeResumeWork = nil
+        wakeFollowUpTimer?.cancel()
+        wakeFollowUpTimer = nil
+        wakeReloadDebounce?.cancel()
+        wakeReloadDebounce = nil
+        flushingWakeId = nil
+        guard wakeState != .off else { return }
+        wakeState = .off
+        store.wakeState = .off
+        wakePreviewShowing = false
+        syncHotkeyContinuousFlag()
+        stopReflexTimer()
+        if let tok = wakeToken {
+            wakeToken = nil
+            tinyAsr.cancelSession(sessionToken: tok)
+        }
+        if case .wakeEngaged = store.hudPhase {
+            hud.hide()
+        }
+    }
+
+    private func scheduleResumeWakeStandbyIfNeeded(delay: TimeInterval = 0.25, announce: Bool = false) {
+        wakeResumeWork?.cancel()
+        wakeResumeWork = nil
+        guard store.wakeWordEnabled,
+              audioReady,
+              !handsFreeActive,
+              !recording,
+              processingCaptureId == nil,
+              wakeState == .off,
+              !wakePausedBySystemSleep,
+              activeTinyAsrLanguage() != nil else {
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.wakeResumeWork = nil
+            guard self.store.wakeWordEnabled,
+                  self.audioReady,
+                  !self.handsFreeActive,
+                  !self.recording,
+                  self.processingCaptureId == nil,
+                  self.wakeState == .off,
+                  !self.wakePausedBySystemSleep else {
+                return
+            }
+            self.startWakeStandby(announce: announce)
+        }
+        wakeResumeWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func startWakeStandby(announce: Bool) {
+        guard audioReady, !handsFreeActive, !recording, processingCaptureId == nil, wakeState == .off else { return }
+        guard let lang = activeTinyAsrLanguage() else {
+            audio.cancelCapture()
+            let msg = store.tinyAsrInstalled
+                ? "Switch Voice mode to Dual or Fast in Settings → Models for wake standby"
+                : "Download TinyASR in Settings → Models for always-on wake word"
+            store.showToast(msg)
+            return
+        }
+
+        wakeResumeWork?.cancel()
+        wakeResumeWork = nil
+        wakeFollowUpTimer?.cancel()
+        wakeFollowUpTimer = nil
+        flushingWakeId = nil
+        stopReflexTimer()
+        if let tok = wakeToken {
+            wakeToken = nil
+            tinyAsr.cancelSession(sessionToken: tok)
+        }
+
+        captureId += 1
+        let id = captureId
+        captureFailed = false
+        wakeSessionId = id
+        wakeState = .standby
+        store.wakeState = .standby
+        wakePreviewShowing = false
+        syncHotkeyContinuousFlag()
+        restoreRestingIcon()
+
+        if announce {
+            hud.showAction(icon: "ear", label: "Wake standby · \"Hey \(store.effectiveWakeWord)\"", returnToHandsFree: false)
+        }
+
+        audio.arm { [self] live in
+            guard id == captureId, wakeState != .off else { return }
+            guard live else {
+                if store.wakeWordEnabled && !wakePausedBySystemSleep && wakeStartRetryCount < 3 {
+                    wakeStartRetryCount += 1
+                    let backoff = 1.5 * Double(wakeStartRetryCount)
+                    slog("wake: mic start failed (attempt \(wakeStartRetryCount)/3), retrying in \(backoff)s")
+                    stopWakeStandby(reason: nil)
+                    scheduleResumeWakeStandbyIfNeeded(delay: backoff, announce: false)
+                } else {
+                    wakeStartRetryCount = 0
+                    stopWakeStandby(reason: "Mic failed to start")
+                }
+                return
+            }
+            wakeStartRetryCount = 0
+
+            let hotwords = wakeHotwordList()
+            let tok = tinyAsr.beginSession(
+                language: lang,
+                hotwords: hotwords,
+                beam: 4,
+                onCommit: { [weak self] committedText, _ in
+                    guard let self else { return }
+                    if self.flushingWakeId == id {
+                        self.handleEngagedUtterance(committedText, fromFlush: true)
+                        return
+                    }
+                    guard self.captureId == id, self.wakeState != .off else { return }
+                    self.handleWakeCommit(committedText, sessionId: id)
+                },
+                onUpdate: { [weak self] snap in
+                    guard let self, self.captureId == id, self.wakeState != .off else { return }
+                    self.handleWakeUpdate(snap, sessionId: id)
+                }
+            )
+            wakeToken = tok
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + 0.16, repeating: 0.16, leeway: .milliseconds(20))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let chunk = self.audio.drainReflexSamples(discardBuffer: true)
+                guard !chunk.isEmpty else { return }
+                self.tinyAsr.pushAudio(chunk, sessionToken: tok)
+            }
+            reflexTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopWakeStandby(reason: String?) {
+        wakeResumeWork?.cancel()
+        wakeResumeWork = nil
+        wakeFollowUpTimer?.cancel()
+        wakeFollowUpTimer = nil
+        wakeReloadDebounce?.cancel()
+        wakeReloadDebounce = nil
+        flushingWakeId = nil
+        guard wakeState != .off else {
+            restoreRestingIcon()
+            if let reason, !handsFreeActive {
+                hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+            } else if let reason {
+                hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: true)
+            } else if case .wakeEngaged = store.hudPhase {
+                hud.hide()
+            }
+            return
+        }
+        wakeState = .off
+        store.wakeState = .off
+        wakePreviewShowing = false
+        syncHotkeyContinuousFlag()
+        stopReflexTimer()
+        if let tok = wakeToken {
+            wakeToken = nil
+            tinyAsr.cancelSession(sessionToken: tok)
+        }
+        audio.cancelCapture()
+        captureId += 1
+        restoreRestingIcon()
+        if let reason {
+            hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
+        } else if case .wakeEngaged = store.hudPhase {
+            hud.hide()
+        }
+    }
+
+    private func enterWakeEngaged(announce: Bool) {
+        guard wakeState != .off else { return }
+        let wasStandby = (wakeState == .standby)
+        wakeState = .engaged
+        store.wakeState = .engaged
+        wakePreviewShowing = false
+        syncHotkeyContinuousFlag()
+        hotkey.resetDoubleTap()
+        restoreRestingIcon()
+        if announce && store.soundsEnabled {
+            playTone("voice-wake.wav")
+        }
+        if announce || wasStandby {
+            hud.showWakeEngaged { [audio = self.audio] in
+                audio.currentLevel()
+            }
+        }
+        resetWakeFollowUpTimer()
+    }
+
+    private func returnToWakeStandby(flush: Bool, announce: Bool) {
+        guard wakeState == .engaged else { return }
+        wakeFollowUpTimer?.cancel()
+        wakeFollowUpTimer = nil
+
+        if flush, let tok = wakeToken {
+            let prevId = wakeSessionId
+            flushingWakeId = prevId
+            wakeState = .off
+            store.wakeState = .off
+            wakePreviewShowing = false
+            syncHotkeyContinuousFlag()
+            stopReflexTimer()
+            wakeToken = nil
+            let tailAudio = audio.drainReflexSamples(discardBuffer: true)
+            audio.cancelCapture()
+            let stopId = captureId + 1
+            captureId = stopId
+            restoreRestingIcon()
+
+            tinyAsr.finishSession(sessionToken: tok, tailSamples: tailAudio) { [weak self] tail in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.flushingWakeId == prevId {
+                        self.flushingWakeId = nil
+                    }
+                    if !tail.isEmpty {
+                        self.handleEngagedUtterance(tail, fromFlush: true)
+                    }
+                    if self.captureId == stopId && !self.recording && !self.handsFreeActive {
+                        if self.store.wakeWordEnabled {
+                            if announce {
+                                self.hud.showAction(icon: "ear", label: "Standby", returnToHandsFree: false)
+                            } else {
+                                self.hud.hide()
+                            }
+                            self.scheduleResumeWakeStandbyIfNeeded(delay: 0.15)
+                        } else if case .wakeEngaged = self.store.hudPhase {
+                            self.hud.hide()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Seamless instant return to standby on the already-running TinyASR session.
+        wakeState = .standby
+        store.wakeState = .standby
+        wakePreviewShowing = false
+        syncHotkeyContinuousFlag()
+        hotkey.resetDoubleTap()
+        restoreRestingIcon()
+        if announce {
+            if store.soundsEnabled { playTone("record-stop.wav") }
+            hud.showAction(icon: "ear", label: "Standby", returnToHandsFree: false)
+        } else {
+            hud.hide()
+        }
+    }
+
+    private func tryEnterHandsFreeByVoice() {
+        guard store.handsFreeEnabled else {
+            hud.showAction(icon: "waveform.circle", label: "Hands-free is off in Settings", returnToHandsFree: wakeState == .engaged)
+            return
+        }
+        suspendWakeForForegroundCapture()
+        startHandsFree()
+    }
+
+    private func handleEngagedUtterance(_ text: String, fromFlush: Bool) {
+        let wakeWord = store.effectiveWakeWord
+        if let control = WakeWordParser.parseEngagedControl(text, wakeWord: wakeWord) {
+            switch control {
+            case .sleepToStandby:
+                if !fromFlush {
+                    returnToWakeStandby(flush: false, announce: true)
+                }
+            case .disableWake:
+                store.wakeWordEnabled = false
+            case .enterHandsFree:
+                tryEnterHandsFreeByVoice()
+            case .wakeOnly:
+                if !fromFlush && store.soundsEnabled { playTone("voice-wake.wav") }
+            case .addressed(let payload):
+                handleUtterance(payload, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+            case .ignored:
+                break
+            }
+        } else {
+            handleUtterance(text, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+        }
+    }
+
+    private func resetWakeFollowUpTimer() {
+        wakeFollowUpTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.wakeState == .engaged else { return }
+            self.returnToWakeStandby(flush: false, announce: false)
+        }
+        wakeFollowUpTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + wakeFollowUpSeconds, execute: item)
+    }
+
+    private func handleWakeUpdate(_ snap: TinyASRStreamSnapshot, sessionId: Int) {
+        guard captureId == sessionId, wakeState != .off else { return }
+        switch wakeState {
+        case .engaged:
+            if !snap.isEmpty {
+                resetWakeFollowUpTimer()
+            }
+            guard store.livePreviewEnabled else { return }
+            let editing = store.voiceEditingEnabled
+            let cleanC = VoiceCommandParser.cleanStreamingPreview(snap.committed, voiceEditingEnabled: editing)
+            let cleanP = VoiceCommandParser.cleanStreamingPreview(snap.partial, voiceEditingEnabled: editing)
+            hud.updateLiveTranscript(committed: cleanC, partial: cleanP)
+
+        case .standby:
+            guard store.livePreviewEnabled else { return }
+            let combined = [snap.committed, snap.partial]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if let preview = WakeWordParser.extractStandbyLivePreview(combined, wakeWord: store.effectiveWakeWord) {
+                let clean = VoiceCommandParser.cleanStreamingPreview(preview, voiceEditingEnabled: store.voiceEditingEnabled)
+                wakePreviewShowing = true
+                hud.showWakePreview(partial: clean) { [audio = self.audio] in
+                    audio.currentLevel()
+                }
+            } else if wakePreviewShowing {
+                wakePreviewShowing = false
+                hud.hide()
+            }
+
+        case .off:
+            break
+        }
+    }
+
+    private func handleWakeCommit(_ committedText: String, sessionId: Int) {
+        guard captureId == sessionId, wakeState != .off else { return }
+        let wakeWord = store.effectiveWakeWord
+
+        switch wakeState {
+        case .standby:
+            if wakePreviewShowing {
+                wakePreviewShowing = false
+                hud.hide()
+            }
+            switch WakeWordParser.parseStandby(committedText, wakeWord: wakeWord) {
+            case .ignored:
+                return
+            case .wakeOnly:
+                enterWakeEngaged(announce: true)
+            case .addressed(let payload):
+                enterWakeEngaged(announce: false)
+                handleUtterance(payload, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+            case .enterHandsFree:
+                tryEnterHandsFreeByVoice()
+            case .sleepToStandby:
+                return
+            case .disableWake:
+                store.wakeWordEnabled = false
+            }
+
+        case .engaged:
+            resetWakeFollowUpTimer()
+            hud.clearLiveTranscript()
+            handleEngagedUtterance(committedText, fromFlush: false)
+
+        case .off:
+            break
+        }
     }
 
     /// Execute a finalized utterance through VoiceCommandParser (voice editing,
@@ -1450,7 +1968,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         switch action {
         case .stopHandsFree:
-            stopHandsFree(flush: false, reason: "Hands-free off")
+            if handsFreeActive {
+                stopHandsFree(flush: false, reason: "Hands-free off")
+            } else if wakeState == .engaged {
+                returnToWakeStandby(flush: false, announce: true)
+            }
 
         case .scratchCurrent:
             if let clipId {
@@ -1633,6 +2155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func finishCapture(streamId: String?, reflexToken: Int?, remaining: [Float], all: [Float],
                                started: TimeInterval, ended: TimeInterval, id: Int) {
+        processingCaptureId = id
         let mode = store.reflexMode
         let tinyLang = activeTinyAsrLanguage()
         let useFastOnly = tinyLang != nil && (mode == .fast || !store.engineReady)
@@ -1670,12 +2193,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             )
                             return
                         }
+                        if processingCaptureId == id { processingCaptureId = nil }
                         if isCurrent(id) {
-                            setIcon("mic", help: "abra: ready (heard nothing)")
+                            restoreRestingIcon(statusNote: "abra: ready (heard nothing)")
                             hud.hide()
                         }
+                        scheduleResumeWakeStandbyIfNeeded()
                         return
                     }
+                    if processingCaptureId == id { processingCaptureId = nil }
                     let ms = Int(res.ms.rounded())
                     if !isCurrent(id) {
                         let finalText = applyLocalDictionaryRules(res.text, rules: dictSnapshot)
@@ -1691,6 +2217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             latencyTag: "Fast \(ms)ms"
                         )
                     }
+                    scheduleResumeWakeStandbyIfNeeded()
                 }
             }
             return
@@ -1792,14 +2319,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
             DispatchQueue.main.async { [self] in
+                if processingCaptureId == id { processingCaptureId = nil }
                 if let resp, resp["ok"] as? Bool == true {
                     store.errorMessage = nil
                     let text = resp["text"] as? String ?? ""
                     guard !text.isEmpty else {
                         if isCurrent(id) {
-                            setIcon("mic", help: "abra: ready (heard nothing)")
+                            restoreRestingIcon(statusNote: "abra: ready (heard nothing)")
                             hud.hide()
                         }
+                        scheduleResumeWakeStandbyIfNeeded()
                         return
                     }
                     let sttMs = resp["stt_ms"] as? Double ?? 0
@@ -1818,9 +2347,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             latencyTag: "\(totalMs)ms"
                         )
                     }
+                    scheduleResumeWakeStandbyIfNeeded()
                     refreshQuick()
                 } else {
-                    fail(resp?["error"] as? String ?? "no response from engine")
+                    if isCurrent(id) {
+                        fail(resp?["error"] as? String ?? "no response from engine")
+                    }
+                    scheduleResumeWakeStandbyIfNeeded()
                 }
             }
         }
@@ -1835,7 +2368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func fail(_ msg: String) {
         FileHandle.standardError.write(Data("abra shell: \(msg)\n".utf8))
         store.errorMessage = msg
-        if handsFreeActive {
+        if handsFreeActive || wakeState != .off {
             store.showToast(msg)
             return
         }
@@ -1844,6 +2377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func quit() {
+        stopWakeStandby(reason: nil)
         cancelManualRefresh()
         stopLearningPolling()
         engineClient.stop()
@@ -1856,6 +2390,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopWakeStandby(reason: nil)
+        if let obs = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        if let obs = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         cancelManualRefresh()
         stopLearningPolling()
         engineClient.stop()

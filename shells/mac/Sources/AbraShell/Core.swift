@@ -500,7 +500,7 @@ struct EngineConfigInfo: Equatable {
         self.sttBackend = d["stt_backend"] as? String ?? "auto"
         self.sttModel = d["stt_model"] as? String ?? "mlx-community/cohere-transcribe-2.0-8bit"
         self.sttLanguage = d["stt_language"] as? String ?? "en"
-        if !self.sttLanguage.isEmpty {
+        if !self.sttLanguage.isEmpty && ProcessInfo.processInfo.environment["ABRA_SNAPSHOT_DIR"] == nil {
             UserDefaults.standard.set(self.sttLanguage, forKey: "last_stt_language")
         }
         self.sttAdapter = d["stt_adapter"] as? String ?? ""
@@ -592,6 +592,7 @@ enum HudPhase: Equatable {
     case hidden
     case recording
     case handsFree
+    case wakeEngaged
     case processing(label: String)
     case done(summary: String)
     case action(icon: String, label: String)
@@ -796,6 +797,14 @@ final class AbraStore: ObservableObject {
     @Published var tinyAsrDownloadLabel: String = ""
     @Published var tinyAsrError: String?
     @Published var handsFreeActive: Bool = false
+    @Published var wakeState: WakeListeningState = .off
+
+    var effectiveWakeWord: String {
+        WakeWordParser.sanitizeWakeWord(wakeWord)
+    }
+
+    /// Set to `false` in headless snapshot tests so UI fixtures never mutate real UserDefaults.
+    var persistShellPrefs: Bool = true
 
     // Shell preferences (UserDefaults)
     @Published var reflexMode: ReflexMode = {
@@ -803,31 +812,53 @@ final class AbraStore: ObservableObject {
         return ReflexMode(rawValue: raw) ?? .dual
     }() {
         didSet {
-            UserDefaults.standard.set(reflexMode.rawValue, forKey: "reflex_mode")
+            if persistShellPrefs { UserDefaults.standard.set(reflexMode.rawValue, forKey: "reflex_mode") }
             onReflexModeChanged?(reflexMode)
         }
     }
     @Published var livePreviewEnabled: Bool = {
         UserDefaults.standard.object(forKey: "live_preview_enabled") as? Bool ?? true
     }() {
-        didSet { UserDefaults.standard.set(livePreviewEnabled, forKey: "live_preview_enabled") }
+        didSet { if persistShellPrefs { UserDefaults.standard.set(livePreviewEnabled, forKey: "live_preview_enabled") } }
     }
     @Published var handsFreeEnabled: Bool = {
         UserDefaults.standard.object(forKey: "hands_free_enabled") as? Bool ?? true
     }() {
         didSet {
-            UserDefaults.standard.set(handsFreeEnabled, forKey: "hands_free_enabled")
+            if persistShellPrefs { UserDefaults.standard.set(handsFreeEnabled, forKey: "hands_free_enabled") }
             onHandsFreePrefChanged?(handsFreeEnabled)
         }
     }
     @Published var voiceEditingEnabled: Bool = {
         UserDefaults.standard.object(forKey: "voice_editing_enabled") as? Bool ?? true
     }() {
-        didSet { UserDefaults.standard.set(voiceEditingEnabled, forKey: "voice_editing_enabled") }
+        didSet { if persistShellPrefs { UserDefaults.standard.set(voiceEditingEnabled, forKey: "voice_editing_enabled") } }
+    }
+    @Published var wakeWordEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "wake_word_enabled") as? Bool ?? false
+    }() {
+        didSet {
+            if persistShellPrefs {
+                UserDefaults.standard.set(wakeWordEnabled, forKey: "wake_word_enabled")
+            }
+            onWakeWordPrefChanged?(wakeWordEnabled)
+        }
+    }
+    @Published var wakeWord: String = {
+        let saved = UserDefaults.standard.string(forKey: "wake_word") ?? WakeWordParser.defaultWakeWord
+        return WakeWordParser.sanitizeWakeWord(saved)
+    }() {
+        didSet {
+            let sanitized = WakeWordParser.sanitizeWakeWord(wakeWord)
+            if persistShellPrefs {
+                UserDefaults.standard.set(sanitized, forKey: "wake_word")
+            }
+            onWakeWordChanged?(sanitized)
+        }
     }
     @Published var hotkey: Hotkey = .saved {
         didSet {
-            UserDefaults.standard.set(hotkey.rawValue, forKey: "hotkey")
+            if persistShellPrefs { UserDefaults.standard.set(hotkey.rawValue, forKey: "hotkey") }
             onHotkeyChanged?(hotkey)
         }
     }
@@ -835,20 +866,20 @@ final class AbraStore: ObservableObject {
         UserDefaults.standard.object(forKey: "hud_enabled") as? Bool ?? true
     }() {
         didSet {
-            UserDefaults.standard.set(hudEnabled, forKey: "hud_enabled")
+            if persistShellPrefs { UserDefaults.standard.set(hudEnabled, forKey: "hud_enabled") }
             if !hudEnabled { onHudDisabled?() }
         }
     }
     @Published var soundsEnabled: Bool = {
         UserDefaults.standard.object(forKey: "sounds_enabled") as? Bool ?? true
     }() {
-        didSet { UserDefaults.standard.set(soundsEnabled, forKey: "sounds_enabled") }
+        didSet { if persistShellPrefs { UserDefaults.standard.set(soundsEnabled, forKey: "sounds_enabled") } }
     }
     @Published var streamingEnabled: Bool = {
         if ProcessInfo.processInfo.environment["ABRA_STREAMING"] == "0" { return false }
         return UserDefaults.standard.object(forKey: "streaming_enabled") as? Bool ?? true
     }() {
-        didSet { UserDefaults.standard.set(streamingEnabled, forKey: "streaming_enabled") }
+        didSet { if persistShellPrefs { UserDefaults.standard.set(streamingEnabled, forKey: "streaming_enabled") } }
     }
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
 
@@ -885,6 +916,9 @@ final class AbraStore: ObservableObject {
     var onReflexModeChanged: ((ReflexMode) -> Void)?
     var onHandsFreePrefChanged: ((Bool) -> Void)?
     var onToggleHandsFree: (() -> Void)?
+    var onWakeWordPrefChanged: ((Bool) -> Void)?
+    var onWakeWordChanged: ((String) -> Void)?
+    var onToggleWakeStandby: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private var toastClearTask: DispatchWorkItem?

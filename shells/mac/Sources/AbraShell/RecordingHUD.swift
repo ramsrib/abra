@@ -73,6 +73,45 @@ struct RecordingHUDView: View {
                 .padding(.horizontal, 13)
                 .padding(.vertical, 6.5)
                 .background(pillBackground)
+            case .wakeEngaged:
+                HStack(spacing: 8) {
+                    Text(store.effectiveWakeWord)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(AbraTheme.obsidian)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(AbraTheme.chalk, in: Capsule(style: .circular))
+
+                    HStack(spacing: 2.5) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            Capsule()
+                                .fill(AbraTheme.chalk)
+                                .frame(width: 2.5, height: max(4, store.hudLevels[idx] * 14))
+                                .animation(.easeOut(duration: 0.08), value: store.hudLevels[idx])
+                        }
+                    }
+                    .frame(height: 14)
+
+                    if store.hudLiveCommitted.isEmpty && store.hudLivePartial.isEmpty {
+                        HStack(spacing: 4) {
+                            Text("Listening")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(AbraTheme.chalk)
+                            Text("·")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AbraTheme.chalk.opacity(0.45))
+                            Text("\(store.hotkey.shortLabel) to sleep")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AbraTheme.chalk.opacity(0.58))
+                        }
+                    } else {
+                        liveTranscriptLabel
+                            .frame(maxWidth: 420, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(pillBackground)
             case .action(let icon, let label):
                 HStack(spacing: 6) {
                     Image(systemName: icon)
@@ -224,10 +263,45 @@ final class RecordingHUDController {
         startMeter(levelProvider: levelProvider)
     }
 
+    func showWakeEngaged(levelProvider: @escaping () -> Float) {
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        lockedScreen = resolveCurrentScreen()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
+        store.hudPhase = .wakeEngaged
+        presentPanel()
+        startMeter(levelProvider: levelProvider)
+    }
+
+    func showWakePreview(partial: String, levelProvider: @escaping () -> Float) {
+        guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        let alreadyShowing: Bool
+        if case .wakeEngaged = store.hudPhase {
+            alreadyShowing = true
+        } else {
+            alreadyShowing = false
+        }
+        if alreadyShowing && store.hudLiveCommitted == "" && store.hudLivePartial == partial {
+            return
+        }
+        if !alreadyShowing {
+            lockedScreen = resolveCurrentScreen()
+            store.hudPhase = .wakeEngaged
+            startMeter(levelProvider: levelProvider)
+        }
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = partial
+        presentPanel()
+    }
+
     func updateLiveTranscript(committed: String, partial: String) {
         guard store.hudEnabled else { return }
         switch store.hudPhase {
-        case .recording, .handsFree: break
+        case .recording, .handsFree, .wakeEngaged: break
         default: return
         }
         guard store.hudLiveCommitted != committed || store.hudLivePartial != partial else { return }
@@ -239,13 +313,17 @@ final class RecordingHUDController {
     func clearLiveTranscript() {
         store.hudLiveCommitted = ""
         store.hudLivePartial = ""
-        if case .handsFree = store.hudPhase {
+        switch store.hudPhase {
+        case .handsFree, .wakeEngaged:
             presentPanel()
+        default:
+            break
         }
     }
 
     func showAction(icon: String, label: String, returnToHandsFree: Bool = false) {
-        if !returnToHandsFree { stopMeter() }
+        let shouldReturnContinuous = returnToHandsFree && (store.handsFreeActive || store.wakeState == .engaged)
+        if !shouldReturnContinuous { stopMeter() }
         store.hudLiveCommitted = ""
         store.hudLivePartial = ""
         guard store.hudEnabled else { return }
@@ -257,6 +335,9 @@ final class RecordingHUDController {
             guard let self else { return }
             if returnToHandsFree && self.store.handsFreeActive {
                 self.store.hudPhase = .handsFree
+                self.presentPanel()
+            } else if returnToHandsFree && self.store.wakeState == .engaged {
+                self.store.hudPhase = .wakeEngaged
                 self.presentPanel()
             } else {
                 self.hide()

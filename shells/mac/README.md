@@ -17,7 +17,9 @@ talks to the Python engine over the stdio JSON protocol defined in
 - Combo passthrough: any other key pressed while holding cancels the
   recording silently — Fn+arrows and ⌘-shortcuts behave normally
 - Mic-in-use indicator only lights while recording (audio engine pauses
-  between clips); start tone is delayed 120ms so cancelled combos are silent
+  between clips in push-to-talk mode; stays live while hands-free or optional
+  always-on wake word standby is active); start tone is delayed 120ms so
+  cancelled combos are silent
 - Sequential permission prompts (mic first, then accessibility/input
   monitoring) — simultaneous dialogs clobber each other
 - Engine supervision: auto-restart with backoff, bounded at 5 failures;

@@ -75,6 +75,15 @@ struct MenuBarPopoverView: View {
                     .padding(.bottom, 10)
             }
 
+            // Always show wake listening state independently so a live mic is never hidden behind another banner.
+            if store.wakeState == .engaged {
+                statusBanner(icon: "waveform.circle.fill", text: "Awake · Listening (say \"go to sleep\" or tap \(store.hotkey.shortLabel))")
+                    .padding(.bottom, 10)
+            } else if store.wakeState == .standby {
+                statusBanner(icon: "ear", text: "Wake standby · Say \"Hey \(store.effectiveWakeWord)\"")
+                    .padding(.bottom, 10)
+            }
+
             modelSummaryCard
                 .padding(.bottom, 10)
 
@@ -89,6 +98,27 @@ struct MenuBarPopoverView: View {
                         store.onToggleHandsFree?()
                     } trailing: {
                         AbraKeycap(label: store.handsFreeActive ? store.hotkey.shortLabel : "2× \(store.hotkey.shortLabel)")
+                    }
+                }
+
+                if store.tinyAsrLoaded || store.wakeState != .off {
+                    PopoverActionRow(
+                        icon: store.wakeState == .off ? "ear" : (store.wakeState == .engaged ? "moon.zzz" : "ear.fill"),
+                        title: store.wakeState == .off
+                            ? "Start Wake Standby"
+                            : (store.wakeState == .engaged ? "Return to Standby" : "Stop Wake Standby")
+                    ) {
+                        store.onToggleWakeStandby?()
+                    } trailing: {
+                        if store.wakeState == .off {
+                            AbraKeycap(label: "Hey \(store.effectiveWakeWord)")
+                        } else if store.wakeState == .standby {
+                            Text("On-device")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(AbraTheme.ink3)
+                        } else {
+                            AbraKeycap(label: store.hotkey.shortLabel)
+                        }
                     }
                 }
 

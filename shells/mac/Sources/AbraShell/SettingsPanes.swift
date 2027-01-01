@@ -322,6 +322,38 @@ struct GeneralSettingsPane: View {
                 }
 
                 AbraSettingsRow(
+                    icon: "ear",
+                    title: "Always-on wake word",
+                    subtitle: (store.tinyAsrInstalled && store.reflexMode != .accurate)
+                        ? "Passively listens on CPU for \"Hey \(store.effectiveWakeWord)\" (audio stays on-device). Opens a 10s follow-up window."
+                        : "Requires TinyASR in Dual or Fast mode (Settings → Models)."
+                ) {
+                    Toggle("Always-on wake word", isOn: $store.wakeWordEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                        .disabled(!store.tinyAsrInstalled || store.reflexMode == .accurate)
+                }
+
+                if store.wakeWordEnabled && store.tinyAsrInstalled && store.reflexMode != .accurate {
+                    AbraSettingsRow(
+                        icon: "text.bubble",
+                        title: "Wake phrase",
+                        subtitle: "Say \"Hey \(store.effectiveWakeWord)\", \"\(store.effectiveWakeWord), <text>\", or \"\(store.effectiveWakeWord) send it\"."
+                    ) {
+                        TextField("", text: $store.wakeWord, prompt: Text("Abra").foregroundStyle(AbraTheme.ink3))
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AbraTheme.ink)
+                            .padding(.horizontal, 10)
+                            .frame(width: 140, height: 28)
+                            .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AbraTheme.hairlineStrong, lineWidth: 1))
+                            .accessibilityLabel("Wake phrase")
+                    }
+                }
+
+                AbraSettingsRow(
                     icon: "waveform.badge.mic",
                     title: "Show recording indicator",
                     subtitle: "Floating capsule near the bottom edge while listening or transcribing."

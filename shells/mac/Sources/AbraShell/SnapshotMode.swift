@@ -102,7 +102,53 @@ enum SnapshotMode {
             autoHeight: true,
             appearance: .darkAqua
         )
+
+        // 1d) Always-on Wake engaged HUD + Wake standby popover snapshots
+        store.hudPhase = .wakeEngaged
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 290, height: 74),
+            to: outDir.appendingPathComponent("hud-wake-light.png"),
+            autoHeight: true,
+            appearance: .aqua
+        )
+        store.hudLiveCommitted = "Fix the failing unit tests"
+        store.hudLivePartial = "and run them"
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 480, height: 74),
+            to: outDir.appendingPathComponent("hud-wake-dark.png"),
+            autoHeight: true,
+            appearance: .darkAqua
+        )
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         store.hudPhase = .hidden
+
+        store.wakeState = .standby
+        store.wakeWordEnabled = true
+        renderSwiftUI(
+            MenuBarPopoverView(store: store).tint(AbraTheme.ink),
+            size: NSSize(width: 280, height: 280),
+            to: outDir.appendingPathComponent("popover-wake-light.png"),
+            autoHeight: true,
+            appearance: .aqua
+        )
+        renderSwiftUI(
+            MenuBarPopoverView(store: store).tint(AbraTheme.ink),
+            size: NSSize(width: 280, height: 280),
+            to: outDir.appendingPathComponent("popover-wake-dark.png"),
+            autoHeight: true,
+            appearance: .darkAqua
+        )
+        store.wakeState = .off
+        store.wakeWordEnabled = false
 
         // 2) Unified Main Window across ALL panes (Light & Dark)
         let panesToCapture: [(Pane, String, NSAppearance.Name)] = [
@@ -216,11 +262,50 @@ enum SnapshotMode {
         precondition(VoiceCommandParser.parse("New line.", handsFree: true, voiceEditingEnabled: true) == .keystroke(.newline))
         precondition(VoiceCommandParser.cleanStreamingPreview("Check auth, scratch that, check tests", voiceEditingEnabled: true) == "Check tests")
         precondition(VoiceCommandParser.cleanStreamingPreview("Check auth, scratch that", voiceEditingEnabled: true) == "")
-        print("voice command self-checks passed ✔")
+        // Layer 3 wake-word self-checks
+        precondition(WakeWordParser.parseStandby("Hey Abra") == .wakeOnly)
+        precondition(WakeWordParser.parseStandby("Hey Abra...") == .wakeOnly)
+        precondition(WakeWordParser.parseStandby("Hey Abra... fix the tests.") == .addressed("Fix the tests."))
+        precondition(WakeWordParser.parseStandby("Hey Abra… fix the tests.") == .addressed("Fix the tests."))
+        precondition(WakeWordParser.parseStandby("Abra.") == .wakeOnly)
+        precondition(WakeWordParser.parseStandby("Hey a bra.") == .wakeOnly)
+        precondition(WakeWordParser.parseStandby("Hey Abra, fix the tests.") == .addressed("Fix the tests."))
+        precondition(WakeWordParser.parseStandby("Abra,fix the tests.") == .addressed("Fix the tests."))
+        precondition(WakeWordParser.parseStandby("Abra send it") == .addressed("Send it"))
+        precondition(WakeWordParser.parseStandby("Abra scratch that") == .addressed("Scratch that"))
+        precondition(WakeWordParser.parseStandby("Hey Abra, start hands-free") == .enterHandsFree)
+        precondition(WakeWordParser.parseStandby("Abra, turn off wake mode") == .disableWake)
+        // False-positive protection in standby
+        precondition(WakeWordParser.parseStandby("Abra is a great macOS app.") == .ignored)
+        precondition(WakeWordParser.parseStandby("I use abra every day.") == .ignored)
+        precondition(WakeWordParser.parseStandby("Abracadabra!") == .ignored)
+        precondition(WakeWordParser.parseStandby("A bra.") == .ignored)
+        precondition(WakeWordParser.parseStandby("A bra, a shirt and some socks.") == .ignored)
+        precondition(WakeWordParser.parseStandby("Abra-cadabra!") == .ignored)
+        precondition(WakeWordParser.parseStandby("Okay, a bra is fine") == .ignored)
+        precondition(WakeWordParser.parseStandby("Abra... is a great app") == .ignored)
+        precondition(WakeWordParser.parseStandby("Abra… is a great app") == .ignored)
+        // Natural custom wake phrases
+        precondition(WakeWordParser.sanitizeWakeWord("Hey Jarvis") == "Jarvis")
+        precondition(WakeWordParser.sanitizeWakeWord("🔥✨") == "Abra")
+        precondition(WakeWordParser.parseStandby("Hey Jarvis, run build", wakeWord: "Hey Jarvis") == .addressed("Run build"))
+        precondition(WakeWordParser.parseStandby("Hey C-3PO, check status", wakeWord: "C-3PO") == .addressed("Check status"))
+        precondition(WakeWordParser.parseStandby("Hey Mr. Robot, run tests", wakeWord: "Mr. Robot") == .addressed("Run tests"))
+        precondition(WakeWordParser.parseStandby("Hey O\u{2019}Brien, send it", wakeWord: "O'Brien") == .addressed("Send it"))
+        // Engaged controls & live preview
+        precondition(WakeWordParser.parseEngagedControl("Go to sleep.") == .sleepToStandby)
+        precondition(WakeWordParser.parseEngagedControl("Stop listening.") == .sleepToStandby)
+        precondition(WakeWordParser.parseEngagedControl("Hey Abra, check logs") == .addressed("Check logs"))
+        precondition(WakeWordParser.parseEngagedControl("Fix the tests") == nil)
+        precondition(WakeWordParser.extractStandbyLivePreview("Hey Abra") == "")
+        precondition(WakeWordParser.extractStandbyLivePreview("Hey Abra fix the") == "Fix the")
+        precondition(WakeWordParser.extractStandbyLivePreview("Abra is fast") == nil)
+        print("voice command & wake-word self-checks passed ✔")
     }
 
     private static func makeSampleStore() -> AbraStore {
         let s = AbraStore()
+        s.persistShellPrefs = false
         s.engineReady = true
         s.tinyAsrInstalled = true
         s.tinyAsrLoaded = true
