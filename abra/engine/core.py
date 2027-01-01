@@ -254,15 +254,18 @@ class Engine:
                     "vocab_terms": self._vocab_terms(),
                     "max_context_chars": self.config.context.max_context_chars,
                 }
+                import inspect
+                sig = inspect.signature(self.repair.repair)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
                 if sec_after_dict:
                     from .memory import normalize_words
                     if normalize_words(sec_after_dict) != normalize_words(after_dict):
-                        import inspect
-                        sig = inspect.signature(self.repair.repair)
-                        if "secondary_text" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                        ):
+                        if "secondary_text" in sig.parameters or has_var_kw:
                             repair_kwargs["secondary_text"] = sec_after_dict
+                if "style" in sig.parameters or has_var_kw:
+                    repair_kwargs["style"] = self.config.repair.style
                 candidate = self.repair.repair(after_dict, **repair_kwargs)
                 repair_ms = (time.perf_counter() - rt0) * 1000
                 if candidate and candidate.strip():
@@ -375,6 +378,72 @@ class Engine:
         unwatched = self.edit_watcher.unwatch(clip_id) if self.edit_watcher is not None else False
         return had_pending or unwatched
 
+    def refine_text(
+        self,
+        text: str,
+        *,
+        style: str = "crisp",
+        timeout_s: float = 4.0,
+    ) -> tuple[str, float, str]:
+        """Run an on-demand whole-thought refinement pass over `text` without touching clips.db."""
+        from .config import VALID_REPAIR_STYLES
+        from .repair import safe_error_summary
+
+        if self.config.minimal:
+            raise ValueError("transcript refinement is disabled in minimal mode")
+        if isinstance(self.repair, NoopRepairBackend):
+            raise ValueError("enable transcript refinement in Settings → Models first")
+        eff_style = (style or "crisp").strip().lower()
+        if eff_style not in VALID_REPAIR_STYLES:
+            raise ValueError(f"unsupported refinement style: {eff_style!r}")
+
+        after_dict = self.dictionary.apply(text.strip())
+        if not after_dict:
+            return "", 0.0, ""
+
+        ctx = (
+            self._capture_context()
+            if not isinstance(self.context_provider, NullContextProvider)
+            else None
+        )
+        corrections = (
+            self.memory.relevant(
+                after_dict,
+                project=ctx.project if ctx else "",
+                limit=self.config.memory.max_hints,
+            )
+            if self.memory is not None
+            else []
+        )
+
+        import inspect
+        sig = inspect.signature(self.repair.repair)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        kw: dict = {
+            "context": ctx,
+            "corrections": corrections,
+            "vocab_terms": self._vocab_terms(),
+            "max_context_chars": self.config.context.max_context_chars,
+        }
+        if "style" in sig.parameters or has_var_kw:
+            kw["style"] = eff_style
+        if "timeout_s" in sig.parameters or has_var_kw:
+            kw["timeout_s"] = max(1.0, float(timeout_s))
+
+        rt0 = time.perf_counter()
+        try:
+            candidate = self.repair.repair(after_dict, **kw)
+        except Exception as e:
+            raise ValueError(f"Refinement failed ({safe_error_summary(e)})") from None
+        repair_ms = (time.perf_counter() - rt0) * 1000.0
+        final_text = candidate.strip() if candidate and candidate.strip() else after_dict
+        repair_model = getattr(
+            self.repair,
+            "last_used_model",
+            f"{self.repair.provider_name}:{self.repair.model}",
+        )
+        return final_text, repair_ms, repair_model
+
     def mark_user_activity(self) -> None:
         self._last_user_activity = time.time()
 
@@ -416,6 +485,7 @@ class Engine:
             "stt_adapter": getattr(self.stt, "adapter_path", ""),
             "repair_provider": self.repair.provider_name,
             "repair_model": self.repair.model,
+            "repair_style": self.config.repair.style,
             "repair_is_local": self._repair_is_local(),
             "repair_fallback_provider": self._repair_fallback_provider(),
             "context_enabled": not isinstance(self.context_provider, NullContextProvider),

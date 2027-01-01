@@ -45,6 +45,8 @@ provider = "none"
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "qwen2.5:3b"
 timeout_ms = 1500
+# style: "faithful" (keep your wording) | "crisp" (remove repetition and tighten spoken ramble)
+style = "faithful"
 # API keys are read from GROQ_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY
 # (or ABRA_<PROVIDER>_API_KEY), or set inline here:
 # api_key = ""

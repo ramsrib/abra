@@ -514,6 +514,23 @@ def handle_request(
         clip_id = req.get("clip_id")
         cancelled = bool(engine.cancel_paste(int(clip_id))) if clip_id is not None else False
         return {"id": rid, "ok": True, "clip_id": clip_id, "cancelled": cancelled}
+    if cmd == "refine_text":
+        raw_text = str(req.get("text") or "").strip()
+        if not raw_text:
+            raise ValueError("refine_text requires non-empty text")
+        if len(raw_text) > 8000:
+            raise ValueError("refine_text input exceeds 8000 character limit")
+        style = str(req.get("style") or "crisp").strip().lower()
+        refined_text, repair_ms, repair_model = engine.refine_text(raw_text, style=style)
+        return {
+            "id": rid,
+            "ok": True,
+            "text": refined_text,
+            "refined": refined_text != raw_text,
+            "repair_ms": round(repair_ms, 1),
+            "repair_model": repair_model,
+            "style": style,
+        }
     if cmd == "transcribe":
         audio, sr = sf.read(req["wav"], dtype="float32")
         if audio.ndim > 1:

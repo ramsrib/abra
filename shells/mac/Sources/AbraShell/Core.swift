@@ -477,6 +477,7 @@ struct EngineConfigInfo: Equatable {
     var repairProvider: String = "none"
     var repairModel: String = ""
     var repairBaseUrl: String = ""
+    var repairStyle: String = "faithful"
     var repairFallbackProvider: String = ""
     var repairFallbackModel: String = ""
     var hasRepairApiKey: Bool = false
@@ -509,6 +510,7 @@ struct EngineConfigInfo: Equatable {
         self.repairProvider = d["repair_provider"] as? String ?? "none"
         self.repairModel = d["repair_model"] as? String ?? ""
         self.repairBaseUrl = d["repair_base_url"] as? String ?? ""
+        self.repairStyle = d["repair_style"] as? String ?? "faithful"
         self.repairFallbackProvider = d["repair_fallback_provider"] as? String ?? ""
         self.repairFallbackModel = d["repair_fallback_model"] as? String ?? ""
         self.hasRepairApiKey = d["has_repair_api_key"] as? Bool ?? false
@@ -1243,6 +1245,10 @@ final class EngineClient {
         request("paste_cancel", ["clip_id": clipId])
     }
 
+    func refineText(_ text: String, style: String = "crisp") -> [String: Any]? {
+        request("refine_text", ["text": text, "style": style])
+    }
+
     func streamStart(streamId: String, started: Double) -> [String: Any]? {
         request("stream_start", ["stream_id": streamId, "started": started])
     }
@@ -1602,11 +1608,28 @@ private final class PasteClipboardCoordinator {
         restoreWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
     }
+
+    /// Write `text` to the system clipboard and cancel any pending pasteboard restore
+    /// so an earlier `pasteAtCursor` can never overwrite an explicit copy.
+    func copy(_ text: String) {
+        restoreWork?.cancel()
+        restoreWork = nil
+        savedOriginal = nil
+        hasSavedOriginal = false
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
 }
 
 @MainActor
 func pasteAtCursor(_ text: String) {
     PasteClipboardCoordinator.shared.paste(text)
+}
+
+@MainActor
+func copyToClipboard(_ text: String) {
+    PasteClipboardCoordinator.shared.copy(text)
 }
 
 // MARK: - global hotkey via CGEventTap

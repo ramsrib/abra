@@ -22,6 +22,7 @@ final class SettingsDraft: ObservableObject {
     @Published var repairProvider: String = "groq"
     @Published var repairModel: String = ""
     @Published var repairBaseUrl: String = ""
+    @Published var repairStyle: String = "faithful"
     @Published var repairApiKeyInput: String = ""
     @Published var editingApiKey: Bool = false
     @Published var fallbackProvider: String = ""
@@ -85,6 +86,7 @@ final class SettingsDraft: ObservableObject {
         repairProvider = normalizedProvider(c.repairProvider)
         repairModel = c.repairModel
         repairBaseUrl = c.repairBaseUrl
+        repairStyle = c.repairStyle
         repairApiKeyInput = ""
         editingApiKey = false
         fallbackProvider = c.repairFallbackProvider
@@ -114,6 +116,7 @@ final class SettingsDraft: ObservableObject {
         }
         if repairModel == old.repairModel { repairModel = c.repairModel }
         if repairBaseUrl == old.repairBaseUrl { repairBaseUrl = c.repairBaseUrl }
+        if repairStyle == old.repairStyle { repairStyle = c.repairStyle }
         if fallbackProvider == old.repairFallbackProvider {
             fallbackProvider = c.repairFallbackProvider
         }
@@ -202,6 +205,7 @@ final class SettingsDraft: ObservableObject {
             if repairModel != c.repairModel { updates["repair_model"] = repairModel }
             let effBaseUrl = repairProvider == "openai_compat" ? repairBaseUrl : ""
             if effBaseUrl != c.repairBaseUrl { updates["repair_base_url"] = effBaseUrl }
+            if repairStyle != c.repairStyle { updates["repair_style"] = repairStyle }
             if fallbackProvider != c.repairFallbackProvider {
                 updates["repair_fallback_provider"] = fallbackProvider
             }
@@ -242,7 +246,7 @@ final class SettingsDraft: ObservableObject {
         case .speech:
             return !keys.isDisjoint(with: [
                 "stt_backend", "repair_enabled", "repair_provider", "repair_model",
-                "repair_base_url", "repair_api_key", "repair_fallback_provider", "repair_fallback_model",
+                "repair_base_url", "repair_style", "repair_api_key", "repair_fallback_provider", "repair_fallback_model",
             ])
         case .learning:
             return !keys.isDisjoint(with: [
@@ -699,6 +703,23 @@ struct SpeechSettingsPane: View {
                 }
 
                 if draft.repairEnabled {
+                    AbraSettingsRow(
+                        icon: "text.alignleft",
+                        title: "Style",
+                        subtitle: draft.repairStyle == "crisp"
+                            ? "Removes repetition and spoken ramble across sentences while keeping all details."
+                            : "Fixes misheard words, stutters, and punctuation while keeping your wording."
+                    ) {
+                        AbraMonochromeSegmentedPicker(
+                            options: RefinementStyleOption.allCases,
+                            selection: Binding(
+                                get: { RefinementStyleOption(rawValue: draft.repairStyle) ?? .faithful },
+                                set: { draft.repairStyle = $0.rawValue }
+                            )
+                        ) { $0.label }
+                        .frame(width: 184)
+                    }
+
                     AbraSettingsRow(icon: "server.rack", title: "Provider") {
                         AbraMenuPicker(
                             title: "Provider",
@@ -1406,6 +1427,13 @@ private struct SettingsScrollShell<Content: View>: View {
         }
         .animation(.snappy(duration: 0.2), value: showBar)
     }
+}
+
+private enum RefinementStyleOption: String, CaseIterable, Identifiable {
+    case faithful
+    case crisp
+    var id: String { rawValue }
+    var label: String { self == .crisp ? "Crisp" : "Faithful" }
 }
 
 private struct SoftTopScrollEdgeModifier: ViewModifier {

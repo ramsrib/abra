@@ -3816,6 +3816,147 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             store.close()
             mem.close()
 
+    def test_refine_text_rpc_and_crisp_style(self):
+        from abra.engine.config import sanitized_config_dict, save_config_updates
+        from abra.engine.repair import CRISP_SYSTEM_PROMPT, SYSTEM_PROMPT, system_prompt_for_style
+
+        self.assertEqual(system_prompt_for_style("crisp"), CRISP_SYSTEM_PROMPT)
+        self.assertEqual(system_prompt_for_style("faithful"), SYSTEM_PROMPT)
+
+        # Crisp validation allows tightening a rambling paragraph while rejecting refusals/truncations
+        rambling = (
+            "I made a lot of changes recently in chat, especially related to how the chat UX is "
+            "like like you know with respect to streaming rendering YouTube images or videos inline "
+            "and bunch of other improvements like performance improvements. Can you take a look at "
+            "chat and see what actually is relevant to us in terms of showing progress, thinking "
+            "boxes, live streaming and elapsed timing? Can you take a look at all of them and see "
+            "what we can port to web? Yeah."
+        )
+        tightened = (
+            "I recently improved chat UX and performance, including inline YouTube/image/video "
+            "rendering, progress thinking boxes, live streaming, and elapsed timing. Take a look "
+            "and see what we can port to web."
+        )
+        self.assertEqual(validate_repair_output(rambling, tightened, style="crisp"), tightened)
+        refusal = "Sure! I would be happy to assist you with reviewing your repository right away."
+        self.assertEqual(validate_repair_output(rambling, refusal, style="crisp"), rambling)
+        self.assertEqual(validate_repair_output(rambling, "Short.", style="crisp"), rambling)
+        # 70-char input rejects bare "Sure." and curly-apostrophe refusal in crisp mode
+        med_req = "Can you check the authentication middleware and fix the failing tests?"
+        self.assertEqual(validate_repair_output(med_req, "Sure.", style="crisp"), med_req)
+        self.assertEqual(
+            validate_repair_output(
+                med_req,
+                "I don\u2019t have access to the authentication middleware or failing tests.",
+                style="crisp",
+            ),
+            med_req,
+        )
+        # Ordinary dictation after dropping leading fillers or changing contractions MUST NOT be rejected
+        for raw_case, rep_case in (
+            ("Um so I can't reproduce the bug locally", "I can't reproduce the bug locally."),
+            ("uh here's the plan for the release", "Here's the plan for the release."),
+            ("here is the plan for the release", "Here's the plan for the release."),
+            ("I can't reproduce this bug", "I cannot reproduce this bug."),
+            ("sure let's go with option A", "Sure, let's go with option A."),
+            ("I cant reproduce this on my machine", "I can't reproduce this on my machine."),
+        ):
+            self.assertEqual(validate_repair_output(raw_case, rep_case, style="faithful"), rep_case)
+            self.assertEqual(validate_repair_output(raw_case, rep_case, style="crisp"), rep_case)
+        self.assertEqual(
+            validate_repair_output(med_req, "Sure, here's the refined text: check middleware.", style="crisp"),
+            med_req,
+        )
+
+        # Config persistence and validation for repair_style
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.toml"
+            save_config_updates({"repair_style": "crisp"}, path=cfg_path)
+            loaded = load_config(cfg_path)
+            self.assertEqual(loaded.repair.style, "crisp")
+            san = sanitized_config_dict(loaded, config_path=cfg_path)
+            self.assertEqual(san["repair_style"], "crisp")
+            assert_all_snake_case_keys(self, san)
+            with self.assertRaises(ValueError):
+                save_config_updates({"repair_style": "poetic"}, path=cfg_path)
+
+            seen: list[dict] = []
+
+            class CaptureStyleRepair:
+                provider_name = "mock"
+                model = "mock-crisp"
+
+                def repair(
+                    self,
+                    raw_text,
+                    *,
+                    context=None,
+                    corrections=None,
+                    vocab_terms=None,
+                    max_context_chars=1200,
+                    style="faithful",
+                    timeout_s=None,
+                ):
+                    seen.append({"raw": raw_text, "style": style, "timeout_s": timeout_s})
+                    return tightened
+
+            user_vocab = tmp_path / "user.toml"
+            user_vocab.write_text('[replace]\n"a bra" = "abra"\n', encoding="utf-8")
+            eng = Engine(
+                config=AbraConfig(repair=RepairConfig(enabled=True, provider="groq", style="crisp")),
+                stt=FakeStt("hello"),
+                dictionary=Dictionary(Path("/dev/null"), user_vocab),
+                context_provider=NullContextProvider(),
+                repair=CaptureStyleRepair(),
+                store=None,
+                keep_warm=False,
+            )
+
+            resp = handle_request(
+                eng,
+                {"id": 21, "cmd": "refine_text", "text": "hello a bra " + rambling, "style": "crisp"},
+            )
+            self.assertTrue(resp["ok"])
+            self.assertEqual(resp["text"], tightened)
+            self.assertEqual(resp["style"], "crisp")
+            self.assertTrue(resp["refined"])
+            assert_all_snake_case_keys(self, resp)
+            self.assertTrue(seen[-1]["raw"].startswith("hello abra "))
+            self.assertEqual(seen[-1]["style"], "crisp")
+            self.assertGreaterEqual(seen[-1]["timeout_s"], 4.0)
+
+            with self.assertRaises(ValueError):
+                handle_request(eng, {"id": 22, "cmd": "refine_text", "text": ""})
+            with self.assertRaises(ValueError):
+                handle_request(eng, {"id": 23, "cmd": "refine_text", "text": "hi", "style": "invalid"})
+            with self.assertRaises(ValueError):
+                handle_request(eng, {"id": 24, "cmd": "refine_text", "text": "x" * 8001})
+
+            eng_min = Engine(
+                config=AbraConfig().as_minimal(),
+                stt=FakeStt("hello"),
+                dictionary=Dictionary(Path("/dev/null"), user_vocab),
+                context_provider=NullContextProvider(),
+                repair=CaptureStyleRepair(),
+                store=None,
+                keep_warm=False,
+            )
+            with self.assertRaises(ValueError):
+                handle_request(eng_min, {"id": 25, "cmd": "refine_text", "text": "hello"})
+
+            eng_noop = Engine(
+                config=AbraConfig(),
+                stt=FakeStt("hello"),
+                dictionary=Dictionary(Path("/dev/null"), user_vocab),
+                context_provider=NullContextProvider(),
+                repair=NoopRepairBackend(),
+                store=None,
+                keep_warm=False,
+            )
+            with self.assertRaises(ValueError):
+                handle_request(eng_noop, {"id": 26, "cmd": "refine_text", "text": "hello"})
+
 
 if __name__ == "__main__":
     unittest.main()

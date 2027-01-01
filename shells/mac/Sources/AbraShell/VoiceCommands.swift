@@ -25,6 +25,7 @@ enum VoiceAction: Equatable {
     case scratchCurrent
     case undoLastPaste
     case undoAndPaste(String)
+    case polishTurn(sendAfter: Bool)
     case stopHandsFree
     case keystroke(VoiceKeyAction)
 }
@@ -67,6 +68,28 @@ enum VoiceCommandParser {
         "new paragraph": .paragraph,
     ]
 
+    /// Standalone whole-thought refinement commands (refines the current buffered
+    /// turn in place; never matches inside longer sentences like "Can you polish that design?").
+    private static let polishStandalone: Set<String> = [
+        "polish that",
+        "polish it",
+        "tighten that",
+        "rewrite that",
+        "refine that",
+        "make that clearer",
+        "make that concise",
+    ]
+
+    private static let polishAndSendStandalone: Set<String> = [
+        "polish and send",
+        "polish that and send",
+        "polish and send it",
+        "tighten and send",
+        "tighten that and send",
+        "refine and send",
+        "rewrite and send",
+    ]
+
     /// Normalize text for exact standalone command matching (lowercase, strip edge punctuation,
     /// normalize hyphens/whitespace).
     static func normalizeCommand(_ text: String) -> String {
@@ -101,6 +124,14 @@ enum VoiceCommandParser {
         }
 
         if voiceEditingEnabled {
+            // 0) Whole-thought polish ("Polish that.", "Tighten that.", "Polish and send.")
+            if polishAndSendStandalone.contains(norm) {
+                return .polishTurn(sendAfter: true)
+            }
+            if polishStandalone.contains(norm) {
+                return .polishTurn(sendAfter: false)
+            }
+
             // 1) Standalone undo ("Scratch that.", "Undo that.", "Wait, scratch that.", "No, scratch that.")
             if undoStandalone.contains(norm) || isCuePrefixedUndo(norm) {
                 return .undoLastPaste
@@ -131,7 +162,10 @@ enum VoiceCommandParser {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard voiceEditingEnabled, !trimmed.isEmpty else { return trimmed }
         let norm = normalizeCommand(trimmed)
-        if undoStandalone.contains(norm) || abortStandalone.contains(norm) {
+        if undoStandalone.contains(norm)
+            || abortStandalone.contains(norm)
+            || polishStandalone.contains(norm)
+            || polishAndSendStandalone.contains(norm) {
             return ""
         }
         if let replacement = extractLeadingScratchReplacement(trimmed) {
@@ -237,7 +271,7 @@ struct PastedUtterance: Equatable {
 @MainActor
 final class LastPasteBuffer {
     private var history: [PastedUtterance] = []
-    private let maxItems = 5
+    private let maxItems = 12
 
     func record(text: String, appBundleId: String?, clipId: Int? = nil) {
         guard !text.isEmpty, let bundleId = appBundleId, !bundleId.isEmpty else { return }
@@ -266,6 +300,34 @@ final class LastPasteBuffer {
     func popUndoable(forApp bundleId: String?, maxAge: TimeInterval = 180) -> PastedUtterance? {
         guard peekUndoable(forApp: bundleId, maxAge: maxAge) != nil else { return nil }
         return history.popLast()
+    }
+
+    /// Return all consecutive recent pastes at the tail of the buffer belonging
+    /// to `bundleId` (in chronological order) for whole-thought turn refinement.
+    func snapshotTurn(forApp bundleId: String?, maxAge: TimeInterval = 300) -> [PastedUtterance] {
+        guard let bundleId, !bundleId.isEmpty, !history.isEmpty else { return [] }
+        let now = Date()
+        var turn: [PastedUtterance] = []
+        for item in history.reversed() {
+            guard item.appBundleId == bundleId else { break }
+            guard now.timeIntervalSince(item.timestamp) <= maxAge else { break }
+            turn.append(item)
+        }
+        return turn.reversed()
+    }
+
+    /// Pop the exact tail turn matching `ids` (in chronological order) if unchanged.
+    @discardableResult
+    func popTurn(matching ids: [UUID], forApp bundleId: String?) -> [PastedUtterance] {
+        guard !ids.isEmpty, let bundleId, !bundleId.isEmpty, history.count >= ids.count else {
+            return []
+        }
+        let tail = Array(history.suffix(ids.count))
+        guard tail.allSatisfy({ $0.appBundleId == bundleId }), tail.map(\.id) == ids else {
+            return []
+        }
+        history.removeLast(ids.count)
+        return tail
     }
 
     func needsLeadingSpace(forApp bundleId: String?, maxAge: TimeInterval = 45) -> Bool {
@@ -309,6 +371,7 @@ private let knownTerminalBundleIDs: Set<String> = [
 ]
 
 let maxTerminalBackspaceUndoChars = 600
+let maxTerminalBackspacePolishChars = 1500
 
 /// Locale-independent Accessibility check for whether the frontmost app has an enabled
 /// native `Cmd+Z` Undo menu item. Matches by standard `AXMenuItemCmdChar == "Z"` with
@@ -425,8 +488,192 @@ func undoPastedUtterance(_ record: PastedUtterance) -> UndoDispatchResult {
     }
 }
 
+/// Thread-safe abort token checked before every batch of synthetic deletion keys.
+final class PolishAbortGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var aborted = false
+
+    func abort() {
+        lock.lock()
+        aborted = true
+        lock.unlock()
+    }
+
+    var isAborted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return aborted
+    }
+}
+
+enum TurnReplacePreparation {
+    /// Selected exact turn text via Accessibility — caller can paste immediately (1 atomic Cmd+V).
+    case selectedViaAX
+    /// Running async Backspace/Cmd+Z undo; `completion(true)` fires on MainActor ONLY after
+    /// the final key event is posted and settled, or `completion(false)` if aborted mid-way.
+    /// `verifiedForSend` is false for unverified single Cmd+Z in GUI apps without AX text access.
+    case deletingAsync(verifiedForSend: Bool)
+    /// Too long, multi-line/collapsed in terminal, or unreadable multi-step GUI undo —
+    /// caller should copy to clipboard instead of modifying text or sending Enter.
+    case unsafeToReplace(reason: String)
+}
+
+/// Inspect the focused Accessibility element in a GUI app: if `expectedText` sits
+/// immediately before the caret (no non-empty selection), select that exact UTF-16 range
+/// and read back `kAXSelectedTextAttribute` to confirm an exact match before returning true.
 @MainActor
-func sendVoiceKeyAction(_ action: VoiceKeyAction) {
+private func trySelectExactTurnViaAX(pid: pid_t, expectedText: String) -> Bool {
+    guard !expectedText.isEmpty else { return false }
+    let axApp = AXUIElementCreateApplication(pid)
+    var focusedRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+          let focused = focusedRef else {
+        return false
+    }
+    let elem = focused as! AXUIElement
+
+    var valueRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valueRef) == .success,
+          let fullText = valueRef as? String else {
+        return false
+    }
+    var rangeRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+          let rangeVal = rangeRef,
+          CFGetTypeID(rangeVal) == AXValueGetTypeID() else {
+        return false
+    }
+    var selRange = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &selRange), selRange.length == 0 else {
+        return false
+    }
+
+    let fullNS = fullText as NSString
+    let turnNS = expectedText as NSString
+    let turnLen = turnNS.length
+    guard selRange.location >= turnLen, selRange.location <= fullNS.length else {
+        return false
+    }
+    let targetRange = CFRange(location: selRange.location - turnLen, length: turnLen)
+    let slice = fullNS.substring(with: NSRange(location: targetRange.location, length: targetRange.length))
+    guard slice == expectedText else {
+        return false
+    }
+
+    var mutableTarget = targetRange
+    guard let axRange = AXValueCreate(.cfRange, &mutableTarget),
+          AXUIElementSetAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, axRange) == .success else {
+        return false
+    }
+    // Read back the actual selection to guarantee the app honored the range before pasting.
+    var selectedRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXSelectedTextAttribute as CFString, &selectedRef) == .success,
+          let selectedStr = selectedRef as? String,
+          selectedStr == expectedText else {
+        // Restore collapsed caret so we never leave stray selection behind.
+        var caret = selRange
+        if let restore = AXValueCreate(.cfRange, &caret) {
+            _ = AXUIElementSetAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, restore)
+        }
+        return false
+    }
+    return true
+}
+
+/// Prepare in-place replacement of a multi-utterance turn:
+/// - GUI apps: prefers exact Accessibility selection (zero Cmd+Z guesswork); if AX is
+///   unreadable, allows single Cmd+Z only for a single non-newline paste, otherwise refuses.
+/// - Terminals: requires total <= 1500 chars, every individual record <= 600 chars, and
+///   no newlines (preventing over-deletion if an agent collapsed a large/multi-line paste
+///   into a single chip), and runs an abortable Backspace loop invoking `completion` ONLY
+///   after the final key event is posted and settled.
+@MainActor
+func prepareTurnReplacement(
+    _ records: [PastedUtterance],
+    abortGuard: PolishAbortGuard,
+    completion: @escaping @MainActor (Bool) -> Void
+) -> TurnReplacePreparation {
+    guard let first = records.first else {
+        return .unsafeToReplace(reason: "Nothing to replace")
+    }
+    let bundleId = first.appBundleId
+    guard let frontApp = NSWorkspace.shared.frontmostApplication,
+          frontApp.bundleIdentifier == bundleId else {
+        return .unsafeToReplace(reason: "App focus changed")
+    }
+    let expectedPid = frontApp.processIdentifier
+    let useBackspace = isTerminalOrNonUndoableApp(bundleId: bundleId, pid: expectedPid)
+
+    if !useBackspace {
+        let exactTurnText = records.map(\.text).joined()
+        if trySelectExactTurnViaAX(pid: expectedPid, expectedText: exactTurnText) {
+            return .selectedViaAX
+        }
+        // Without AX verification, only allow a single atomic non-newline Cmd+Z.
+        guard records.count == 1, !first.endedWithNewline, !first.text.contains("\n") else {
+            return .unsafeToReplace(reason: "Copied — multi-step undo unavailable here")
+        }
+        DispatchQueue.global(qos: .userInteractive).async {
+            if abortGuard.isAborted || NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPid {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let src = CGEventSource(stateID: .privateState)
+            if let zDown = CGEvent(keyboardEventSource: src, virtualKey: 6, keyDown: true),
+               let zUp = CGEvent(keyboardEventSource: src, virtualKey: 6, keyDown: false) {
+                zDown.flags = .maskCommand
+                zUp.flags = .maskCommand
+                zDown.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+                zUp.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+                zDown.post(tap: .cghidEventTap)
+                zUp.post(tap: .cghidEventTap)
+            }
+            usleep(60_000)
+            let ok = !abortGuard.isAborted && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
+            DispatchQueue.main.async { completion(ok) }
+        }
+        return .deletingAsync(verifiedForSend: false)
+    }
+
+    // Terminal path: guard against large/multi-line pastes that terminal agents collapse
+    // into a single `[Pasted text #N]` token (where one Backspace removes the entire chip).
+    let totalChars = records.reduce(0) { $0 + $1.charCount }
+    if totalChars > maxTerminalBackspacePolishChars
+        || records.contains(where: { $0.charCount > maxTerminalBackspaceUndoChars || $0.text.contains("\n") }) {
+        return .unsafeToReplace(reason: "Polished · copied (too long to replace)")
+    }
+
+    DispatchQueue.global(qos: .userInteractive).async {
+        let src = CGEventSource(stateID: .privateState)
+        for i in 0..<totalChars {
+            if i % 12 == 0 {
+                if abortGuard.isAborted || NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPid {
+                    DispatchQueue.main.async { completion(false) }
+                    return
+                }
+            }
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                down.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+                up.setIntegerValueField(.eventSourceUserData, value: abraSyntheticEventTag)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            if i % 12 == 11 {
+                usleep(3_000)
+            }
+        }
+        usleep(45_000)
+        let ok = !abortGuard.isAborted && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
+        DispatchQueue.main.async { completion(ok) }
+    }
+    return .deletingAsync(verifiedForSend: true)
+}
+
+@MainActor
+func sendVoiceKeyAction(_ action: VoiceKeyAction, completion: (@MainActor () -> Void)? = nil) {
     let frontApp = NSWorkspace.shared.frontmostApplication
     let frontBundle = frontApp?.bundleIdentifier
     slog("voice: sendKey=\(action) front=\(frontBundle ?? "nil")")
@@ -436,6 +683,11 @@ func sendVoiceKeyAction(_ action: VoiceKeyAction) {
     if (action == .newline || action == .paragraph),
        isTerminalOrNonUndoableApp(bundleId: frontBundle, pid: frontApp?.processIdentifier) {
         pasteAtCursor(action == .paragraph ? "\n\n" : "\n")
+        if let completion {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
+                completion()
+            }
+        }
         return
     }
 
@@ -468,6 +720,12 @@ func sendVoiceKeyAction(_ action: VoiceKeyAction) {
             postReturn(flags: .maskShift)
             usleep(20_000)
             postReturn(flags: .maskShift)
+        }
+        if let completion {
+            usleep(40_000)
+            DispatchQueue.main.async {
+                completion()
+            }
         }
     }
 }

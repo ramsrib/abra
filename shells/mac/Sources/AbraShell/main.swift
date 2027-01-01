@@ -49,6 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var processingCaptureId: Int?
     private var foregroundCaptureGen = 0
     private var hookGen = 0
+    private var polishGen = 0
+    private var userInputGen = 0
+    private var polishReplacing = false
+    private var polishDraining = false
+    private var activePolishAbortGuard: PolishAbortGuard?
+    private var deferredPostPolishActions: [@MainActor () -> Void] = []
+    private var appActivateObserver: Any?
     private var wakeStartRetryCount = 0
     private var wakeFollowUpTimer: DispatchWorkItem?
     private var wakeBareEngageTimer: DispatchWorkItem?
@@ -977,12 +984,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hotkey.doubleTapEnabled = store.handsFreeEnabled
         syncHotkeyContinuousFlag()
         hotkey.onExternalKeyDown = { [self] in
+            userInputGen += 1
+            activePolishAbortGuard?.abort()
             lastPasteBuffer.clear()
         }
         if mouseClickMonitor == nil {
             mouseClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    self?.userInputGen += 1
+                    self?.activePolishAbortGuard?.abort()
                     self?.lastPasteBuffer.clear()
+                }
+            }
+        }
+        if appActivateObserver == nil {
+            appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.activePolishAbortGuard?.abort()
                 }
             }
         }
@@ -1002,6 +1024,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             stopReflexTimer()
             captureId += 1
             foregroundCaptureGen += 1
+            polishGen += 1
+            activePolishAbortGuard?.abort()
             let id = captureId
             let startedAt = Date().timeIntervalSince1970
             captureStarted = startedAt
@@ -1511,6 +1535,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func stopHandsFree(flush: Bool, reason: String) {
         guard handsFreeActive else { return }
+        polishGen += 1
+        activePolishAbortGuard?.abort()
         handsFreeActive = false
         syncHotkeyContinuousFlag()
         hotkey.resetDoubleTap()
@@ -1803,6 +1829,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func stopWakeStandby(reason: String?) {
+        polishGen += 1
+        activePolishAbortGuard?.abort()
         wakeResumeWork?.cancel()
         wakeResumeWork = nil
         wakeFollowUpTimer?.cancel()
@@ -1867,6 +1895,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func returnToWakeStandby(flush: Bool, announce: Bool) {
         guard wakeState == .engaged else { return }
+        polishGen += 1
+        activePolishAbortGuard?.abort()
         wakeFollowUpTimer?.cancel()
         wakeFollowUpTimer = nil
         cancelWakeBareEngageTimer()
@@ -2111,6 +2141,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         clipId: Int?,
         latencyTag: String
     ) {
+        // Queue utterances arriving while an in-place turn polish is deleting, pasting,
+        // or draining queued actions so clipboard pastes never overwrite each other.
+        if polishReplacing || polishDraining {
+            deferredPostPolishActions.append { [self] in
+                handleUtterance(rawText, source: source, applyLocalDict: applyLocalDict, clipId: clipId, latencyTag: latencyTag)
+            }
+            return
+        }
         let handsFree = (source == .handsFree || source == .wake)
         let action = VoiceCommandParser.parse(
             rawText,
@@ -2129,6 +2167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
 
         case .scratchCurrent:
+            polishGen += 1
+            activePolishAbortGuard?.abort()
             if let clipId {
                 work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
             }
@@ -2210,6 +2250,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             } else {
                 performPaste()
             }
+
+        case .polishTurn(let sendAfter):
+            if let clipId {
+                work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+            }
+            dispatchPolishTurn(sendAfter: sendAfter, source: source, frontBundle: frontBundle)
 
         case .keystroke(let key):
             guard !abraFrontmost else { return }
@@ -2305,6 +2351,234 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return out
     }
 
+    // MARK: Whole-thought turn polish ("polish that" / "polish and send")
+
+    private func finishPolishReplacementAndDrain(settleMs: Int = 0) {
+        activePolishAbortGuard = nil
+        let beginDrain: @MainActor () -> Void = { [self] in
+            polishReplacing = false
+            drainNextDeferredPostPolishAction()
+        }
+        if settleMs > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(settleMs)) {
+                beginDrain()
+            }
+        } else {
+            beginDrain()
+        }
+    }
+
+    /// Drain queued utterances & Command Hook actions one at a time with 150 ms
+    /// pacing so consecutive `pasteAtCursor` calls never overwrite each other on
+    /// the clipboard before the target app reads Cmd+V.
+    private func drainNextDeferredPostPolishAction() {
+        guard !polishReplacing else { return }
+        guard !deferredPostPolishActions.isEmpty else {
+            polishDraining = false
+            return
+        }
+        polishDraining = true
+        let next = deferredPostPolishActions.removeFirst()
+        // Temporarily clear `polishDraining` only while executing `next` synchronously
+        // so `next` runs instead of re-enqueueing itself; re-arm before pacing.
+        polishDraining = false
+        next()
+        if polishReplacing {
+            // `next` started another polish; it will resume draining when finished.
+            return
+        }
+        if !deferredPostPolishActions.isEmpty {
+            polishDraining = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [self] in
+                drainNextDeferredPostPolishAction()
+            }
+        }
+    }
+
+    private func dispatchPolishTurn(sendAfter: Bool, source: UtteranceSource, frontBundle: String?) {
+        let returnContinuous = (source == .handsFree || source == .wake)
+        let abraFrontmost = (frontBundle == Bundle.main.bundleIdentifier)
+        guard !abraFrontmost, let targetBundle = frontBundle, !targetBundle.isEmpty else {
+            if !returnContinuous { restoreRestingIcon(statusNote: "abra: nothing to polish") }
+            hud.showAction(icon: "sparkles", label: "Nothing to polish", returnToHandsFree: returnContinuous)
+            return
+        }
+        let turn = lastPasteBuffer.snapshotTurn(forApp: targetBundle)
+        let fullTurnText = turn.map(\.text).joined()
+        let leadingSpace = String(fullTurnText.prefix(while: { $0 == " " }))
+        let rawTurnText = fullTurnText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !turn.isEmpty, !rawTurnText.isEmpty else {
+            if !returnContinuous { restoreRestingIcon(statusNote: "abra: nothing to polish") }
+            hud.showAction(icon: "sparkles", label: "Nothing to polish", returnToHandsFree: returnContinuous)
+            return
+        }
+        guard store.engineReady else {
+            let msg = "Engine is still starting"
+            if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(msg)") }
+            hud.showError(msg, returnToHandsFree: returnContinuous)
+            return
+        }
+
+        polishGen += 1
+        let myPolishGen = polishGen
+        let myForegroundGen = foregroundCaptureGen
+        let turnIds = turn.map(\.id)
+
+        if wakeState == .engaged {
+            wakeFollowUpTimer?.cancel()
+            wakeFollowUpTimer = nil
+        }
+
+        if !returnContinuous {
+            setIcon("ellipsis.circle", help: "abra: polishing…")
+        }
+        hud.showProcessing(label: "Polishing…")
+
+        work.async { [self] in
+            let resp = engineClient.refineText(rawTurnText, style: "crisp")
+            DispatchQueue.main.async { [self] in
+                if wakeState == .engaged {
+                    resetWakeFollowUpTimer()
+                }
+                guard myPolishGen == polishGen, myForegroundGen == foregroundCaptureGen else {
+                    if case .processing(let lbl) = store.hudPhase, lbl == "Polishing…",
+                       !recording, processingCaptureId == nil {
+                        hud.hide()
+                    }
+                    if !returnContinuous && !recording && !handsFreeActive { restoreRestingIcon() }
+                    return
+                }
+
+                guard let resp, resp["ok"] as? Bool == true else {
+                    let err = resp?["error"] as? String ?? "Could not polish text"
+                    slog("polish: failed — \(err)")
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(err)") }
+                    hud.showError(err, returnToHandsFree: returnContinuous)
+                    return
+                }
+                let polished = (resp["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !polished.isEmpty else {
+                    if !returnContinuous { restoreRestingIcon() }
+                    hud.showAction(icon: "sparkles", label: "No changes", returnToHandsFree: returnContinuous)
+                    return
+                }
+
+                let liveFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                let sameFocus = (liveFront == targetBundle && liveFront != Bundle.main.bundleIdentifier)
+                let currentTurnIds = lastPasteBuffer.snapshotTurn(forApp: targetBundle).map(\.id)
+                let bufferIntact = (currentTurnIds == turnIds)
+
+                if !sameFocus || !bufferIntact {
+                    copyToClipboard(polished)
+                    if store.soundsEnabled { playTone("voice-commit.wav") }
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: polished (copied)") }
+                    hud.showAction(icon: "doc.on.doc", label: "Polished · copied", returnToHandsFree: returnContinuous)
+                    return
+                }
+
+                let toPaste = leadingSpace + polished
+                let abortGuard = PolishAbortGuard()
+                let undoUserInputGen = userInputGen
+                polishReplacing = true
+                activePolishAbortGuard = abortGuard
+                var allowAutoSend = true
+
+                let finalizeAfterReplacementReady: @MainActor (Bool) -> Void = { [self] completedCleanly in
+                    let isStale = (myPolishGen != polishGen || myForegroundGen != foregroundCaptureGen)
+                    let currentFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    let canPaste = completedCleanly
+                        && !isStale
+                        && currentFront == targetBundle
+                        && currentFront != Bundle.main.bundleIdentifier
+                        && userInputGen == undoUserInputGen
+
+                    if !canPaste {
+                        // Once deletion/selection began, ALWAYS preserve the polished text on
+                        // the clipboard so nothing is ever lost, and never press Return.
+                        copyToClipboard(polished)
+                        if !isStale {
+                            if !returnContinuous { restoreRestingIcon(statusNote: "abra: polished (copied)") }
+                            hud.showAction(icon: "doc.on.doc", label: "Polished · copied", returnToHandsFree: returnContinuous)
+                        } else if case .processing(let lbl) = store.hudPhase, lbl == "Polishing…",
+                                  !recording, processingCaptureId == nil {
+                            hud.hide()
+                        }
+                        finishPolishReplacementAndDrain(settleMs: 0)
+                        return
+                    }
+
+                    pasteAtCursor(toPaste)
+                    if sendAfter && allowAutoSend {
+                        lastPasteBuffer.clear()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
+                            let okToSend = (myPolishGen == polishGen
+                                && myForegroundGen == foregroundCaptureGen
+                                && userInputGen == undoUserInputGen
+                                && NSWorkspace.shared.frontmostApplication?.bundleIdentifier == targetBundle)
+                            if okToSend {
+                                if store.soundsEnabled { playTone("voice-commit.wav") }
+                                if !returnContinuous { restoreRestingIcon(statusNote: "abra: polished & sent") }
+                                hud.showAction(icon: "paperplane.fill", label: "Polished & sent", returnToHandsFree: returnContinuous)
+                                sendVoiceKeyAction(.enter) { [self] in
+                                    finishPolishReplacementAndDrain(settleMs: 0)
+                                }
+                            } else {
+                                if !returnContinuous { restoreRestingIcon(statusNote: "abra: polished") }
+                                hud.showAction(icon: "sparkles", label: "Polished", returnToHandsFree: returnContinuous)
+                                finishPolishReplacementAndDrain(settleMs: 150)
+                            }
+                        }
+                    } else {
+                        lastPasteBuffer.record(text: toPaste, appBundleId: targetBundle, clipId: nil)
+                        if store.soundsEnabled { playTone("voice-commit.wav") }
+                        let label = sendAfter
+                            ? (returnContinuous ? "Polished (say \"send it\")" : "Polished · press Return")
+                            : "Polished"
+                        if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(label.lowercased())") }
+                        hud.showAction(icon: "sparkles", label: label, returnToHandsFree: returnContinuous)
+                        // Keep `polishReplacing` active for 150 ms so any queued utterance's
+                        // clipboard paste doesn't clobber `toPaste` before the app reads Cmd+V.
+                        finishPolishReplacementAndDrain(settleMs: 150)
+                    }
+                }
+
+                let prep = prepareTurnReplacement(turn, abortGuard: abortGuard) { completed in
+                    finalizeAfterReplacementReady(completed)
+                }
+
+                switch prep {
+                case .unsafeToReplace(let reason):
+                    polishReplacing = false
+                    activePolishAbortGuard = nil
+                    copyToClipboard(polished)
+                    if store.soundsEnabled { playTone("voice-commit.wav") }
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: polished (copied)") }
+                    hud.showAction(icon: "doc.on.doc", label: reason, returnToHandsFree: returnContinuous)
+                    drainNextDeferredPostPolishAction()
+
+                case .selectedViaAX:
+                    allowAutoSend = true
+                    let popped = lastPasteBuffer.popTurn(matching: turnIds, forApp: targetBundle)
+                    for item in popped {
+                        if let undoneClipId = item.clipId {
+                            work.async { [self] in _ = engineClient.pasteCancel(clipId: undoneClipId) }
+                        }
+                    }
+                    finalizeAfterReplacementReady(true)
+
+                case .deletingAsync(let verifiedForSend):
+                    allowAutoSend = verifiedForSend
+                    let popped = lastPasteBuffer.popTurn(matching: turnIds, forApp: targetBundle)
+                    for item in popped {
+                        if let undoneClipId = item.clipId {
+                            work.async { [self] in _ = engineClient.pasteCancel(clipId: undoneClipId) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Layer 4 — Pluggable Command & Computer-Use Hook
 
     private func dispatchCommandHook(_ commandText: String, source: UtteranceSource, frontBundle: String?) {
@@ -2390,6 +2664,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         capturedPasteId: UUID?,
         returnContinuous: Bool
     ) {
+        if polishReplacing || polishDraining {
+            deferredPostPolishActions.append { [self] in
+                applyCommandHookResult(
+                    result,
+                    hookGen: myHookGen,
+                    foregroundGen: myForegroundGen,
+                    targetBundleId: targetBundleId,
+                    capturedPasteId: capturedPasteId,
+                    returnContinuous: returnContinuous
+                )
+            }
+            return
+        }
         let hudStillOwned = (
             self.hookGen == myHookGen
             && self.foregroundCaptureGen == myForegroundGen

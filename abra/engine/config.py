@@ -44,6 +44,7 @@ _OPENAI_COMPAT_HOST_ENV: dict[str, tuple[str, ...]] = {
 
 VALID_STT_BACKENDS = frozenset({"auto", "cohere", "parakeet", "http"})
 VALID_REPAIR_PROVIDERS = frozenset({"none", "groq", "gemini", "anthropic", "openai_compat"})
+VALID_REPAIR_STYLES = frozenset({"faithful", "crisp"})
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
 
@@ -106,6 +107,7 @@ class RepairConfig:
     api_key: str = ""                   # optional; else resolved from scoped env
     base_url: str = ""                  # for openai_compat (OpenAI/Groq/Ollama/MLX)
     timeout_ms: int = 1500
+    style: str = "faithful"             # faithful | crisp
     fallback_provider: str = ""         # optional secondary provider (e.g. "gemini" when primary is "groq")
     fallback_model: str = ""
     fallback_api_key: str = ""
@@ -300,6 +302,8 @@ def load_config(path: Path | None = None) -> AbraConfig:
     saved_api_key = "" if origin_changed else str(r.get("api_key", ""))
 
     default_rep_model = DEFAULT_GROQ_REPAIR_MODEL if rep_provider == "groq" else DEFAULT_REPAIR_MODEL
+    raw_style = str(os.environ.get("ABRA_REPAIR_STYLE", r.get("style", "faithful"))).strip().lower()
+    rep_style = raw_style if raw_style in VALID_REPAIR_STYLES else "faithful"
     repair = RepairConfig(
         enabled=rep_enabled,
         provider=rep_provider,
@@ -307,6 +311,7 @@ def load_config(path: Path | None = None) -> AbraConfig:
         api_key=saved_api_key,
         base_url=rep_base_url,
         timeout_ms=int(r.get("timeout_ms", 1500)),
+        style=rep_style,
         fallback_provider=str(r.get("fallback_provider", "")),
         fallback_model=str(r.get("fallback_model", "")),
         fallback_api_key=str(r.get("fallback_api_key", "")),
@@ -480,6 +485,7 @@ _ALLOWED_CONFIG_UPDATES: dict[str, tuple[str, str, type]] = {
     "repair_model": ("repair", "model", str),
     "repair_api_key": ("repair", "api_key", str),
     "repair_base_url": ("repair", "base_url", str),
+    "repair_style": ("repair", "style", str),
     "repair_fallback_provider": ("repair", "fallback_provider", str),
     "repair_fallback_model": ("repair", "fallback_model", str),
     "repair_fallback_api_key": ("repair", "fallback_api_key", str),
@@ -579,6 +585,14 @@ def save_config_updates(updates: dict, path: Path | None = None) -> Path:
                     )
                 if "base_url" in rep:
                     rep["base_url"] = validate_base_url(str(rep.get("base_url", "")))
+                if "style" in rep:
+                    eff_style = str(rep.get("style", "faithful")).strip().lower()
+                    if eff_style not in VALID_REPAIR_STYLES:
+                        raise ValueError(
+                            f"unsupported repair_style: {eff_style!r} "
+                            f"(expected one of {', '.join(sorted(VALID_REPAIR_STYLES))})"
+                        )
+                    rep["style"] = eff_style
                 for k_field in ("api_key", "fallback_api_key"):
                     k_val = str(rep.get(k_field, ""))
                     if k_val and not is_valid_api_key(k_val):
@@ -762,6 +776,11 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
         "repair_provider": rep_provider,
         "repair_model": rep_model,
         "repair_base_url": _redact_url(rep_base_url),
+        "repair_style": (
+            str(r.get("style", "faithful")).strip().lower()
+            if str(r.get("style", "faithful")).strip().lower() in VALID_REPAIR_STYLES
+            else "faithful"
+        ),
         "repair_fallback_provider": rep_fb_provider,
         "repair_fallback_model": rep_fb_model,
         "has_repair_api_key": has_repair_key,

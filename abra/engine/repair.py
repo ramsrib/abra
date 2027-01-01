@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import threading
+import time
 import urllib.error
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
@@ -44,6 +45,21 @@ SYSTEM_PROMPT = (
     "(um, uh, like, you know) and stutters/false starts while keeping exact intent "
     "and tone. Never answer questions or add ideas. Output ONLY the cleaned text."
 )
+
+# Whole-thought tightening prompt for `style="crisp"` and on-demand `"polish that"`.
+CRISP_SYSTEM_PROMPT = (
+    "Refine spoken dictation for a developer into clear, concise written text. "
+    "Fix obvious ASR errors using the vocabulary, learned corrections, and context. "
+    "If an Alternate ASR transcript is given, use it only to resolve unclear words. "
+    "Remove verbal fillers (um, uh, like, you know, yeah, etc.), stutters, false starts, "
+    "and repeated thoughts across sentences, tightening rambling phrasing while preserving "
+    "every requirement, technical detail, identifier, and intent. "
+    "Never answer questions or add new ideas. Output ONLY the refined text."
+)
+
+
+def system_prompt_for_style(style: str) -> str:
+    return CRISP_SYSTEM_PROMPT if (style or "").strip().lower() == "crisp" else SYSTEM_PROMPT
 
 
 def _log(msg: str) -> None:
@@ -236,7 +252,41 @@ def _max_output_tokens(raw_text: str) -> int:
     return max(64, int(len(raw_text.split()) * 2.2) + 28)
 
 
-def validate_repair_output(raw_text: str, repaired: str) -> str:
+_REFUSAL_OPENERS = (
+    "i am sorry",
+    "i cannot",
+    "i do not have access",
+    "as an ai",
+    "here is the",
+    "sure i can",
+    "sure i would be happy",
+    "sure here is",
+)
+
+_OPENER_CONTRACTIONS: dict[str, str] = {
+    "im": "i am",
+    "cant": "cannot",
+    "dont": "do not",
+    "heres": "here is",
+    "id": "i would",
+}
+
+
+def _norm_for_opener_check(text: str) -> str:
+    # Normalize curly apostrophes, expand contractions so "can't" == "cannot"
+    # and "here's" == "here is", and collapse all other punctuation to spaces.
+    s = (
+        text.lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u02bc", "'")
+        .replace("'", "")
+    )
+    toks = re.sub(r"[^a-z0-9]+", " ", s).split()
+    return " ".join(_OPENER_CONTRACTIONS.get(t, t) for t in toks)
+
+
+def validate_repair_output(raw_text: str, repaired: str, *, style: str = "faithful") -> str:
     """Guard against empty outputs, truncations, refusals, or model answers."""
     raw = raw_text.strip()
     rep = repaired.strip()
@@ -247,16 +297,39 @@ def validate_repair_output(raw_text: str, repaired: str) -> str:
     if len(rep) > max(int(len(raw) * 2.2) + 40, 80):
         _log("repair: rejected oversized output, falling back to raw")
         return raw
-    if len(raw) >= 60 and len(rep) < int(len(raw) * 0.35):
+
+    is_crisp = (style or "").strip().lower() == "crisp"
+    min_len_ratio = 0.22 if is_crisp else 0.35
+    if len(raw) >= 60 and len(rep) < int(len(raw) * min_len_ratio):
         _log("repair: rejected over-truncated output, falling back to raw")
         return raw
+
+    raw_norm = _norm_for_opener_check(raw)
+    rep_norm = _norm_for_opener_check(rep)
+    if rep_norm == "sure" and raw_norm != "sure" and len(raw_norm.split()) >= 3:
+        _log("repair: rejected bare acknowledgement, falling back to raw")
+        return raw
+    for opener in _REFUSAL_OPENERS:
+        if (rep_norm == opener or rep_norm.startswith(opener + " ")) and opener not in raw_norm:
+            _log("repair: rejected refusal/assistant opener, falling back to raw")
+            return raw
 
     raw_words = normalize_words(raw)
     rep_words = normalize_words(rep)
     if len(raw_words) >= 4 and len(rep_words) >= 4:
-        overlap = len(set(raw_words) & set(rep_words)) / max(len(set(raw_words)), 1)
+        raw_set = set(raw_words)
+        rep_set = set(rep_words)
+        shared = len(raw_set & rep_set)
+        recall = shared / max(len(raw_set), 1)
+        precision = shared / max(len(rep_set), 1)
         seq_sim = similarity_ratio(raw, rep)
-        if overlap < 0.25 and seq_sim < 0.30:
+        if is_crisp:
+            # Crisp tightening legitimately drops repeated/filler words, so check
+            # both recall and precision against raw words to reject refusals/answers.
+            if recall < 0.18 and precision < 0.35 and seq_sim < 0.22:
+                _log("repair: rejected divergent output (possible refusal/answer), falling back to raw")
+                return raw
+        elif recall < 0.25 and seq_sim < 0.30:
             _log("repair: rejected divergent output (possible refusal/answer), falling back to raw")
             return raw
     return rep
@@ -276,6 +349,8 @@ class RepairBackend(Protocol):
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str: ...
 
 
@@ -294,6 +369,8 @@ class NoopRepairBackend:
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str:
         return raw_text
 
@@ -334,6 +411,8 @@ class GeminiRepairBackend:
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -344,7 +423,7 @@ class GeminiRepairBackend:
             secondary_text=secondary_text,
         )
         payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "systemInstruction": {"parts": [{"text": system_prompt_for_style(style)}]},
             "contents": [{"parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "temperature": 0.0,
@@ -352,11 +431,12 @@ class GeminiRepairBackend:
                 "thinkingConfig": {"thinkingLevel": self._thinking_level},
             },
         }
+        eff_timeout = max(0.2, float(timeout_s)) if timeout_s is not None else self._timeout_s
         res = _post_json(
             self._url,
             {"x-goog-api-key": self._api_key},
             payload,
-            timeout_s=self._timeout_s,
+            timeout_s=eff_timeout,
         )
         cands = res.get("candidates") or []
         if not cands:
@@ -367,7 +447,7 @@ class GeminiRepairBackend:
             return raw_text
         parts = cands[0].get("content", {}).get("parts", [])
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        return validate_repair_output(raw_text, _strip_think_tags(text))
+        return validate_repair_output(raw_text, _strip_think_tags(text), style=style)
 
 
 class AnthropicRepairBackend:
@@ -395,6 +475,8 @@ class AnthropicRepairBackend:
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -408,14 +490,15 @@ class AnthropicRepairBackend:
             "model": self.model,
             "max_tokens": _max_output_tokens(raw_text),
             "temperature": 0.0,
-            "system": SYSTEM_PROMPT,
+            "system": system_prompt_for_style(style),
             "messages": [{"role": "user", "content": user_prompt}],
         }
+        eff_timeout = max(0.2, float(timeout_s)) if timeout_s is not None else self._timeout_s
         res = _post_json(
             self._url,
             {"x-api-key": self._api_key, "anthropic-version": "2023-06-01"},
             payload,
-            timeout_s=self._timeout_s,
+            timeout_s=eff_timeout,
         )
         stop = str(res.get("stop_reason") or "end_turn")
         if stop == "max_tokens":
@@ -424,7 +507,7 @@ class AnthropicRepairBackend:
         text = "".join(
             b.get("text", "") for b in res.get("content", []) if b.get("type") == "text"
         )
-        return validate_repair_output(raw_text, _strip_think_tags(text))
+        return validate_repair_output(raw_text, _strip_think_tags(text), style=style)
 
 
 class OpenAICompatRepairBackend:
@@ -462,6 +545,8 @@ class OpenAICompatRepairBackend:
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -476,13 +561,14 @@ class OpenAICompatRepairBackend:
             "temperature": 0.0,
             "max_tokens": _max_output_tokens(raw_text),
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt_for_style(style)},
                 {"role": "user", "content": user_prompt},
             ],
             **self._extra_body,
         }
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
-        res = _post_json(self._url, headers, payload, timeout_s=self._timeout_s)
+        eff_timeout = max(0.2, float(timeout_s)) if timeout_s is not None else self._timeout_s
+        res = _post_json(self._url, headers, payload, timeout_s=eff_timeout)
         choices = res.get("choices") or []
         if not choices:
             return raw_text
@@ -491,7 +577,7 @@ class OpenAICompatRepairBackend:
             _log(f"repair: {self.provider_name} finish_reason={finish}, falling back to raw")
             return raw_text
         text = (choices[0]["message"].get("content") or "")
-        return validate_repair_output(raw_text, _strip_think_tags(text))
+        return validate_repair_output(raw_text, _strip_think_tags(text), style=style)
 
 
 class FallbackRepairBackend:
@@ -520,25 +606,52 @@ class FallbackRepairBackend:
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
         secondary_text: str | None = None,
+        style: str = "faithful",
+        timeout_s: float | None = None,
     ) -> str:
-        kw: dict = {
-            "context": context,
-            "corrections": corrections,
-            "vocab_terms": vocab_terms,
-            "max_context_chars": max_context_chars,
-        }
-        if secondary_text:
-            kw["secondary_text"] = secondary_text
+        import inspect
+
+        deadline = (time.monotonic() + max(0.5, float(timeout_s))) if timeout_s is not None else None
+
+        def _invoke(backend: RepairBackend, *, budget_s: float | None) -> str:
+            kw: dict = {
+                "context": context,
+                "corrections": corrections,
+                "vocab_terms": vocab_terms,
+                "max_context_chars": max_context_chars,
+            }
+            sig = inspect.signature(backend.repair)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if secondary_text and ("secondary_text" in sig.parameters or has_var_kw):
+                kw["secondary_text"] = secondary_text
+            if "style" in sig.parameters or has_var_kw:
+                kw["style"] = style
+            if budget_s is not None and ("timeout_s" in sig.parameters or has_var_kw):
+                kw["timeout_s"] = max(0.2, budget_s)
+            return backend.repair(raw_text, **kw)
+
+        primary_budget = (
+            min(float(timeout_s), max(0.5, float(timeout_s) * 0.6))
+            if timeout_s is not None
+            else None
+        )
         try:
-            out = self._primary.repair(raw_text, **kw)
+            out = _invoke(self._primary, budget_s=primary_budget)
             self.last_used_model = f"{self._primary.provider_name}:{self._primary.model}"
             return out
         except Exception as e:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 0.3:
+                    raise
+                fb_budget: float | None = remaining
+            else:
+                fb_budget = None
             _log(
                 f"repair: primary {self._primary.provider_name}:{self._primary.model} failed "
                 f"({safe_error_summary(e)}), trying fallback {self._secondary.provider_name}:{self._secondary.model}"
             )
-            out = self._secondary.repair(raw_text, **kw)
+            out = _invoke(self._secondary, budget_s=fb_budget)
             self.last_used_model = f"{self._secondary.provider_name}:{self._secondary.model}"
             return out
 
