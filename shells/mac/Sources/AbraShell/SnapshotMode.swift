@@ -9,6 +9,10 @@ import SwiftUI
 @MainActor
 enum SnapshotMode {
     static func runIfRequested() -> Bool {
+        if let replayDir = ProcessInfo.processInfo.environment["ABRA_TEST_WAKE_REPLAY_DIR"], !replayDir.isEmpty {
+            runWakePauseReplaySelfCheck(dir: replayDir)
+            exit(0)
+        }
         guard let dir = ProcessInfo.processInfo.environment["ABRA_SNAPSHOT_DIR"], !dir.isEmpty else {
             return false
         }
@@ -387,6 +391,97 @@ enum SnapshotMode {
             precondition(snakeRx.firstMatch(in: k, range: r) != nil, "non-snake_case hook key: \(k)")
         }
         print("voice command, wake-word & command-hook self-checks passed ✔")
+    }
+
+    /// Regression check exercising the real `TinyASRRuntime.restartSessionFromLastEou`
+    /// on 16 kHz mono f32 PCM fixtures (`<pause_ms>_<expected_word>.pcm`) containing
+    /// `"Hey Abra"` + a 0.25-0.50 s pause + a follow-up command.
+    private static func runWakePauseReplaySelfCheck(dir: String) {
+        let rt = TinyASRRuntime()
+        let loadSem = DispatchSemaphore(value: 0)
+        var loadErr: Error?
+        rt.loadIfInstalled { res in
+            if case .failure(let e) = res { loadErr = e }
+            loadSem.signal()
+        }
+        loadSem.wait()
+        precondition(loadErr == nil, "TinyASR load failed: \(String(describing: loadErr))")
+
+        let fm = FileManager.default
+        let files = ((try? fm.contentsOfDirectory(atPath: dir)) ?? [])
+            .filter { $0.hasSuffix(".pcm") }
+            .sorted()
+        precondition(!files.isEmpty, "No .pcm fixtures found in \(dir)")
+
+        for file in files {
+            let path = (dir as NSString).appendingPathComponent(file)
+            let data = try! Data(contentsOf: URL(fileURLWithPath: path))
+            let samples: [Float] = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+
+            var commits: [String] = []
+            var engaged = false
+            var eouFired = false
+            var chunksAfterEou = 0
+            var tok = 0
+
+            tok = rt.beginSession(
+                language: "en",
+                hotwords: ["Abra", "Hey Abra"],
+                beam: 4,
+                onCommit: { text, _ in
+                    commits.append(text)
+                },
+                onUpdate: { snap in
+                    if !engaged {
+                        let combined = [snap.committed, snap.partial].filter { !$0.isEmpty }.joined(separator: " ")
+                        if let preview = WakeWordParser.extractStandbyLivePreview(combined, wakeWord: "Abra"),
+                           preview.isEmpty,
+                           snap.lastEouProbability != nil {
+                            eouFired = true
+                        }
+                    }
+                }
+            )
+
+            // Push 160 ms chunks; 2 chunks (320 ms, matching the 0.30 s fast timer) after
+            // first EOU on bare wake, engage and invoke `restartSessionFromLastEou`.
+            let step = 2560
+            var off = 0
+            while off < samples.count {
+                let end = min(off + step, samples.count)
+                rt.pushAudio(Array(samples[off..<end]), sessionToken: tok)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                if eouFired && !engaged {
+                    chunksAfterEou += 1
+                    if chunksAfterEou >= 2 {
+                        engaged = true
+                        rt.restartSessionFromLastEou(sessionToken: tok)
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                    }
+                }
+                off = end
+            }
+            let finSem = DispatchSemaphore(value: 0)
+            var tailText = ""
+            rt.finishSession(sessionToken: tok) { t in
+                tailText = t
+                finSem.signal()
+            }
+            finSem.wait()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if !tailText.isEmpty { commits.append(tailText) }
+            let joined = commits.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            print("replay \(file): engaged=\(engaged) out=\(joined.debugDescription)")
+            precondition(engaged, "bare-wake fast path did not engage on \(file)")
+            // Verify the first word of the command survived intact (no cut-off, no leaked "Hey Abra")
+            let low = joined.lowercased()
+            precondition(!low.contains("hey abra"), "wake prefix leaked on \(file): \(joined)")
+            precondition(
+                low.hasPrefix("fix") || low.hasPrefix("what"),
+                "command start truncated on \(file): \(joined)"
+            )
+        }
+        print("wake pause-replay self-checks passed (\(files.count) fixtures) ✔")
     }
 
     private static func makeSampleStore() -> AbraStore {

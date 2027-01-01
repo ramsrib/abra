@@ -411,14 +411,28 @@ final class TinyASRRuntime {
     private var committedWords: [String] = []
     private var partialWords: [String] = []
     private var lastEou: Double?
+    private var postEouAudio: [[Float]] = []
+    private var postEouSampleCount: Int = 0
+    private let maxPostEouSamples: Int = 40_000 // ~2.5s @ 16kHz
+    private var sessionLanguage: String = "en"
+    private var sessionHotwords: [String] = []
+    private var sessionBeam: UInt32 = 4
     private var activeSessionToken: Int = 0
+    private var activeSessionGeneration: Int = 0
     private var queueActiveToken: Int = 0
+    private var queueActiveGeneration: Int = 0
     private var onStreamUpdate: ((TinyASRStreamSnapshot) -> Void)?
     private var onStreamCommit: ((String, Double?) -> Void)?
     private var _isLoaded = false
     private var _loadMs: Double = 0
     private var _supportedLanguages: Set<String> = []
     private let stateLock = NSLock()
+
+    private func isCurrentCallback(token: Int, generation: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return token == activeSessionToken && generation == activeSessionGeneration
+    }
 
     var isLoaded: Bool {
         stateLock.lock()
@@ -532,10 +546,14 @@ final class TinyASRRuntime {
             #endif
             committedWords.removeAll()
             partialWords.removeAll()
+            postEouAudio.removeAll()
+            postEouSampleCount = 0
             lastEou = nil
             onStreamUpdate = nil
             onStreamCommit = nil
             stateLock.lock()
+            activeSessionToken += 1
+            activeSessionGeneration += 1
             _isLoaded = false
             _supportedLanguages = []
             stateLock.unlock()
@@ -552,7 +570,9 @@ final class TinyASRRuntime {
     ) -> Int {
         stateLock.lock()
         activeSessionToken += 1
+        activeSessionGeneration += 1
         let token = activeSessionToken
+        let gen = activeSessionGeneration
         stateLock.unlock()
 
         queue.async { [self] in
@@ -562,8 +582,14 @@ final class TinyASRRuntime {
                 activeSession = nil
             }
             queueActiveToken = token
+            queueActiveGeneration = gen
+            sessionLanguage = language
+            sessionHotwords = hotwords
+            sessionBeam = beam
             committedWords.removeAll(keepingCapacity: true)
             partialWords.removeAll(keepingCapacity: true)
+            postEouAudio.removeAll(keepingCapacity: true)
+            postEouSampleCount = 0
             lastEou = nil
             onStreamUpdate = onUpdate
             onStreamCommit = onCommit
@@ -584,6 +610,62 @@ final class TinyASRRuntime {
             #endif
         }
         return token
+    }
+
+    /// Restart the active TinyASR session cleanly while keeping the same `sessionToken`
+    /// (so in-flight `pushAudio` calls never drop chunks) and replaying any audio captured
+    /// starting at the chunk that produced the first `eou` on the current open partial.
+    /// Increments the internal generation so pre-restart main-queue callbacks are dropped.
+    func restartSessionFromLastEou(sessionToken: Int) {
+        stateLock.lock()
+        guard sessionToken == activeSessionToken else {
+            stateLock.unlock()
+            return
+        }
+        activeSessionGeneration += 1
+        let newGen = activeSessionGeneration
+        stateLock.unlock()
+
+        queue.async { [self] in
+            #if ABRA_HAS_TINYASR
+            guard sessionToken == queueActiveToken, let m = models else { return }
+            let replayChunks = postEouAudio
+            if let old = activeSession {
+                tinyasr_session_free(old)
+                activeSession = nil
+            }
+            queueActiveGeneration = newGen
+            committedWords.removeAll(keepingCapacity: true)
+            partialWords.removeAll(keepingCapacity: true)
+            postEouAudio.removeAll(keepingCapacity: true)
+            postEouSampleCount = 0
+            lastEou = nil
+
+            var errBuf = [CChar](repeating: 0, count: 256)
+            let sess = sessionLanguage.withCString { langPtr in
+                tinyasr_session_new(m, langPtr, nil, sessionBeam, 0, &errBuf, errBuf.count)
+            }
+            guard let sess else { return }
+            if !sessionHotwords.isEmpty {
+                let joined = sessionHotwords.prefix(32).joined(separator: ", ")
+                joined.withCString { titlePtr in
+                    tinyasr_session_set_context(sess, titlePtr, nil, nil, 0.0)
+                }
+            }
+            activeSession = sess
+
+            for chunk in replayChunks where !chunk.isEmpty {
+                guard sessionToken == queueActiveToken, newGen == queueActiveGeneration else { break }
+                let rawPtr = chunk.withUnsafeBufferPointer { buf -> UnsafePointer<CChar>? in
+                    guard let base = buf.baseAddress else { return nil }
+                    return tinyasr_session_push(sess, base, buf.count)
+                }
+                if let rawPtr {
+                    applySessionEventsJSON(String(cString: rawPtr), pushedSamples: chunk)
+                }
+            }
+            #endif
+        }
     }
 
     /// Clear accumulated display text for a continuous hands-free session after a turn is pasted.
@@ -612,11 +694,6 @@ final class TinyASRRuntime {
                 return
             }
             queueActiveToken = 0
-            stateLock.lock()
-            if sessionToken == activeSessionToken {
-                activeSessionToken += 1
-            }
-            stateLock.unlock()
             var parts: [String] = []
             if !tailSamples.isEmpty {
                 let pushPtr = tailSamples.withUnsafeBufferPointer { buf -> UnsafePointer<CChar>? in
@@ -636,6 +713,8 @@ final class TinyASRRuntime {
             activeSession = nil
             committedWords.removeAll(keepingCapacity: true)
             partialWords.removeAll(keepingCapacity: true)
+            postEouAudio.removeAll(keepingCapacity: true)
+            postEouSampleCount = 0
             lastEou = nil
             onStreamUpdate = nil
             onStreamCommit = nil
@@ -656,7 +735,7 @@ final class TinyASRRuntime {
                 return tinyasr_session_push(sess, base, buf.count)
             }
             guard let rawPtr else { return }
-            applySessionEventsJSON(String(cString: rawPtr))
+            applySessionEventsJSON(String(cString: rawPtr), pushedSamples: samples)
             #endif
         }
     }
@@ -668,6 +747,7 @@ final class TinyASRRuntime {
             return
         }
         activeSessionToken += 1
+        activeSessionGeneration += 1
         stateLock.unlock()
 
         queue.async { [self] in
@@ -679,6 +759,8 @@ final class TinyASRRuntime {
             #endif
             committedWords.removeAll(keepingCapacity: true)
             partialWords.removeAll(keepingCapacity: true)
+            postEouAudio.removeAll(keepingCapacity: true)
+            postEouSampleCount = 0
             lastEou = nil
             onStreamUpdate = nil
             onStreamCommit = nil
@@ -782,19 +864,35 @@ final class TinyASRRuntime {
         return Self.cleanDisplay(words)
     }
 
-    private func applySessionEventsJSON(_ json: String) {
-        guard !json.isEmpty,
-              let data = json.data(using: .utf8),
+    private func applySessionEventsJSON(_ json: String, pushedSamples: [Float] = []) {
+        let hadPostEou = !postEouAudio.isEmpty
+        if json.isEmpty || json == "[]" {
+            // Even when TinyASR emits no JSON events for a chunk (e.g. start of resumed
+            // speech before the next decode step), keep buffering post-EOU audio so a
+            // bare-wake restart never loses the first syllable.
+            if hadPostEou && !pushedSamples.isEmpty {
+                appendPostEouChunk(pushedSamples)
+            }
+            return
+        }
+        guard let data = json.data(using: .utf8),
               let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               !events.isEmpty else {
+            if hadPostEou && !pushedSamples.isEmpty {
+                appendPostEouChunk(pushedSamples)
+            }
             return
         }
         var changed = false
+        var partialChanged = false
+        var sawEouThisBatch = false
+        var sawCommitOrReplace = false
         var newlyCommitted: [String] = []
         for ev in events {
             guard let type = ev["type"] as? String else { continue }
             switch type {
             case "commit":
+                sawCommitOrReplace = true
                 if let ws = ev["words"] as? [[String: Any]] {
                     let texts = ws.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
                     if !texts.isEmpty {
@@ -805,9 +903,11 @@ final class TinyASRRuntime {
                     }
                 }
             case "replace":
+                sawCommitOrReplace = true
                 if let ws = ev["words"] as? [[String: Any]] {
                     committedWords = ws.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
                     partialWords.removeAll(keepingCapacity: true)
+                    lastEou = nil
                     changed = true
                 }
             case "partial":
@@ -820,23 +920,47 @@ final class TinyASRRuntime {
                 }
                 if combined != partialWords {
                     partialWords = combined
+                    partialChanged = true
                     changed = true
                 }
             case "eou":
                 if let p = ev["p"] as? Double {
                     lastEou = p
+                    sawEouThisBatch = true
+                    changed = true
                 }
             default:
                 break
             }
         }
+        if partialChanged && !sawEouThisBatch {
+            lastEou = nil
+        }
+
+        // Maintain bounded post-EOU replay buffer for lossless bare-wake session restart.
+        if sawCommitOrReplace || (partialWords.isEmpty && committedWords.isEmpty) {
+            postEouAudio.removeAll(keepingCapacity: true)
+            postEouSampleCount = 0
+        } else if !pushedSamples.isEmpty {
+            if !hadPostEou && sawEouThisBatch {
+                postEouAudio = [pushedSamples]
+                postEouSampleCount = pushedSamples.count
+            } else if hadPostEou {
+                appendPostEouChunk(pushedSamples)
+            }
+        }
+
+        let cbToken = queueActiveToken
+        let cbGen = queueActiveGeneration
         if !newlyCommitted.isEmpty, let commitCb = onStreamCommit {
             let committedText = Self.cleanDisplay(newlyCommitted)
             let eou = lastEou
-            // Clear committed display words before emitting the snapshot so pasted text never flashes back.
+            // Clear committed display words & EOU before emitting the snapshot so pasted text never flashes back.
             committedWords.removeAll(keepingCapacity: true)
+            lastEou = nil
             if !committedText.isEmpty {
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isCurrentCallback(token: cbToken, generation: cbGen) else { return }
                     commitCb(committedText, eou)
                 }
             }
@@ -848,8 +972,17 @@ final class TinyASRRuntime {
             lastEouProbability: lastEou
         )
         let cb = onStreamUpdate
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrentCallback(token: cbToken, generation: cbGen) else { return }
             cb?(snap)
+        }
+    }
+
+    private func appendPostEouChunk(_ chunk: [Float]) {
+        postEouAudio.append(chunk)
+        postEouSampleCount += chunk.count
+        while postEouSampleCount > maxPostEouSamples && postEouAudio.count > 1 {
+            postEouSampleCount -= postEouAudio.removeFirst().count
         }
     }
 

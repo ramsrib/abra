@@ -43,12 +43,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var wakeState: WakeListeningState = .off
     private var wakeToken: Int?
     private var wakeSessionId: Int = 0
-    private var flushingWakeId: Int?
+    private var flushingWakeToken: Int?
+    private var suppressNextEngagedWakeChime = false
     private var processingCaptureId: Int?
     private var foregroundCaptureGen = 0
     private var hookGen = 0
     private var wakeStartRetryCount = 0
     private var wakeFollowUpTimer: DispatchWorkItem?
+    private var wakeBareEngageTimer: DispatchWorkItem?
+    private var wakeBareEngageIsFast = false
     private var wakeResumeWork: DispatchWorkItem?
     private var wakeReloadDebounce: DispatchWorkItem?
     private var wakePreviewShowing = false
@@ -1621,18 +1624,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private func cancelWakeBareEngageTimer() {
+        wakeBareEngageTimer?.cancel()
+        wakeBareEngageTimer = nil
+        wakeBareEngageIsFast = false
+    }
+
     private func suspendWakeForForegroundCapture() {
         wakeResumeWork?.cancel()
         wakeResumeWork = nil
         wakeFollowUpTimer?.cancel()
         wakeFollowUpTimer = nil
+        cancelWakeBareEngageTimer()
         wakeReloadDebounce?.cancel()
         wakeReloadDebounce = nil
-        flushingWakeId = nil
+        flushingWakeToken = nil
+        suppressNextEngagedWakeChime = false
         guard wakeState != .off else { return }
         wakeState = .off
         store.wakeState = .off
         wakePreviewShowing = false
+        slog("wake: standby stopped")
         syncHotkeyContinuousFlag()
         stopReflexTimer()
         if let tok = wakeToken {
@@ -1690,7 +1702,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wakeResumeWork = nil
         wakeFollowUpTimer?.cancel()
         wakeFollowUpTimer = nil
-        flushingWakeId = nil
+        cancelWakeBareEngageTimer()
+        flushingWakeToken = nil
+        suppressNextEngagedWakeChime = false
         stopReflexTimer()
         if let tok = wakeToken {
             wakeToken = nil
@@ -1706,6 +1720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wakePreviewShowing = false
         syncHotkeyContinuousFlag()
         restoreRestingIcon()
+        slog("wake: standby started (lang=\(lang))")
 
         if announce {
             hud.showAction(icon: "ear", label: "Wake standby · \"Hey \(store.effectiveWakeWord)\"", returnToHandsFree: false)
@@ -1727,39 +1742,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return
             }
             wakeStartRetryCount = 0
-
-            let hotwords = wakeHotwordList()
-            let tok = tinyAsr.beginSession(
-                language: lang,
-                hotwords: hotwords,
-                beam: 4,
-                onCommit: { [weak self] committedText, _ in
-                    guard let self else { return }
-                    if self.flushingWakeId == id {
-                        self.handleEngagedUtterance(committedText, fromFlush: true)
-                        return
-                    }
-                    guard self.captureId == id, self.wakeState != .off else { return }
-                    self.handleWakeCommit(committedText, sessionId: id)
-                },
-                onUpdate: { [weak self] snap in
-                    guard let self, self.captureId == id, self.wakeState != .off else { return }
-                    self.handleWakeUpdate(snap, sessionId: id)
-                }
-            )
-            wakeToken = tok
-
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-            timer.schedule(deadline: .now() + 0.16, repeating: 0.16, leeway: .milliseconds(20))
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
-                let chunk = self.audio.drainReflexSamples(discardBuffer: true)
-                guard !chunk.isEmpty else { return }
-                self.tinyAsr.pushAudio(chunk, sessionToken: tok)
-            }
-            reflexTimer = timer
-            timer.resume()
+            startWakeTinyAsrSession(sessionId: id, language: lang)
         }
+    }
+
+    private func startWakeTinyAsrSession(sessionId id: Int, language lang: String) {
+        guard captureId == id, wakeState != .off else { return }
+        stopReflexTimer()
+        if let prevTok = wakeToken {
+            wakeToken = nil
+            tinyAsr.cancelSession(sessionToken: prevTok)
+        }
+        final class TokenBox: @unchecked Sendable { var token: Int = 0 }
+        let box = TokenBox()
+        let hotwords = wakeHotwordList()
+        let tok = tinyAsr.beginSession(
+            language: lang,
+            hotwords: hotwords,
+            beam: 4,
+            onCommit: { [weak self] committedText, _ in
+                guard let self else { return }
+                if self.flushingWakeToken == box.token {
+                    self.handleEngagedUtterance(committedText, fromFlush: true)
+                    return
+                }
+                guard self.captureId == id, self.wakeState != .off, self.wakeToken == box.token else { return }
+                self.handleWakeCommit(committedText, sessionId: id)
+            },
+            onUpdate: { [weak self] snap in
+                guard let self, self.captureId == id, self.wakeState != .off, self.wakeToken == box.token else { return }
+                self.handleWakeUpdate(snap, sessionId: id)
+            }
+        )
+        box.token = tok
+        wakeToken = tok
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + 0.16, repeating: 0.16, leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let chunk = self.audio.drainReflexSamples(discardBuffer: true)
+            guard !chunk.isEmpty else { return }
+            self.tinyAsr.pushAudio(chunk, sessionToken: tok)
+        }
+        reflexTimer = timer
+        timer.resume()
     }
 
     private func stopWakeStandby(reason: String?) {
@@ -1767,9 +1794,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wakeResumeWork = nil
         wakeFollowUpTimer?.cancel()
         wakeFollowUpTimer = nil
+        cancelWakeBareEngageTimer()
         wakeReloadDebounce?.cancel()
         wakeReloadDebounce = nil
-        flushingWakeId = nil
+        flushingWakeToken = nil
+        suppressNextEngagedWakeChime = false
         guard wakeState != .off else {
             restoreRestingIcon()
             if let reason, !handsFreeActive {
@@ -1784,6 +1813,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wakeState = .off
         store.wakeState = .off
         wakePreviewShowing = false
+        slog("wake: standby stopped")
         syncHotkeyContinuousFlag()
         stopReflexTimer()
         if let tok = wakeToken {
@@ -1802,10 +1832,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func enterWakeEngaged(announce: Bool) {
         guard wakeState != .off else { return }
+        cancelWakeBareEngageTimer()
         let wasStandby = (wakeState == .standby)
         wakeState = .engaged
         store.wakeState = .engaged
         wakePreviewShowing = false
+        slog("wake: engaged (announce=\(announce))")
         syncHotkeyContinuousFlag()
         hotkey.resetDoubleTap()
         restoreRestingIcon()
@@ -1824,10 +1856,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard wakeState == .engaged else { return }
         wakeFollowUpTimer?.cancel()
         wakeFollowUpTimer = nil
+        cancelWakeBareEngageTimer()
+        suppressNextEngagedWakeChime = false
+        slog("wake: returned to standby (flush=\(flush))")
 
         if flush, let tok = wakeToken {
-            let prevId = wakeSessionId
-            flushingWakeId = prevId
+            flushingWakeToken = tok
             wakeState = .off
             store.wakeState = .off
             wakePreviewShowing = false
@@ -1843,8 +1877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             tinyAsr.finishSession(sessionToken: tok, tailSamples: tailAudio) { [weak self] tail in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if self.flushingWakeId == prevId {
-                        self.flushingWakeId = nil
+                    if self.flushingWakeToken == tok {
+                        self.flushingWakeToken = nil
                     }
                     if !tail.isEmpty {
                         self.handleEngagedUtterance(tail, fromFlush: true)
@@ -1891,6 +1925,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func handleEngagedUtterance(_ text: String, fromFlush: Bool) {
+        let suppressChime = suppressNextEngagedWakeChime
+        suppressNextEngagedWakeChime = false
         let wakeWord = store.effectiveWakeWord
         if let control = WakeWordParser.parseEngagedControl(text, wakeWord: wakeWord) {
             switch control {
@@ -1903,7 +1939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             case .enterHandsFree:
                 tryEnterHandsFreeByVoice()
             case .wakeOnly:
-                if !fromFlush && store.soundsEnabled { playTone("voice-wake.wav") }
+                if !fromFlush && !suppressChime && store.soundsEnabled { playTone("voice-wake.wav") }
             case .addressed(let payload):
                 handleUtterance(payload, source: .wake, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
             case .ignored:
@@ -1933,24 +1969,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             guard store.livePreviewEnabled else { return }
             let editing = store.voiceEditingEnabled
-            let cleanC = VoiceCommandParser.cleanStreamingPreview(snap.committed, voiceEditingEnabled: editing)
-            let cleanP = VoiceCommandParser.cleanStreamingPreview(snap.partial, voiceEditingEnabled: editing)
+            var displayC = snap.committed
+            var displayP = snap.partial
+            if suppressNextEngagedWakeChime {
+                let combined = [displayC, displayP].filter { !$0.isEmpty }.joined(separator: " ")
+                if let stripped = WakeWordParser.extractStandbyLivePreview(combined, wakeWord: store.effectiveWakeWord) {
+                    displayC = ""
+                    displayP = stripped
+                }
+            }
+            let cleanC = VoiceCommandParser.cleanStreamingPreview(displayC, voiceEditingEnabled: editing)
+            let cleanP = VoiceCommandParser.cleanStreamingPreview(displayP, voiceEditingEnabled: editing)
             hud.updateLiveTranscript(committed: cleanC, partial: cleanP)
 
         case .standby:
-            guard store.livePreviewEnabled else { return }
             let combined = [snap.committed, snap.partial]
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             if let preview = WakeWordParser.extractStandbyLivePreview(combined, wakeWord: store.effectiveWakeWord) {
-                let clean = VoiceCommandParser.cleanStreamingPreview(preview, voiceEditingEnabled: store.voiceEditingEnabled)
-                wakePreviewShowing = true
-                hud.showWakePreview(partial: clean) { [audio = self.audio] in
-                    audio.currentLevel()
+                if preview.isEmpty {
+                    // Bare wake ("Hey Abra" / "Okay Abra" / "Abra,"): TinyASR's EOU head treats
+                    // greetings as open-ended (~2.9s silence timeout before commit). Once TinyASR's
+                    // VAD/EOU signals a pause, engage after 0.30s and restart the TinyASR session
+                    // while replaying any audio captured since that EOU so speakers who pause
+                    // 0.25-0.5s before their command never lose the start of their sentence.
+                    if snap.lastEouProbability != nil {
+                        if !wakeBareEngageIsFast {
+                            cancelWakeBareEngageTimer()
+                            wakeBareEngageIsFast = true
+                            let item = DispatchWorkItem { [weak self] in
+                                guard let self, self.captureId == sessionId, self.wakeState == .standby else { return }
+                                self.wakeBareEngageTimer = nil
+                                self.wakeBareEngageIsFast = false
+                                self.suppressNextEngagedWakeChime = true
+                                slog("wake: engaged (bare fast-path)")
+                                self.enterWakeEngaged(announce: true)
+                                if let tok = self.wakeToken {
+                                    self.tinyAsr.restartSessionFromLastEou(sessionToken: tok)
+                                }
+                            }
+                            wakeBareEngageTimer = item
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: item)
+                        }
+                    } else if wakeBareEngageTimer == nil {
+                        // Fallback when no EOU has arrived yet: engage WITHOUT restarting the
+                        // session so an in-progress utterance is never cut off; suppress a
+                        // duplicate chime if the later commit is a bare "Hey Abra."
+                        wakeBareEngageIsFast = false
+                        let item = DispatchWorkItem { [weak self] in
+                            guard let self, self.captureId == sessionId, self.wakeState == .standby else { return }
+                            self.wakeBareEngageTimer = nil
+                            self.wakeBareEngageIsFast = false
+                            self.suppressNextEngagedWakeChime = true
+                            slog("wake: engaged (bare fallback)")
+                            self.enterWakeEngaged(announce: true)
+                        }
+                        wakeBareEngageTimer = item
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+                    }
+                } else {
+                    // Speaker continued straight into an addressed utterance ("Hey Abra, fix the tests").
+                    cancelWakeBareEngageTimer()
                 }
-            } else if wakePreviewShowing {
-                wakePreviewShowing = false
-                hud.hide()
+                if store.livePreviewEnabled {
+                    let clean = VoiceCommandParser.cleanStreamingPreview(preview, voiceEditingEnabled: store.voiceEditingEnabled)
+                    wakePreviewShowing = true
+                    hud.showWakePreview(partial: clean) { [audio = self.audio] in
+                        audio.currentLevel()
+                    }
+                }
+            } else {
+                cancelWakeBareEngageTimer()
+                if wakePreviewShowing {
+                    wakePreviewShowing = false
+                    hud.hide()
+                }
             }
 
         case .off:
@@ -1960,6 +2053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func handleWakeCommit(_ committedText: String, sessionId: Int) {
         guard captureId == sessionId, wakeState != .off else { return }
+        cancelWakeBareEngageTimer()
         let wakeWord = store.effectiveWakeWord
 
         switch wakeState {
