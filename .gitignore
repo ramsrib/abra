@@ -11,3 +11,6 @@ clips/
 vocab.local.toml
 .env
 dist/
+shells/mac/Vendor/libtinyasr.a
+shells/mac/Vendor/libtinyasr.a.tmp
+shells/mac/Vendor/.tinyasr.stamp

@@ -458,11 +458,13 @@ def handle_request(
         if sr != SAMPLE_RATE:
             raise ValueError(f"expected {SAMPLE_RATE}Hz wav, got {sr}")
         now = time.time()
+        sec_text = str(req.get("secondary_transcript") or "").strip() or None
         result = engine.process_clip(
             audio,
             req.get("started", now),
             req.get("ended", now),
             defer_watch=bool(req.get("confirm_paste", False)),
+            secondary_transcript=sec_text,
         )
         return {
             "id": rid,
@@ -536,6 +538,7 @@ def handle_request(
             raise ValueError(f"unknown stream_id: {sid!r}")
         now = time.time()
         sr_res = sess.finish()
+        sec_text = str(req.get("secondary_transcript") or "").strip() or None
         result = engine.process_clip(
             sr_res.audio,
             sess.started,
@@ -543,6 +546,7 @@ def handle_request(
             defer_watch=bool(req.get("confirm_paste", False)),
             pre_transcribed_raw=sr_res.raw_text,
             pre_stt_ms=sr_res.tail_stt_ms,
+            secondary_transcript=sec_text,
         )
         return {
             "id": rid,

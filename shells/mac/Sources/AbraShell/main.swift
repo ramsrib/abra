@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let store = AbraStore()
     nonisolated private let engineClient = EngineClient()
     nonisolated private let audio = AudioCapture()
+    nonisolated private let tinyAsr = TinyASRRuntime()
     private let hotkey = HotkeyTap()
     nonisolated private let work = DispatchQueue(label: "abra.transcribe")
 
@@ -31,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var captureFailed = false
     private var currentStreamId: String?
     private var streamTimer: DispatchSourceTimer?
+    private var reflexTimer: DispatchSourceTimer?
+    private var activeReflexToken: Int?
     private var learningPollTimer: Timer?
     private var learningIdleTimer: Timer?
     private var learningPollInFlight = false
@@ -70,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         wireStoreCallbacks()
         setIcon("hourglass", help: "abra: setting up…")
+        initTinyAsr()
 
         if !FileManager.default.fileExists(
             atPath: repoRoot.appendingPathComponent("pyproject.toml").path) {
@@ -924,8 +928,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         hotkey.onPress = { [self] in
-            guard store.engineReady else { return }
+            let canFastDictate = store.reflexMode == .fast && activeTinyAsrLanguage() != nil
+            guard store.engineReady || canFastDictate else { return }
             stopStreamTimer()
+            stopReflexTimer()
             captureId += 1
             let id = captureId
             let startedAt = Date().timeIntervalSince1970
@@ -944,8 +950,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     return
                 }
                 guard recording else { return }
-                if store.streamingEnabled {
+                if store.engineReady && store.streamingEnabled && store.reflexMode != .fast {
                     beginStream(id: id, started: startedAt)
+                }
+                if let lang = activeTinyAsrLanguage(), store.reflexMode != .accurate {
+                    beginReflexStream(id: id, language: lang)
                 }
                 // Delay start tone & HUD past 120ms so hotkey combos stay completely silent/invisible.
                 let cue = DispatchWorkItem { [self] in
@@ -967,6 +976,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pendingStartTone?.cancel()
             pendingStartTone = nil
             stopStreamTimer()
+            stopReflexTimer()
+            if let tok = activeReflexToken {
+                activeReflexToken = nil
+                tinyAsr.cancelSession(sessionToken: tok)
+            }
             hud.hide()
             let sid = currentStreamId
             currentStreamId = nil
@@ -988,6 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pendingStartTone?.cancel()
             pendingStartTone = nil
             stopStreamTimer()
+            stopReflexTimer()
             if startTonePlayed && store.soundsEnabled {
                 playTone("record-stop.wav")
             }
@@ -996,8 +1011,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let id = captureId
             let sid = currentStreamId
             currentStreamId = nil
+            let reflexTok = activeReflexToken
+            activeReflexToken = nil
             audio.disarm(minSeconds: 0.4) { [self] remaining, all, tooShort in
                 if tooShort {
+                    if let tok = reflexTok {
+                        tinyAsr.cancelSession(sessionToken: tok)
+                    }
                     hud.hide()
                     if let sid {
                         work.async { [self] in
@@ -1012,11 +1032,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                     return
                 }
-                guard store.engineReady else {
+                let canFastDictate = store.reflexMode == .fast && activeTinyAsrLanguage() != nil
+                guard store.engineReady || canFastDictate else {
+                    if let tok = reflexTok {
+                        tinyAsr.cancelSession(sessionToken: tok)
+                    }
                     hud.hide()
                     return
                 }
-                finishCapture(streamId: sid, remaining: remaining, all: all,
+                finishCapture(streamId: sid, reflexToken: reflexTok, remaining: remaining, all: all,
                               started: started, ended: ended, id: id)
             }
         }
@@ -1052,13 +1076,301 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         streamTimer = nil
     }
 
-    private func finishCapture(streamId: String?, remaining: [Float], all: [Float],
-                               started: TimeInterval, ended: TimeInterval, id: Int) {
-        if isCurrent(id) {
-            setIcon("waveform", help: "abra: transcribing…")
-            hud.showProcessing(repairActive: store.status.repairProvider != "none")
+    private func initTinyAsr() {
+        store.tinyAsrInstalled = tinyAsr.modelManager.isInstalled
+        store.onDownloadTinyAsr = { [weak self] force in
+            self?.downloadTinyAsrModels(forceRedownload: force)
         }
+        store.onReflexModeChanged = { [weak self] mode in
+            guard let self else { return }
+            if mode == .accurate {
+                self.tinyAsr.unload()
+                self.store.tinyAsrLoaded = false
+            } else {
+                self.loadTinyAsrIfNeeded()
+            }
+        }
+        if store.tinyAsrInstalled && store.reflexMode != .accurate {
+            loadTinyAsrIfNeeded()
+        }
+    }
+
+    private func activeTinyAsrLanguage() -> String? {
+        guard tinyAsr.isLoaded else { return nil }
+        let raw = store.configLoaded
+            ? store.config.sttLanguage
+            : (UserDefaults.standard.string(forKey: "last_stt_language") ?? store.config.sttLanguage)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = trimmed.isEmpty ? "en" : trimmed
+        return tinyAsr.resolveLanguage(lang)
+    }
+
+    private func loadTinyAsrIfNeeded() {
+        guard TinyASRRuntime.isCompiledIn, tinyAsr.modelManager.isInstalled else { return }
+        tinyAsr.loadIfInstalled { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let ms):
+                    self.store.tinyAsrLoaded = true
+                    self.store.tinyAsrLoadMs = ms
+                    self.store.tinyAsrError = nil
+                    slog("tinyasr: loaded in \(Int(ms.rounded()))ms")
+                    if !self.store.engineReady && self.store.reflexMode == .fast {
+                        self.store.engineStateLabel = "Ready (Fast)"
+                        self.setIcon("mic", help: "abra: ready (Fast CPU)")
+                    }
+                case .failure(let err):
+                    self.store.tinyAsrLoaded = false
+                    self.store.tinyAsrError = err.localizedDescription
+                    slog("tinyasr: load failed: \(err.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func downloadTinyAsrModels(forceRedownload: Bool = false) {
+        guard !store.tinyAsrDownloading else { return }
+        if forceRedownload {
+            tinyAsr.unload()
+            store.tinyAsrLoaded = false
+        }
+        store.tinyAsrDownloading = true
+        store.tinyAsrDownloadProgress = 0
+        store.tinyAsrDownloadLabel = "Starting download…"
+        store.tinyAsrError = nil
+        tinyAsr.modelManager.downloadAll(
+            forceRedownload: forceRedownload,
+            progress: { [weak self] frac, label in
+                DispatchQueue.main.async {
+                    self?.store.tinyAsrDownloadProgress = frac
+                    self?.store.tinyAsrDownloadLabel = label
+                }
+            },
+            completion: { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.store.tinyAsrDownloading = false
+                    switch result {
+                    case .success:
+                        self.store.tinyAsrInstalled = true
+                        self.store.tinyAsrDownloadProgress = 1
+                        self.store.tinyAsrError = nil
+                        if self.store.reflexMode == .accurate {
+                            self.store.reflexMode = .dual
+                        }
+                        self.loadTinyAsrIfNeeded()
+                        self.store.showToast("TinyASR installed — live captions ready")
+                    case .failure(let err):
+                        self.store.tinyAsrError = err.localizedDescription
+                        slog("tinyasr: download failed: \(err.localizedDescription)")
+                    }
+                }
+            }
+        )
+    }
+
+    private func hotwordList() -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for r in store.dictRules {
+            let term = r.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !term.isEmpty && seen.insert(term.lowercased()).inserted {
+                out.append(term)
+            }
+        }
+        return out
+    }
+
+    private func beginReflexStream(id: Int, language: String) {
+        stopReflexTimer()
+        let showLive = store.livePreviewEnabled
+        let hotwords = hotwordList()
+        let tok = tinyAsr.beginSession(language: language, hotwords: hotwords, beam: 4) { [weak self] snap in
+            guard let self, self.recording, self.captureId == id, showLive else { return }
+            self.hud.updateLiveTranscript(committed: snap.committed, partial: snap.partial)
+        }
+        activeReflexToken = tok
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + 0.16, repeating: 0.16, leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let chunk = self.audio.drainReflexSamples()
+            guard !chunk.isEmpty else { return }
+            self.tinyAsr.pushAudio(chunk, sessionToken: tok)
+        }
+        reflexTimer = timer
+        timer.resume()
+    }
+
+    private func stopReflexTimer() {
+        reflexTimer?.cancel()
+        reflexTimer = nil
+    }
+
+    private func applyLocalDictionaryRules(_ text: String, rules: [DictRule]) -> String {
+        guard !text.isEmpty, !rules.isEmpty else { return text }
+        let sorted = rules.sorted { $0.heard.count > $1.heard.count }
+        var out = text
+        for rule in sorted {
+            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: rule.heard) + "\\b"
+            if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                let escapedRepl = NSRegularExpression.escapedTemplate(for: rule.replacement)
+                out = rx.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: escapedRepl)
+            }
+        }
+        return out
+    }
+
+    private final class SecondaryResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var closed = false
+        private var value: String?
+
+        func store(_ text: String?) {
+            lock.lock()
+            if !closed { value = text }
+            lock.unlock()
+        }
+
+        func closeAndTake() -> String? {
+            lock.lock()
+            closed = true
+            let out = value
+            lock.unlock()
+            return out
+        }
+    }
+
+    private func finishCapture(streamId: String?, reflexToken: Int?, remaining: [Float], all: [Float],
+                               started: TimeInterval, ended: TimeInterval, id: Int) {
+        let mode = store.reflexMode
+        let tinyLang = activeTinyAsrLanguage()
+        let useFastOnly = tinyLang != nil && (mode == .fast || !store.engineReady)
+        let repairActive = store.status.repairProvider != "none"
+        let useDual = tinyLang != nil && mode == .dual && store.engineReady && repairActive
+        let hotwords = hotwordList()
+        let dictSnapshot = store.dictRules
+
+        if isCurrent(id) {
+            setIcon("waveform", help: useFastOnly ? "abra: transcribing (Fast)…" : "abra: transcribing…")
+            hud.showProcessing(repairActive: !useFastOnly && repairActive)
+        }
+
+        if useFastOnly, let lang = tinyLang {
+            tinyAsr.finishAndDecodePTT(
+                allSamples: all,
+                sessionToken: reflexToken,
+                language: lang,
+                hotwords: hotwords,
+                beam: 4
+            ) { [self] res in
+                DispatchQueue.main.async { [self] in
+                    guard let res, !res.text.isEmpty else {
+                        // Fall back to MLX if available instead of silently losing a quiet/short clip.
+                        if store.engineReady {
+                            finishWithEngine(
+                                streamId: streamId,
+                                remaining: remaining,
+                                all: all,
+                                started: started,
+                                ended: ended,
+                                id: id,
+                                dualSem: nil,
+                                dualBox: nil
+                            )
+                            return
+                        }
+                        if isCurrent(id) {
+                            setIcon("mic", help: "abra: ready (heard nothing)")
+                            hud.hide()
+                        }
+                        return
+                    }
+                    let finalText = applyLocalDictionaryRules(res.text, rules: dictSnapshot)
+                    let ms = Int(res.ms.rounded())
+                    let abraFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        == Bundle.main.bundleIdentifier
+                    if !isCurrent(id) || abraFrontmost {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(finalText, forType: .string)
+                        if isCurrent(id) {
+                            setIcon("mic", help: "abra: copied (Fast \(ms)ms)")
+                            hud.showDone(summary: "Copied")
+                            store.showToast("Copied transcript — switch app to paste")
+                        }
+                    } else {
+                        setIcon("mic", help: "abra: ready (Fast \(ms)ms) — \(finalText)")
+                        hud.showDone(summary: "Done")
+                        pasteAtCursor(finalText)
+                    }
+                }
+            }
+            return
+        }
+
+        var dualSem: DispatchSemaphore? = nil
+        var dualBox: SecondaryResultBox? = nil
+        if useDual, let lang = tinyLang {
+            // Start CPU decode immediately on release (before `work.async`) so it overlaps MLX streaming.
+            let sem = DispatchSemaphore(value: 0)
+            let box = SecondaryResultBox()
+            dualSem = sem
+            dualBox = box
+            tinyAsr.finishAndDecodePTT(
+                allSamples: all,
+                sessionToken: reflexToken,
+                language: lang,
+                hotwords: hotwords,
+                beam: 4
+            ) { res in
+                if let res, !res.text.isEmpty {
+                    box.store(res.text)
+                }
+                sem.signal()
+            }
+        } else if let tok = reflexToken {
+            // Tear down live streaming session without running an unused Dual PTT decode.
+            tinyAsr.cancelSession(sessionToken: tok)
+        }
+
+        finishWithEngine(
+            streamId: streamId,
+            remaining: remaining,
+            all: all,
+            started: started,
+            ended: ended,
+            id: id,
+            dualSem: dualSem,
+            dualBox: dualBox
+        )
+    }
+
+    private func finishWithEngine(
+        streamId: String?,
+        remaining: [Float],
+        all: [Float],
+        started: TimeInterval,
+        ended: TimeInterval,
+        id: Int,
+        dualSem: DispatchSemaphore?,
+        dualBox: SecondaryResultBox?
+    ) {
         work.async { [self] in
+            var cachedSecondary: String? = nil
+            var dualConsumed = false
+            func resolveSecondary() -> String? {
+                if !dualConsumed {
+                    dualConsumed = true
+                    if let dualSem { _ = dualSem.wait(timeout: .now() + 0.25) }
+                    cachedSecondary = dualBox?.closeAndTake()
+                }
+                return cachedSecondary
+            }
+
             var resp: [String: Any]?
             if let sid = streamId, activeStreamId == sid {
                 if !remaining.isEmpty {
@@ -1070,7 +1382,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 if activeStreamId == sid {
                     activeStreamId = nil
-                    let endResp = engineClient.streamEnd(streamId: sid, ended: ended, confirmPaste: true)
+                    let endResp = engineClient.streamEnd(
+                        streamId: sid,
+                        ended: ended,
+                        confirmPaste: true,
+                        secondaryTranscript: resolveSecondary()
+                    )
                     if endResp?["ok"] as? Bool == true {
                         resp = endResp
                     } else {
@@ -1080,7 +1397,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if resp == nil {
                 if let wav = audio.writeWavToTemp(all, minSeconds: 0.4) {
-                    resp = engineClient.transcribe(wav: wav, started: started, ended: ended, confirmPaste: true)
+                    resp = engineClient.transcribe(
+                        wav: wav,
+                        started: started,
+                        ended: ended,
+                        confirmPaste: true,
+                        secondaryTranscript: resolveSecondary()
+                    )
                     try? FileManager.default.removeItem(at: wav)
                 }
             }

@@ -2853,6 +2853,105 @@ class Milestone4LoraAndEvalTests(unittest.TestCase):
             "Sidebar.swift must not wrap fixed navigation items in ScrollView (causes vertical centering and hit-test desync in full-size-content-view split items)",
         )
 
+    def test_dual_asr_secondary_transcript_prompt_and_protocol(self):
+        from abra.engine.repair import build_repair_prompt
+
+        # Omitted when empty or word-for-word equivalent (ignoring case/punctuation)
+        p_same = build_repair_prompt("Hello, world!", secondary_text="hello world")
+        self.assertNotIn("Alternate ASR:", p_same)
+        p_empty = build_repair_prompt("Hello world", secondary_text="   ")
+        self.assertNotIn("Alternate ASR:", p_empty)
+
+        # Included when alternate ASR offers a different acoustic read
+        p_diff = build_repair_prompt(
+            "Use Gemini Decision Tool",
+            secondary_text="Use Gemini decision 2",
+        )
+        self.assertIn("Raw:\nUse Gemini Decision Tool", p_diff)
+        self.assertIn("Alternate ASR:\nUse Gemini decision 2", p_diff)
+
+        # End-to-end through serve.handle_request (transcribe + stream_end)
+        seen_secondary: list[str | None] = []
+
+        class CaptureRepair:
+            provider_name = "mock"
+            model = "mock-1"
+
+            def repair(
+                self,
+                raw_text,
+                *,
+                context=None,
+                corrections=None,
+                vocab_terms=None,
+                max_context_chars=1200,
+                secondary_text=None,
+            ):
+                seen_secondary.append(secondary_text)
+                return secondary_text or raw_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wav_path = tmp_path / "clip.wav"
+            audio = np.ones(16_000, dtype=np.float32) * 0.05
+            import soundfile as sf
+            sf.write(wav_path, audio, 16_000)
+
+            store = Store(tmp_path)
+            user_vocab = tmp_path / "user.toml"
+            user_vocab.write_text('[replace]\n"a bra" = "abra"\n', encoding="utf-8")
+            eng = Engine(
+                config=AbraConfig(),
+                stt=FakeStt("hello a bra tool"),
+                dictionary=Dictionary(Path("/dev/null"), user_vocab),
+                context_provider=NullContextProvider(),
+                repair=CaptureRepair(),
+                store=store,
+                keep_warm=False,
+            )
+
+            r_tx = handle_request(
+                eng,
+                {
+                    "id": 1,
+                    "cmd": "transcribe",
+                    "wav": str(wav_path),
+                    "secondary_transcript": "hello a bra 2",
+                },
+            )
+            self.assertTrue(r_tx["ok"])
+            # Dictionary rules also apply to secondary_transcript before repair
+            self.assertEqual(seen_secondary[-1], "hello abra 2")
+            self.assertEqual(r_tx["text"], "hello abra 2")
+
+            streams: dict = {}
+            handle_request(eng, {"id": 2, "cmd": "stream_start", "stream_id": "dual1"}, streams=streams)
+            handle_request(
+                eng,
+                {
+                    "id": 3,
+                    "cmd": "stream_chunk",
+                    "stream_id": "dual1",
+                    "format": "f32",
+                    "pcm_b64": base64.b64encode(audio.tobytes()).decode(),
+                },
+                streams=streams,
+            )
+            r_end = handle_request(
+                eng,
+                {
+                    "id": 4,
+                    "cmd": "stream_end",
+                    "stream_id": "dual1",
+                    "secondary_transcript": "streamed alt 2",
+                },
+                streams=streams,
+            )
+            self.assertTrue(r_end["ok"])
+            self.assertEqual(seen_secondary[-1], "streamed alt 2")
+            self.assertEqual(r_end["text"], "streamed alt 2")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

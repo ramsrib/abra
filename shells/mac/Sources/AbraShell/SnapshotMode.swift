@@ -34,9 +34,11 @@ enum SnapshotMode {
             appearance: .darkAqua
         )
 
-        // 1b) Floating Recording HUD pill over Light & Dark backdrops
+        // 1b) Floating Recording HUD pill (idle Listening + live streaming captions)
         store.hudPhase = .recording
         store.hudLevels = [0.45, 0.82, 1.0, 0.72, 0.40]
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         renderSwiftUI(
             RecordingHUDView(store: store)
                 .padding(14)
@@ -46,6 +48,29 @@ enum SnapshotMode {
             autoHeight: true,
             appearance: .aqua
         )
+
+        store.hudLiveCommitted = "Let's check the streaming latency"
+        store.hudLivePartial = "in the floating pill"
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 480, height: 74),
+            to: outDir.appendingPathComponent("hud-stream-light.png"),
+            autoHeight: true,
+            appearance: .aqua
+        )
+        renderSwiftUI(
+            RecordingHUDView(store: store)
+                .padding(14)
+                .background(AbraTheme.canvas),
+            size: NSSize(width: 480, height: 74),
+            to: outDir.appendingPathComponent("hud-stream-dark.png"),
+            autoHeight: true,
+            appearance: .darkAqua
+        )
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
 
         // 2) Unified Main Window across ALL panes (Light & Dark)
         let panesToCapture: [(Pane, String, NSAppearance.Name)] = [
@@ -101,6 +126,11 @@ enum SnapshotMode {
     private static func makeSampleStore() -> AbraStore {
         let s = AbraStore()
         s.engineReady = true
+        s.tinyAsrInstalled = true
+        s.tinyAsrLoaded = true
+        s.tinyAsrLoadMs = 64
+        s.reflexMode = .dual
+        s.livePreviewEnabled = true
         s.reviewedThisSession = 12
         s.reviewTotal = 148
         s.recentTotal = 342

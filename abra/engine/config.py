@@ -690,6 +690,7 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
 
     stt_backend = str(s.get("backend", cfg.stt.backend))
     stt_model = str(s.get("model", _default_model_for_backend(stt_backend)))
+    stt_language = str(s.get("language", cfg.stt.language))
     stt_adapter = str(s.get("adapter", cfg.stt.adapter))
     stt_keep_warm = _tb(s, "keep_warm", True)
 
@@ -739,6 +740,7 @@ def sanitized_config_dict(cfg: AbraConfig, *, config_path: Path | None = None) -
         "minimal": _tb(raw, "minimal", False),
         "stt_backend": stt_backend,
         "stt_model": stt_model,
+        "stt_language": stt_language,
         "stt_adapter": stt_adapter,
         "stt_keep_warm": stt_keep_warm,
         "repair_enabled": rep_enabled,

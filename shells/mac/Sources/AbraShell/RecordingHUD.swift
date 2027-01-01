@@ -25,9 +25,14 @@ struct RecordingHUDView: View {
                     }
                     .frame(height: 14)
 
-                    Text("Listening")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(AbraTheme.chalk)
+                    if store.hudLiveCommitted.isEmpty && store.hudLivePartial.isEmpty {
+                        Text("Listening")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(AbraTheme.chalk)
+                    } else {
+                        liveTranscriptLabel
+                            .frame(maxWidth: 420, alignment: .leading)
+                    }
                 }
                 .padding(.horizontal, 13)
                 .padding(.vertical, 6.5)
@@ -80,11 +85,37 @@ struct RecordingHUDView: View {
         .padding(.bottom, 6) // matches bottom edge inset so the pill sits cleanly near the bottom bezel
     }
 
+    private var liveTranscriptLabel: some View {
+        let committed = store.hudLiveCommitted
+        let partial = store.hudLivePartial
+        var attr = AttributedString()
+        if !committed.isEmpty {
+            var c = AttributedString(committed)
+            c.foregroundColor = AbraTheme.chalk
+            attr.append(c)
+        }
+        if !partial.isEmpty {
+            if !committed.isEmpty {
+                var sp = AttributedString(" ")
+                sp.foregroundColor = AbraTheme.chalk
+                attr.append(sp)
+            }
+            var p = AttributedString(partial)
+            p.foregroundColor = AbraTheme.chalk.opacity(0.62)
+            attr.append(p)
+        }
+        return Text(attr)
+            .font(.system(size: 12, weight: .medium))
+            .lineLimit(1)
+            .truncationMode(.head)
+    }
+
     private var pillBackground: some View {
-        Capsule()
+        let shape = Capsule(style: .circular)
+        return shape
             .fill(AbraTheme.obsidian)
             .overlay(
-                Capsule()
+                shape
                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
             )
             .shadow(color: Color.black.opacity(0.32), radius: 14, y: 6)
@@ -125,13 +156,25 @@ final class RecordingHUDController {
         hideWork?.cancel()
         hideWork = nil
         lockedScreen = resolveCurrentScreen()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         store.hudPhase = .recording
         presentPanel()
         startMeter(levelProvider: levelProvider)
     }
 
+    func updateLiveTranscript(committed: String, partial: String) {
+        guard store.hudEnabled, case .recording = store.hudPhase else { return }
+        guard store.hudLiveCommitted != committed || store.hudLivePartial != partial else { return }
+        store.hudLiveCommitted = committed
+        store.hudLivePartial = partial
+        presentPanel()
+    }
+
     func showProcessing(repairActive: Bool) {
         stopMeter()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         guard store.hudEnabled else { return }
         hideWork?.cancel()
         hideWork = nil
@@ -141,6 +184,8 @@ final class RecordingHUDController {
 
     func showDone(summary: String) {
         stopMeter()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         guard store.hudEnabled else { return }
         store.hudPhase = .done(summary: summary)
         presentPanel()
@@ -149,6 +194,8 @@ final class RecordingHUDController {
 
     func showError(_ message: String) {
         stopMeter()
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         guard store.hudEnabled else { return }
         store.hudPhase = .error(message: message)
         presentPanel()
@@ -160,6 +207,8 @@ final class RecordingHUDController {
         hideWork?.cancel()
         hideWork = nil
         lockedScreen = nil
+        store.hudLiveCommitted = ""
+        store.hudLivePartial = ""
         store.hudPhase = .hidden
         panel.orderOut(nil)
     }

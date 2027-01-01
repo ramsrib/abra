@@ -80,6 +80,15 @@ jobs:
           uv sync --frozen --python 3.12
           make test
 
+      - name: Build native TinyASR static library
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          ./scripts/build-tinyasr.sh
+
       - name: Version
         if: ${{ !inputs.verify }}
         env:

@@ -181,6 +181,7 @@ class Engine:
         defer_watch: bool = False,
         pre_transcribed_raw: str | None = None,
         pre_stt_ms: float | None = None,
+        secondary_transcript: str | None = None,
     ) -> ClipResult:
         idle_s = (
             round(started - self._prev_clip_ended, 1)
@@ -240,15 +241,29 @@ class Engine:
                 if self.memory is not None
                 else []
             )
+            sec_after_dict = (
+                self.dictionary.apply(secondary_transcript.strip())
+                if secondary_transcript and secondary_transcript.strip()
+                else ""
+            )
             rt0 = time.perf_counter()
             try:
-                candidate = self.repair.repair(
-                    after_dict,
-                    context=ctx,
-                    corrections=corrections,
-                    vocab_terms=self._vocab_terms(),
-                    max_context_chars=self.config.context.max_context_chars,
-                )
+                repair_kwargs: dict = {
+                    "context": ctx,
+                    "corrections": corrections,
+                    "vocab_terms": self._vocab_terms(),
+                    "max_context_chars": self.config.context.max_context_chars,
+                }
+                if sec_after_dict:
+                    from .memory import normalize_words
+                    if normalize_words(sec_after_dict) != normalize_words(after_dict):
+                        import inspect
+                        sig = inspect.signature(self.repair.repair)
+                        if "secondary_text" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            repair_kwargs["secondary_text"] = sec_after_dict
+                candidate = self.repair.repair(after_dict, **repair_kwargs)
                 repair_ms = (time.perf_counter() - rt0) * 1000
                 if candidate and candidate.strip():
                     final_text = candidate.strip()

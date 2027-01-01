@@ -464,6 +464,7 @@ struct EngineConfigInfo: Equatable {
     var minimal: Bool = false
     var sttBackend: String = "auto"
     var sttModel: String = "mlx-community/cohere-transcribe-2.0-8bit"
+    var sttLanguage: String = "en"
     var sttAdapter: String = ""
     var sttKeepWarm: Bool = true
     var repairEnabled: Bool = false
@@ -492,6 +493,10 @@ struct EngineConfigInfo: Equatable {
         self.minimal = d["minimal"] as? Bool ?? false
         self.sttBackend = d["stt_backend"] as? String ?? "auto"
         self.sttModel = d["stt_model"] as? String ?? "mlx-community/cohere-transcribe-2.0-8bit"
+        self.sttLanguage = d["stt_language"] as? String ?? "en"
+        if !self.sttLanguage.isEmpty {
+            UserDefaults.standard.set(self.sttLanguage, forKey: "last_stt_language")
+        }
         self.sttAdapter = d["stt_adapter"] as? String ?? ""
         self.sttKeepWarm = d["stt_keep_warm"] as? Bool ?? true
         self.repairEnabled = d["repair_enabled"] as? Bool ?? false
@@ -769,9 +774,35 @@ final class AbraStore: ObservableObject {
     // Live HUD state
     @Published var hudPhase: HudPhase = .hidden
     @Published var hudLevels: [CGFloat] = [0.15, 0.15, 0.15, 0.15, 0.15]
+    @Published var hudLiveCommitted: String = ""
+    @Published var hudLivePartial: String = ""
     @Published var toastMessage: String?
 
+    // Native TinyASR reflex layer state
+    let tinyAsrCompiledIn: Bool = TinyASRRuntime.isCompiledIn
+    @Published var tinyAsrInstalled: Bool = false
+    @Published var tinyAsrLoaded: Bool = false
+    @Published var tinyAsrLoadMs: Double = 0
+    @Published var tinyAsrDownloading: Bool = false
+    @Published var tinyAsrDownloadProgress: Double = 0
+    @Published var tinyAsrDownloadLabel: String = ""
+    @Published var tinyAsrError: String?
+
     // Shell preferences (UserDefaults)
+    @Published var reflexMode: ReflexMode = {
+        let raw = UserDefaults.standard.string(forKey: "reflex_mode") ?? ReflexMode.dual.rawValue
+        return ReflexMode(rawValue: raw) ?? .dual
+    }() {
+        didSet {
+            UserDefaults.standard.set(reflexMode.rawValue, forKey: "reflex_mode")
+            onReflexModeChanged?(reflexMode)
+        }
+    }
+    @Published var livePreviewEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "live_preview_enabled") as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(livePreviewEnabled, forKey: "live_preview_enabled") }
+    }
     @Published var hotkey: Hotkey = .saved {
         didSet {
             UserDefaults.standard.set(hotkey.rawValue, forKey: "hotkey")
@@ -828,6 +859,8 @@ final class AbraStore: ObservableObject {
     var onRunTeacherNow: ((@escaping (String?) -> Void) -> Void)?
     var onRunFinetuneNow: ((@escaping (String?) -> Void) -> Void)?
     var onRestartEngine: (() -> Void)?
+    var onDownloadTinyAsr: ((Bool) -> Void)?
+    var onReflexModeChanged: ((ReflexMode) -> Void)?
     var onQuit: (() -> Void)?
 
     private var toastClearTask: DispatchWorkItem?
@@ -1089,13 +1122,23 @@ final class EngineClient {
         }
     }
 
-    func transcribe(wav: URL, started: Double, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
-        request("transcribe", [
+    func transcribe(
+        wav: URL,
+        started: Double,
+        ended: Double,
+        confirmPaste: Bool = true,
+        secondaryTranscript: String? = nil
+    ) -> [String: Any]? {
+        var params: [String: Any] = [
             "wav": wav.path,
             "started": started,
             "ended": ended,
             "confirm_paste": confirmPaste,
-        ])
+        ]
+        if let sec = secondaryTranscript, !sec.isEmpty {
+            params["secondary_transcript"] = sec
+        }
+        return request("transcribe", params)
     }
 
     func pasteConfirmed(clipId: Int) -> [String: Any]? {
@@ -1115,12 +1158,21 @@ final class EngineClient {
         ])
     }
 
-    func streamEnd(streamId: String, ended: Double, confirmPaste: Bool = true) -> [String: Any]? {
-        request("stream_end", [
+    func streamEnd(
+        streamId: String,
+        ended: Double,
+        confirmPaste: Bool = true,
+        secondaryTranscript: String? = nil
+    ) -> [String: Any]? {
+        var params: [String: Any] = [
             "stream_id": streamId,
             "ended": ended,
             "confirm_paste": confirmPaste,
-        ])
+        ]
+        if let sec = secondaryTranscript, !sec.isEmpty {
+            params["secondary_transcript"] = sec
+        }
+        return request("stream_end", params)
     }
 
     func streamAbort(streamId: String) -> [String: Any]? {
@@ -1159,6 +1211,7 @@ final class AudioCapture {
                                           interleaved: false)!
     private var samples: [Float] = []
     private var streamedCount = 0
+    private var reflexStreamedCount = 0
     private var armed = false
     private let lock = NSLock()
 
@@ -1204,7 +1257,7 @@ final class AudioCapture {
     func arm(started: @escaping (Bool) -> Void) {
         clearLevel()
         run("start") { [self] in
-            lock.lock(); samples = []; streamedCount = 0; armed = true; lock.unlock()
+            lock.lock(); samples = []; streamedCount = 0; reflexStreamedCount = 0; armed = true; lock.unlock()
             let ok = (try? engine?.start()) != nil
             if !ok { slog("audio: engine failed to start for capture") }
             DispatchQueue.main.async { started(ok) }
@@ -1219,11 +1272,19 @@ final class AudioCapture {
         return chunk
     }
 
+    func drainReflexSamples() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        guard armed, samples.count > reflexStreamedCount else { return [] }
+        let chunk = Array(samples[reflexStreamedCount..<samples.count])
+        reflexStreamedCount = samples.count
+        return chunk
+    }
+
     func cancelCapture() {
         clearLevel()
         run("pause") { [self] in
             engine?.pause()
-            lock.lock(); armed = false; samples = []; streamedCount = 0; lock.unlock()
+            lock.lock(); armed = false; samples = []; streamedCount = 0; reflexStreamedCount = 0; lock.unlock()
         }
     }
 
@@ -1237,6 +1298,7 @@ final class AudioCapture {
             let rem = streamedCount < samples.count ? Array(samples[streamedCount..<samples.count]) : []
             samples = []
             streamedCount = 0
+            reflexStreamedCount = 0
             lock.unlock()
             let tooShort = Double(all.count) / AudioCapture.sampleRate < minSeconds
             DispatchQueue.main.async { completion(rem, all, tooShort) }

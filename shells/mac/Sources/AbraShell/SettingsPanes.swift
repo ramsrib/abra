@@ -417,6 +417,107 @@ struct SpeechSettingsPane: View {
                 }
             }
 
+            if store.tinyAsrCompiledIn {
+                AbraSection(
+                    label: "Live streaming & fast local ear",
+                    footer: tinyAsrFooter
+                ) {
+                    if !store.tinyAsrInstalled {
+                        AbraSettingsRow(
+                            icon: "bolt.fill",
+                            title: "TinyASR CPU engine",
+                            subtitle: store.tinyAsrDownloading
+                                ? store.tinyAsrDownloadLabel
+                                : "34 MB native CPU model for live captions in the pill, 60 ms startup, and Dual-ASR cross-check.",
+                            showDivider: store.tinyAsrError != nil
+                        ) {
+                            if store.tinyAsrDownloading {
+                                HStack(spacing: 8) {
+                                    ProgressView(value: store.tinyAsrDownloadProgress)
+                                        .frame(width: 96)
+                                        .tint(AbraTheme.ink)
+                                    Text("\(Int((store.tinyAsrDownloadProgress * 100).rounded()))%")
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(AbraTheme.ink2)
+                                        .frame(width: 34, alignment: .trailing)
+                                }
+                            } else {
+                                Button("Download (~34 MB)") {
+                                    store.onDownloadTinyAsr?(false)
+                                }
+                                .buttonStyle(AbraPrimaryButtonStyle(compact: true))
+                            }
+                        }
+
+                        if let err = store.tinyAsrError, !err.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11.5))
+                                Text(err)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(2)
+                            }
+                            .foregroundStyle(AbraTheme.ink2)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                        }
+                    } else if store.tinyAsrDownloading || (store.tinyAsrError != nil && !store.tinyAsrLoaded) {
+                        AbraSettingsRow(
+                            icon: store.tinyAsrDownloading ? "arrow.down.circle" : "exclamationmark.triangle",
+                            title: store.tinyAsrDownloading ? "Re-downloading TinyASR" : "TinyASR model could not load",
+                            subtitle: store.tinyAsrDownloading ? store.tinyAsrDownloadLabel : (store.tinyAsrError ?? ""),
+                            showDivider: false
+                        ) {
+                            if store.tinyAsrDownloading {
+                                HStack(spacing: 8) {
+                                    ProgressView(value: store.tinyAsrDownloadProgress)
+                                        .frame(width: 96)
+                                        .tint(AbraTheme.ink)
+                                    Text("\(Int((store.tinyAsrDownloadProgress * 100).rounded()))%")
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(AbraTheme.ink2)
+                                        .frame(width: 34, alignment: .trailing)
+                                }
+                            } else {
+                                Button("Re-download") {
+                                    store.onDownloadTinyAsr?(true)
+                                }
+                                .buttonStyle(AbraPrimaryButtonStyle(compact: true))
+                            }
+                        }
+                    } else {
+                        AbraSettingsRow(
+                            icon: "bolt.fill",
+                            title: "Voice mode",
+                            subtitle: store.reflexMode.summary,
+                            showDivider: store.reflexMode != .accurate
+                        ) {
+                            AbraMenuPicker(
+                                title: "Voice mode",
+                                options: ReflexMode.allCases,
+                                selection: $store.reflexMode,
+                                label: { $0.title },
+                                fillWidth: true
+                            )
+                            .frame(width: 224)
+                        }
+
+                        if store.reflexMode != .accurate {
+                            AbraSettingsRow(
+                                icon: "captions.bubble",
+                                title: "Live captions in pill",
+                                subtitle: "Show words in real time in the floating pill while you speak.",
+                                showDivider: false
+                            ) {
+                                Toggle("Live captions in pill", isOn: $store.livePreviewEnabled)
+                                    .labelsHidden()
+                                    .toggleStyle(AbraToggleStyle())
+                            }
+                        }
+                    }
+                }
+            }
+
             AbraSection(label: "AI cleanup", footer: cleanupPrivacySummary) {
                 AbraSettingsRow(
                     icon: "sparkles",
@@ -519,6 +620,22 @@ struct SpeechSettingsPane: View {
             .disabled(draft.minimal)
             .opacity(draft.minimal ? 0.55 : 1)
         }
+    }
+
+    private var tinyAsrFooter: String {
+        if !store.tinyAsrInstalled {
+            return "Stored in ~/.abra/models/tinyasr/ with SHA-256 verification. Runs 100% on CPU."
+        }
+        if let err = store.tinyAsrError, !store.tinyAsrLoaded {
+            return "Local files may be corrupted (\(err)). Re-download to repair."
+        }
+        if store.reflexMode == .accurate {
+            return "Installed (~37 MB on disk), currently paused in Accurate (MLX only) mode."
+        }
+        if store.tinyAsrLoaded {
+            return "Loaded in \(Int(store.tinyAsrLoadMs.rounded())) ms · ~200 MB CPU memory · 100% on-device."
+        }
+        return "Loading native CPU model…"
     }
 
     private var cleanupPrivacySummary: String {

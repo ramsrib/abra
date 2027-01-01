@@ -118,6 +118,15 @@ clips.db, seeded into vocab.toml / vocab.local.toml.
   - **Speed & cost:** `315–372 ms` warm keep-alive vs `~8.8 s` for `gemini-4-neon` (~25× faster); `614` avg input tokens, `0` output tokens (`~$0.061` per 1,000 clips).
 - **Shipped design:** `DecisionGate` protocol + `GeminiDecisionGate` in `abra/engine/teacher.py` (enabled by default for Gemini teacher; opt out via `--no-gate` or `teacher_gate_enabled = false`). Degrades cleanly to Stage-2 `gemini-4-neon` on any Decisions API error.
 
+### 03 · Native `tinyasr` Reflex Core, Live Streaming & Dual-ASR (in progress)
+**Question:** can embedding a 32 MB CPU-only INT4 Zipformer (`dkaraush/tinyasr`) natively in `AbraShell` unlock instant 60 ms startup, live streaming captions in the floating pill, zero-latency Dual-ASR cross-checking alongside Cohere, and a foundation for hands-free mode + voice editing?
+
+- **Measured on 110 verified clips (730.4 s) on Apple Silicon:**
+  - `tinyasr` (`en-ru-uk`, `beam=4`, 32 MB download, 245 MB RSS, 60–87 ms load, 44–52 ms p50, 91–114× RT) achieved **7.59% clean WER** vs `parakeet-tdt-0.6b-v3` (**12.95% clean WER**, 640 MB, 1.08 GB RSS, 4.9 s load, 112 ms p50) — beating Parakeet on every axis while running purely on CPU.
+  - `cohere-transcribe-2.0-8bit` remains #1 on accuracy (**5.13% clean WER**, 0 empty clips, on-device MLX LoRA support).
+  - Running `tinyasr` (CPU) in parallel with `cohere` (MLX GPU) adds 0 ms wall-clock latency; both agreed word-for-word on 70% of clean clips (82% exact) and the Dual-ASR oracle improved clean WER to **4.58%** (16.86% all 110).
+- **Design & 4-layer roadmap:** see [`docs/voice-interface.md`](docs/voice-interface.md). Building Layer 1 first (native `CTinyASR` + `TinyASR.swift` wrapper, live streaming pill, `fast`/`dual`/`accurate` modes, and `secondary_transcript` cross-check in Live Repair).
+
 ### On-device MLX QLoRA fine-tune on real personal clips (`abra-finetune`) ✅ validated
 **Question:** does on-device Apple Silicon MLX QLoRA fine-tuning of `cohere-transcribe-2.0-8bit` improve held-out WER on a realistic early personal corpus (~84 verified clips: 69 train / 15 held-out val)?
 

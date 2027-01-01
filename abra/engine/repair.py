@@ -36,12 +36,13 @@ from .memory import Correction, normalize_words, similarity_ratio
 
 USER_AGENT = "abra-engine/0.3 (macOS)"
 
-# Tight, high-signal system prompt (~50 tokens) to minimize prefill / TTFT.
+# Tight, high-signal system prompt (~65 tokens) to minimize prefill / TTFT.
 SYSTEM_PROMPT = (
     "Clean raw speech-to-text for a developer. Fix obvious ASR errors using the "
-    "vocabulary, learned corrections, and context. Drop fillers (um, uh, like, you know) "
-    "and stutters/false starts while keeping exact intent and tone. Never answer questions "
-    "or add ideas. Output ONLY the cleaned text."
+    "vocabulary, learned corrections, and context. If an Alternate ASR transcript "
+    "is given, use it only to resolve unclear words or stutters. Drop fillers "
+    "(um, uh, like, you know) and stutters/false starts while keeping exact intent "
+    "and tone. Never answer questions or add ideas. Output ONLY the cleaned text."
 )
 
 
@@ -198,6 +199,7 @@ def build_repair_prompt(
     corrections: list[Correction] | None = None,
     vocab_terms: list[str] | None = None,
     max_context_chars: int = 1200,
+    secondary_text: str | None = None,
 ) -> str:
     sections: list[str] = []
     if vocab_terms:
@@ -218,6 +220,9 @@ def build_repair_prompt(
             sections.append(f"Context:\n{ctx_str}")
 
     sections.append(f"Raw:\n{raw_text}")
+    sec = (secondary_text or "").strip()
+    if sec and normalize_words(sec) != normalize_words(raw_text):
+        sections.append(f"Alternate ASR:\n{sec}")
     return "\n\n".join(sections)
 
 
@@ -270,6 +275,7 @@ class RepairBackend(Protocol):
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str: ...
 
 
@@ -287,6 +293,7 @@ class NoopRepairBackend:
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str:
         return raw_text
 
@@ -326,6 +333,7 @@ class GeminiRepairBackend:
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -333,6 +341,7 @@ class GeminiRepairBackend:
             corrections=corrections,
             vocab_terms=vocab_terms,
             max_context_chars=max_context_chars,
+            secondary_text=secondary_text,
         )
         payload = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -385,6 +394,7 @@ class AnthropicRepairBackend:
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -392,6 +402,7 @@ class AnthropicRepairBackend:
             corrections=corrections,
             vocab_terms=vocab_terms,
             max_context_chars=max_context_chars,
+            secondary_text=secondary_text,
         )
         payload = {
             "model": self.model,
@@ -450,6 +461,7 @@ class OpenAICompatRepairBackend:
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str:
         user_prompt = build_repair_prompt(
             raw_text,
@@ -457,6 +469,7 @@ class OpenAICompatRepairBackend:
             corrections=corrections,
             vocab_terms=vocab_terms,
             max_context_chars=max_context_chars,
+            secondary_text=secondary_text,
         )
         payload = {
             "model": self.model,
@@ -506,15 +519,18 @@ class FallbackRepairBackend:
         corrections: list[Correction] | None = None,
         vocab_terms: list[str] | None = None,
         max_context_chars: int = 1200,
+        secondary_text: str | None = None,
     ) -> str:
+        kw: dict = {
+            "context": context,
+            "corrections": corrections,
+            "vocab_terms": vocab_terms,
+            "max_context_chars": max_context_chars,
+        }
+        if secondary_text:
+            kw["secondary_text"] = secondary_text
         try:
-            out = self._primary.repair(
-                raw_text,
-                context=context,
-                corrections=corrections,
-                vocab_terms=vocab_terms,
-                max_context_chars=max_context_chars,
-            )
+            out = self._primary.repair(raw_text, **kw)
             self.last_used_model = f"{self._primary.provider_name}:{self._primary.model}"
             return out
         except Exception as e:
@@ -522,13 +538,7 @@ class FallbackRepairBackend:
                 f"repair: primary {self._primary.provider_name}:{self._primary.model} failed "
                 f"({safe_error_summary(e)}), trying fallback {self._secondary.provider_name}:{self._secondary.model}"
             )
-            out = self._secondary.repair(
-                raw_text,
-                context=context,
-                corrections=corrections,
-                vocab_terms=vocab_terms,
-                max_context_chars=max_context_chars,
-            )
+            out = self._secondary.repair(raw_text, **kw)
             self.last_used_model = f"{self._secondary.provider_name}:{self._secondary.model}"
             return out
 

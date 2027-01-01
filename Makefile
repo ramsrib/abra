@@ -55,7 +55,10 @@ PLATFORM_LDFLAGS := $(if $(strip $(SDK_VER)),-Xlinker -platform_version -Xlinker
 
 app: # bundle Abra.app, sign with Developer ID, install to /Applications
 	@./scripts/check-install.sh "$(SIGN_ID)"
-	cd shells/mac && swift build -c release $(PLATFORM_LDFLAGS)
+	@if command -v cargo >/dev/null 2>&1 || [ -n "$(TINYASR_BUILD_HOST)" ] || [ -f shells/mac/Vendor/libtinyasr.a ]; then \
+		./scripts/build-tinyasr.sh; \
+	fi
+	cd shells/mac && swift build -c release --manifest-cache none $(PLATFORM_LDFLAGS)
 	@pkill -x AbraShell 2>/dev/null || true
 	rm -rf /Applications/Abra.app
 	mkdir -p /Applications/Abra.app/Contents/MacOS
