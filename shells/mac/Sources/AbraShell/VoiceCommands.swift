@@ -207,12 +207,31 @@ enum VoiceCommandParser {
 // MARK: - Last-Utterance Buffer (for post-paste undo & hands-free spacing)
 
 struct PastedUtterance: Equatable {
+    let id: UUID
     let text: String
     let charCount: Int
     let appBundleId: String
     let clipId: Int?
     let timestamp: Date
     let endedWithNewline: Bool
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        charCount: Int,
+        appBundleId: String,
+        clipId: Int?,
+        timestamp: Date,
+        endedWithNewline: Bool
+    ) {
+        self.id = id
+        self.text = text
+        self.charCount = charCount
+        self.appBundleId = appBundleId
+        self.clipId = clipId
+        self.timestamp = timestamp
+        self.endedWithNewline = endedWithNewline
+    }
 }
 
 @MainActor

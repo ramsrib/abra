@@ -197,6 +197,29 @@ enum SnapshotMode {
             appearance: .darkAqua
         )
 
+        // 2b) General pane with Layer 4 Command Hook expanded (Light & Dark)
+        store.selectedPane = .general
+        store.commandHookEnabled = true
+        store.commandHookTarget = "~/bin/abra-hook"
+        store.commandHookRouteMode = .wakeAddress
+        renderUnifiedWindow(
+            store: store,
+            draft: draft,
+            size: NSSize(width: 1080, height: 780),
+            to: outDir.appendingPathComponent("window-general-hook-light.png"),
+            appearance: .aqua
+        )
+        renderUnifiedWindow(
+            store: store,
+            draft: draft,
+            size: NSSize(width: 1080, height: 780),
+            to: outDir.appendingPathComponent("window-general-hook-dark.png"),
+            appearance: .darkAqua
+        )
+        store.commandHookEnabled = false
+        store.commandHookTarget = ""
+        store.commandHookRouteMode = .prefixOnly
+
         print("snapshots written to \(outDir.path)")
         runVoiceCommandSelfChecks()
         return true
@@ -300,7 +323,70 @@ enum SnapshotMode {
         precondition(WakeWordParser.extractStandbyLivePreview("Hey Abra") == "")
         precondition(WakeWordParser.extractStandbyLivePreview("Hey Abra fix the") == "Fix the")
         precondition(WakeWordParser.extractStandbyLivePreview("Abra is fast") == nil)
-        print("voice command & wake-word self-checks passed ✔")
+        // Layer 4 command hook self-checks
+        precondition(CommandHookParser.extractExplicitCommand("Run command open Safari") == "Open Safari")
+        precondition(CommandHookParser.extractExplicitCommand("Run command, summarize selection.") == "Summarize selection.")
+        precondition(CommandHookParser.extractExplicitCommand("Run command, do this:\n- a") == "Do this:\n- a")
+        precondition(CommandHookParser.extractExplicitCommand("Command, run unit tests") == "Run unit tests")
+        precondition(CommandHookParser.extractExplicitCommand("Command: check deploy") == "Check deploy")
+        precondition(CommandHookParser.extractExplicitCommand("Command. Open Safari") == "Open Safari")
+        precondition(CommandHookParser.extractExplicitCommand("Command line tools are great.") == nil)
+        precondition(CommandHookParser.extractExplicitCommand("Run command line tools from the terminal.") == nil)
+        precondition(CommandHookParser.extractExplicitCommand("Run command-line tests before merging") == nil)
+        precondition(CommandHookParser.extractExplicitCommand("Run tests now.") == nil)
+        precondition(
+            CommandHookParser.resolveCommandText("Open Safari", source: .wake, enabled: true, routeMode: .wakeAddress, targetConfigured: true)
+            == "Open Safari"
+        )
+        precondition(
+            CommandHookParser.resolveCommandText("Open Safari", source: .pushToTalk, enabled: true, routeMode: .wakeAddress, targetConfigured: true)
+            == nil
+        )
+        precondition(
+            CommandHookParser.resolveCommandText("Run command, open Safari", source: .pushToTalk, enabled: true, routeMode: .prefixOnly, targetConfigured: true)
+            == "Open Safari"
+        )
+        precondition(
+            CommandHookParser.parseTarget("http://example.com/hook", minimalMode: false, verifyExecutableExists: false)
+            == .failure(.insecureRemoteHTTP)
+        )
+        precondition(
+            CommandHookParser.parseTarget("https://example.com/hook", minimalMode: true, verifyExecutableExists: false)
+            == .failure(.blockedByMinimalMode)
+        )
+        if case .success(.webhook(let u)) = CommandHookParser.parseTarget("http://127.0.0.1:8787/hook", minimalMode: true, verifyExecutableExists: false) {
+            precondition(u.host == "127.0.0.1")
+        } else {
+            preconditionFailure("loopback webhook should be allowed even in minimal mode")
+        }
+        if case .success(.executable(let p, let args)) = CommandHookParser.parseTarget("/usr/bin/env python3 \"my hook.py\"", minimalMode: true, verifyExecutableExists: false) {
+            precondition(p == "/usr/bin/env" && args == ["python3", "my hook.py"])
+        } else {
+            preconditionFailure("quoted executable args should parse cleanly")
+        }
+        let parsedResp = CommandHookResponse.parseOutput("{\"status\":\"Running...\"}\n{\"action\":\"replace_last\",\"text\":\"Short version.\",\"status\":\"Shortened\"}\ndebug log line")
+        precondition(parsedResp == CommandHookResponse(action: .replaceLast, text: "Short version.", status: "Shortened", error: ""))
+        let prettyResp = CommandHookResponse.parseOutput("{\"status\":\"Running\"}\n{\n  \"action\": \"paste\",\n  \"text\": \"hi\"\n}")
+        precondition(prettyResp == CommandHookResponse(action: .paste, text: "hi", status: "Pasted", error: ""))
+        let logWithBraces = CommandHookResponse.parseOutput("{\"action\":\"paste\",\"text\":\"hi\"}\nlog: finished {\"ms\":12}")
+        precondition(logWithBraces == CommandHookResponse(action: .paste, text: "hi", status: "Pasted", error: ""))
+        precondition(CommandHookResponse.parseOutput("Result: {}") == CommandHookResponse(action: .none, text: "", status: "Result: {}", error: ""))
+        let badActionResp = CommandHookResponse.parseOutput("{\"action\":\"replace-last\",\"text\":\"x\"}")
+        precondition(!badActionResp.error.isEmpty)
+        precondition(CommandHookResponse.parseOutput("Tests passed\nsecond line") == CommandHookResponse(action: .none, text: "", status: "Tests passed", error: ""))
+        precondition(CommandHookResponse.parseStreamingStatusLine("{\"status\":\"Step 1\"}") == "Step 1")
+        // Verify all emitted CommandHookEvent JSON keys are snake_case
+        let sampleEvt = CommandHookEvent(
+            schemaVersion: 1, transcript: "hi", mode: "command", source: "wake",
+            activeApp: "Safari", activeBundleId: "com.apple.Safari", windowTitle: "Docs",
+            selectedText: "", lastPaste: "", timestamp: "2026-12-31T23:55:00-08:00"
+        )
+        let snakeRx = try! NSRegularExpression(pattern: #"^[a-z][a-z0-9_]*$"#)
+        for k in sampleEvt.toJSONObject().keys {
+            let r = NSRange(k.startIndex..<k.endIndex, in: k)
+            precondition(snakeRx.firstMatch(in: k, range: r) != nil, "non-snake_case hook key: \(k)")
+        }
+        print("voice command, wake-word & command-hook self-checks passed ✔")
     }
 
     private static func makeSampleStore() -> AbraStore {

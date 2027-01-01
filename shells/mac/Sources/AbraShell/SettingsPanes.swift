@@ -285,6 +285,9 @@ final class SettingsDraft: ObservableObject {
 struct GeneralSettingsPane: View {
     @ObservedObject var store: AbraStore
     @ObservedObject var draft: SettingsDraft
+    @State private var hookTesting = false
+    @State private var hookTestResult: String?
+    @State private var hookTestIsError = false
 
     var body: some View {
         SettingsScrollShell(draft: draft) {
@@ -401,6 +404,82 @@ struct GeneralSettingsPane: View {
                 }
             }
 
+            AbraSection(
+                label: "Automation",
+                footer: commandHookFooter
+            ) {
+                AbraSettingsRow(
+                    icon: "terminal",
+                    title: "Command hook",
+                    subtitle: "Route voice commands to a local CLI script or webhook as JSON.",
+                    showDivider: store.commandHookEnabled
+                ) {
+                    Toggle("Command hook", isOn: $store.commandHookEnabled)
+                        .labelsHidden()
+                        .toggleStyle(AbraToggleStyle())
+                }
+
+                if store.commandHookEnabled {
+                    AbraSettingsRow(
+                        icon: "arrow.triangle.branch",
+                        title: "Trigger",
+                        subtitle: store.commandHookRouteMode == .prefixOnly
+                            ? "Say \"Run command, <instruction>\" or \"Command, <instruction>\"."
+                            : "Always-on wake (\"Hey \(store.effectiveWakeWord), …\") routes to hook; \(store.hotkey.shortLabel) still dictates."
+                    ) {
+                        AbraMonochromeSegmentedPicker(
+                            options: CommandHookRouteMode.allCases,
+                            selection: $store.commandHookRouteMode
+                        ) { $0.label }
+                        .frame(width: 170)
+                    }
+
+                    AbraSettingsRow(
+                        icon: hookTestResult == nil ? "link" : (hookTestIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"),
+                        title: "Target",
+                        subtitle: hookTestResult ?? "Executable path (~/bin/hook) or webhook (http://127.0.0.1:8787/hook, https://…)."
+                    ) {
+                        HStack(spacing: 8) {
+                            TextField(
+                                "",
+                                text: $store.commandHookTarget,
+                                prompt: Text("~/bin/abra-hook").foregroundStyle(AbraTheme.ink3)
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(AbraTheme.ink)
+                            .padding(.horizontal, 9)
+                            .frame(width: 196, height: 28)
+                            .background(AbraTheme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(hookTestIsError ? AbraTheme.ink : AbraTheme.hairlineStrong, lineWidth: hookTestIsError ? 1.5 : 1))
+                            .accessibilityLabel("Command hook target")
+                            .onChange(of: store.commandHookTarget) { _, _ in
+                                hookTestResult = nil
+                                hookTestIsError = false
+                            }
+
+                            Button(hookTesting ? "Testing…" : "Test") {
+                                runHookTest()
+                            }
+                            .buttonStyle(AbraSecondaryButtonStyle(compact: true))
+                            .disabled(hookTesting || store.commandHookTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
+                    AbraSettingsRow(
+                        icon: "text.cursor",
+                        title: "Include selected text",
+                        subtitle: "Reads the current selection via Accessibility (never reads password fields).",
+                        showDivider: false
+                    ) {
+                        Toggle("Include selected text", isOn: $store.commandHookIncludeSelection)
+                            .labelsHidden()
+                            .toggleStyle(AbraToggleStyle())
+                    }
+                }
+            }
+
             AbraSection(label: "Advanced") {
                 AbraSettingsRow(
                     icon: "doc.text",
@@ -425,6 +504,38 @@ struct GeneralSettingsPane: View {
 
     private var displayConfigPath: String {
         store.config.configPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    }
+
+    private var commandHookFooter: String? {
+        guard store.commandHookEnabled else { return nil }
+        let minimal = store.effectiveMinimalForRemoteHooks || draft.minimal
+        if case .failure(let err) = CommandHookParser.parseTarget(
+            store.commandHookTarget,
+            minimalMode: minimal,
+            verifyExecutableExists: false
+        ) {
+            if err != .empty {
+                return err.localizedDescription
+            }
+        }
+        return "Sends transcript, active app, window title, and last paste as snake_case JSON on stdin (CLI) or POST body (webhook). Hooks can return status, paste, copy, or replace_last."
+    }
+
+    private func runHookTest() {
+        hookTesting = true
+        hookTestResult = nil
+        hookTestIsError = false
+        store.onTestCommandHook? { result in
+            hookTesting = false
+            switch result {
+            case .success(let msg):
+                hookTestIsError = false
+                hookTestResult = "OK: \(msg)"
+            case .failure(let err):
+                hookTestIsError = true
+                hookTestResult = "Error: \(err.localizedDescription)"
+            }
+        }
     }
 }
 

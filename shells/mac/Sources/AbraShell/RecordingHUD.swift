@@ -216,6 +216,7 @@ final class RecordingHUDController {
     private let hosting: NSHostingView<RecordingHUDView>
     private var hideWork: DispatchWorkItem?
     private var levelTimer: DispatchSourceTimer?
+    private var lastLevelProvider: (() -> Float)?
     private var lockedScreen: NSScreen?
 
     init(store: AbraStore) {
@@ -333,28 +334,24 @@ final class RecordingHUDController {
         presentPanel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if returnToHandsFree && self.store.handsFreeActive {
-                self.store.hudPhase = .handsFree
-                self.presentPanel()
-            } else if returnToHandsFree && self.store.wakeState == .engaged {
-                self.store.hudPhase = .wakeEngaged
-                self.presentPanel()
-            } else {
-                self.hide()
-            }
+            self.restoreContinuousOrHide(returnToContinuous: returnToHandsFree)
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
     }
 
     func showProcessing(repairActive: Bool) {
+        showProcessing(label: repairActive ? "Polishing…" : "Transcribing…")
+    }
+
+    func showProcessing(label: String) {
         stopMeter()
         store.hudLiveCommitted = ""
         store.hudLivePartial = ""
         guard store.hudEnabled else { return }
         hideWork?.cancel()
         hideWork = nil
-        store.hudPhase = .processing(label: repairActive ? "Polishing…" : "Transcribing…")
+        store.hudPhase = .processing(label: label)
         presentPanel()
     }
 
@@ -368,14 +365,39 @@ final class RecordingHUDController {
         scheduleHide(after: 0.75)
     }
 
-    func showError(_ message: String) {
+    func showError(_ message: String, returnToHandsFree: Bool = false) {
         stopMeter()
         store.hudLiveCommitted = ""
         store.hudLivePartial = ""
         guard store.hudEnabled else { return }
+        hideWork?.cancel()
+        hideWork = nil
         store.hudPhase = .error(message: message)
         presentPanel()
-        scheduleHide(after: 2.2)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.restoreContinuousOrHide(returnToContinuous: returnToHandsFree)
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: work)
+    }
+
+    private func restoreContinuousOrHide(returnToContinuous: Bool) {
+        if returnToContinuous && store.handsFreeActive {
+            store.hudPhase = .handsFree
+            presentPanel()
+            if levelTimer == nil, let provider = lastLevelProvider {
+                startMeter(levelProvider: provider)
+            }
+        } else if returnToContinuous && store.wakeState == .engaged {
+            store.hudPhase = .wakeEngaged
+            presentPanel()
+            if levelTimer == nil, let provider = lastLevelProvider {
+                startMeter(levelProvider: provider)
+            }
+        } else {
+            hide()
+        }
     }
 
     func hide() {
@@ -391,6 +413,7 @@ final class RecordingHUDController {
 
     private func startMeter(levelProvider: @escaping () -> Float) {
         stopMeter()
+        lastLevelProvider = levelProvider
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(8))
         timer.setEventHandler { [weak self] in

@@ -45,6 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var wakeSessionId: Int = 0
     private var flushingWakeId: Int?
     private var processingCaptureId: Int?
+    private var foregroundCaptureGen = 0
+    private var hookGen = 0
     private var wakeStartRetryCount = 0
     private var wakeFollowUpTimer: DispatchWorkItem?
     private var wakeResumeWork: DispatchWorkItem?
@@ -983,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             stopStreamTimer()
             stopReflexTimer()
             captureId += 1
+            foregroundCaptureGen += 1
             let id = captureId
             let startedAt = Date().timeIntervalSince1970
             captureStarted = startedAt
@@ -1220,6 +1223,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.returnToWakeStandby(flush: false, announce: true)
             }
         }
+        store.onTestCommandHook = { [weak self] completion in
+            guard let self else { return }
+            let minimal = self.store.effectiveMinimalForRemoteHooks
+            switch CommandHookParser.parseTarget(self.store.commandHookTarget, minimalMode: minimal) {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let target):
+                let event = CommandHookEvent(
+                    schemaVersion: 1,
+                    transcript: "ping",
+                    mode: "test",
+                    source: "settings_test",
+                    activeApp: "abra",
+                    activeBundleId: Bundle.main.bundleIdentifier ?? "",
+                    windowTitle: "Settings",
+                    selectedText: "",
+                    lastPaste: "",
+                    timestamp: ISO8601DateFormatter().string(from: Date())
+                )
+                CommandHookRunner.run(target: target, event: event, timeoutSeconds: 8.0) { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success(let resp):
+                            if !resp.error.isEmpty {
+                                completion(.failure(NSError(
+                                    domain: "CommandHook",
+                                    code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: resp.error]
+                                )))
+                            } else {
+                                completion(.success(resp.status))
+                            }
+                        case .failure(let err):
+                            completion(.failure(err))
+                        }
+                    }
+                }
+            }
+        }
         tinyAsr.modelManager.hardenExistingPermissions()
         if store.tinyAsrInstalled && store.reflexMode != .accurate {
             loadTinyAsrIfNeeded()
@@ -1320,6 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return out
     }
 
+
     private func beginReflexStream(id: Int, language: String) {
         stopReflexTimer()
         let showLive = store.livePreviewEnabled
@@ -1384,6 +1427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         recording = false
         captureId += 1
+        foregroundCaptureGen += 1
         let id = captureId
         handsFreeSessionId = id
         flushingHandsFreeId = nil
@@ -1416,7 +1460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.resetHandsFreeIdleTimer()
                         self.hud.clearLiveTranscript()
                     }
-                    self.handleUtterance(committedText, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
+                    self.handleUtterance(committedText, source: .handsFree, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
                 },
                 onUpdate: { [weak self] snap in
                     guard let self, self.handsFreeActive, self.captureId == id else { return }
@@ -1483,7 +1527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.flushingHandsFreeId = nil
                     }
                     if !tail.isEmpty {
-                        self.handleUtterance(tail, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
+                        self.handleUtterance(tail, source: .handsFree, applyLocalDict: true, clipId: nil, latencyTag: "Hands-free")
                     }
                     if self.captureId == stopId && !self.recording && !self.handsFreeActive {
                         self.hud.showAction(icon: "stop.circle.fill", label: reason, returnToHandsFree: false)
@@ -1540,6 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         return out
     }
+
 
     private func registerSleepWakeObservers() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -1860,12 +1905,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             case .wakeOnly:
                 if !fromFlush && store.soundsEnabled { playTone("voice-wake.wav") }
             case .addressed(let payload):
-                handleUtterance(payload, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+                handleUtterance(payload, source: .wake, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
             case .ignored:
                 break
             }
         } else {
-            handleUtterance(text, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+            handleUtterance(text, source: .wake, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
         }
     }
 
@@ -1930,7 +1975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 enterWakeEngaged(announce: true)
             case .addressed(let payload):
                 enterWakeEngaged(announce: false)
-                handleUtterance(payload, handsFree: true, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
+                handleUtterance(payload, source: .wake, applyLocalDict: true, clipId: nil, latencyTag: "Wake")
             case .enterHandsFree:
                 tryEnterHandsFreeByVoice()
             case .sleepToStandby:
@@ -1950,14 +1995,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     /// Execute a finalized utterance through VoiceCommandParser (voice editing,
-    /// hands-free commands, app-aware undo, or clean paste with Last-Utterance tracking).
+    /// hands-free commands, app-aware undo), optional Layer 4 Command Hook,
+    /// or clean paste with Last-Utterance tracking.
     private func handleUtterance(
         _ rawText: String,
-        handsFree: Bool,
+        source: UtteranceSource,
         applyLocalDict: Bool,
         clipId: Int?,
         latencyTag: String
     ) {
+        let handsFree = (source == .handsFree || source == .wake)
         let action = VoiceCommandParser.parse(
             rawText,
             handsFree: handsFree,
@@ -2076,11 +2123,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let text = applyLocalDict ? applyLocalDictionaryRules(parsedText, rules: store.dictRules) : parsedText
             guard !text.isEmpty else {
                 if !handsFree {
-                    setIcon("mic", help: "abra: ready (heard nothing)")
+                    restoreRestingIcon(statusNote: "abra: ready (heard nothing)")
                     hud.hide()
                 }
                 return
             }
+
+            // Layer 4: route explicit voice commands (or wake-addressed utterances in Wake mode)
+            // to the user-configured Command Hook instead of pasting.
+            let targetTrimmed = store.commandHookTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let commandText = CommandHookParser.resolveCommandText(
+                text,
+                source: source,
+                enabled: store.commandHookEnabled,
+                routeMode: store.commandHookRouteMode,
+                targetConfigured: !targetTrimmed.isEmpty
+            ) {
+                if let clipId {
+                    work.async { [self] in _ = engineClient.pasteCancel(clipId: clipId) }
+                }
+                dispatchCommandHook(commandText, source: source, frontBundle: frontBundle)
+                return
+            }
+
             if abraFrontmost {
                 let pb = NSPasteboard.general
                 pb.clearContents()
@@ -2131,6 +2196,226 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         return out
+    }
+
+    // MARK: Layer 4 — Pluggable Command & Computer-Use Hook
+
+    private func dispatchCommandHook(_ commandText: String, source: UtteranceSource, frontBundle: String?) {
+        let returnContinuous = (source == .handsFree || source == .wake)
+        let minimal = store.effectiveMinimalForRemoteHooks
+        let targetResult = CommandHookParser.parseTarget(store.commandHookTarget, minimalMode: minimal)
+        let target: CommandHookTarget
+        switch targetResult {
+        case .success(let t):
+            target = t
+        case .failure(let err):
+            let msg = err.localizedDescription
+            slog("hook: \(msg)")
+            if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(msg)") }
+            hud.showError(msg, returnToHandsFree: returnContinuous)
+            return
+        }
+
+        hookGen += 1
+        let myHookGen = hookGen
+        let myForegroundGen = foregroundCaptureGen
+        let targetBundleId = frontBundle
+        let capturedPaste = lastPasteBuffer.peekUndoable(forApp: targetBundleId)
+        let capturedPasteId = capturedPaste?.id
+
+        let appSnap = ActiveAppContext.capture(includeSelection: store.commandHookIncludeSelection)
+        let event = CommandHookEvent(
+            schemaVersion: 1,
+            transcript: commandText,
+            mode: "command",
+            source: source.rawValue,
+            activeApp: appSnap.appName,
+            activeBundleId: appSnap.bundleId,
+            windowTitle: appSnap.windowTitle,
+            selectedText: appSnap.selectedText,
+            lastPaste: capturedPaste?.text ?? "",
+            timestamp: ISO8601DateFormatter().string(from: Date())
+        )
+
+        slog("hook: dispatch source=\(source.rawValue) target=\(target.isRemoteNetwork ? "remote_webhook" : "local")")
+        hud.showProcessing(label: "Running command…")
+        if wakeState == .engaged {
+            wakeFollowUpTimer?.cancel()
+            wakeFollowUpTimer = nil
+        }
+
+        CommandHookRunner.run(
+            target: target,
+            event: event,
+            onStatusUpdate: { [weak self] statusLine in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard self.hookGen == myHookGen,
+                          self.foregroundCaptureGen == myForegroundGen,
+                          !self.recording,
+                          self.processingCaptureId == nil else {
+                        return
+                    }
+                    self.hud.showProcessing(label: statusLine)
+                }
+            },
+            completion: { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.applyCommandHookResult(
+                        result,
+                        hookGen: myHookGen,
+                        foregroundGen: myForegroundGen,
+                        targetBundleId: targetBundleId,
+                        capturedPasteId: capturedPasteId,
+                        returnContinuous: returnContinuous
+                    )
+                }
+            }
+        )
+    }
+
+    private func applyCommandHookResult(
+        _ result: Result<CommandHookResponse, Error>,
+        hookGen myHookGen: Int,
+        foregroundGen myForegroundGen: Int,
+        targetBundleId: String?,
+        capturedPasteId: UUID?,
+        returnContinuous: Bool
+    ) {
+        let hudStillOwned = (
+            self.hookGen == myHookGen
+            && self.foregroundCaptureGen == myForegroundGen
+            && !self.recording
+            && self.processingCaptureId == nil
+        )
+        if wakeState == .engaged && self.hookGen == myHookGen {
+            resetWakeFollowUpTimer()
+        }
+        switch result {
+        case .failure(let err):
+            let msg = err.localizedDescription
+            slog("hook: failed: \(msg)")
+            if hudStillOwned {
+                if !returnContinuous { restoreRestingIcon(statusNote: "abra: hook error") }
+                hud.showError(msg, returnToHandsFree: true)
+            }
+            return
+
+        case .success(let resp):
+            if !resp.error.isEmpty {
+                slog("hook: error response: \(resp.error)")
+                if hudStillOwned {
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(resp.error)") }
+                    hud.showError(resp.error, returnToHandsFree: true)
+                }
+                return
+            }
+
+            let curFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let abraFrontmost = (curFront == Bundle.main.bundleIdentifier)
+            let sameTargetApp = (
+                targetBundleId != nil
+                && curFront == targetBundleId
+                && !abraFrontmost
+            )
+
+            func copyFallback(_ text: String, label: String) {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                if hudStillOwned {
+                    if store.soundsEnabled { playTone("voice-commit.wav") }
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(label)") }
+                    hud.showAction(icon: "doc.on.doc", label: label, returnToHandsFree: true)
+                }
+            }
+
+            switch resp.action {
+            case .none:
+                if hudStillOwned {
+                    if store.soundsEnabled { playTone("voice-commit.wav") }
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(resp.status)") }
+                    hud.showAction(icon: "terminal", label: resp.status, returnToHandsFree: true)
+                }
+
+            case .copy:
+                if !resp.text.isEmpty {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(resp.text, forType: .string)
+                }
+                if hudStillOwned {
+                    if store.soundsEnabled { playTone("voice-commit.wav") }
+                    if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(resp.status)") }
+                    hud.showAction(icon: "doc.on.doc", label: resp.status, returnToHandsFree: true)
+                }
+
+            case .paste:
+                guard !resp.text.isEmpty else {
+                    if hudStillOwned {
+                        hud.showAction(icon: "terminal", label: resp.status, returnToHandsFree: true)
+                    }
+                    return
+                }
+                guard sameTargetApp && hudStillOwned else {
+                    copyFallback(resp.text, label: sameTargetApp ? "Copied" : "Copied (app switched)")
+                    return
+                }
+                pasteAtCursor(resp.text)
+                lastPasteBuffer.record(text: resp.text, appBundleId: targetBundleId, clipId: nil)
+                if store.soundsEnabled { playTone("voice-commit.wav") }
+                if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(resp.status)") }
+                hud.showAction(icon: "terminal", label: resp.status, returnToHandsFree: true)
+
+            case .replaceLast:
+                guard !resp.text.isEmpty else {
+                    if hudStillOwned {
+                        hud.showAction(icon: "terminal", label: resp.status, returnToHandsFree: true)
+                    }
+                    return
+                }
+                guard sameTargetApp,
+                      hudStillOwned,
+                      let expectedId = capturedPasteId,
+                      let rec = lastPasteBuffer.peekUndoable(forApp: targetBundleId),
+                      rec.id == expectedId else {
+                    copyFallback(resp.text, label: "Copied (target changed)")
+                    return
+                }
+                let pasteDelayMs: Int
+                switch undoPastedUtterance(rec) {
+                case .tooLongForTerminal:
+                    copyFallback(resp.text, label: "Copied — too long to undo")
+                    return
+                case .ok(_, let estMs):
+                    _ = lastPasteBuffer.popUndoable(forApp: targetBundleId)
+                    if let undoneClipId = rec.clipId {
+                        work.async { [self] in _ = engineClient.pasteCancel(clipId: undoneClipId) }
+                    }
+                    pasteDelayMs = estMs
+                }
+                let doPaste: @MainActor @Sendable () -> Void = { [self] in
+                    let nowFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    guard nowFront == targetBundleId && nowFront != Bundle.main.bundleIdentifier else {
+                        copyFallback(resp.text, label: "Copied (app switched)")
+                        return
+                    }
+                    pasteAtCursor(resp.text)
+                    lastPasteBuffer.record(text: resp.text, appBundleId: targetBundleId, clipId: nil)
+                    if self.hookGen == myHookGen && !self.recording && self.processingCaptureId == nil {
+                        if store.soundsEnabled { playTone("voice-commit.wav") }
+                        if !returnContinuous { restoreRestingIcon(statusNote: "abra: \(resp.status)") }
+                        hud.showAction(icon: "arrow.uturn.backward", label: resp.status, returnToHandsFree: true)
+                    }
+                }
+                if pasteDelayMs > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(pasteDelayMs)) { doPaste() }
+                } else {
+                    doPaste()
+                }
+            }
+        }
     }
 
     private final class SecondaryResultBox: @unchecked Sendable {
@@ -2211,7 +2496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     } else {
                         handleUtterance(
                             res.text,
-                            handsFree: false,
+                            source: .pushToTalk,
                             applyLocalDict: true,
                             clipId: nil,
                             latencyTag: "Fast \(ms)ms"
@@ -2341,7 +2626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     } else {
                         handleUtterance(
                             text,
-                            handsFree: false,
+                            source: .pushToTalk,
                             applyLocalDict: false,
                             clipId: resp["clip_id"] as? Int,
                             latencyTag: "\(totalMs)ms"
@@ -2400,6 +2685,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 MainActor.assumeIsolated {
+    // Ignore SIGPIPE process-wide so writing stdin to fast-exiting CLI command
+    // hooks or closed engine pipes can never terminate Abra with exit 141.
+    signal(SIGPIPE, SIG_IGN)
     // Clear any previously saved Graphite overrides so macOS renders native
     // red/yellow/green window traffic lights while our custom AbraTheme controls
     // keep all in-app UI crisp monochrome.

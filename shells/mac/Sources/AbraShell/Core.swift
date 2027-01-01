@@ -803,6 +803,12 @@ final class AbraStore: ObservableObject {
         WakeWordParser.sanitizeWakeWord(wakeWord)
     }
 
+    /// Fail-closed check for remote network hooks: treat Minimal mode as active
+    /// until config has loaded or whenever either live status or saved config enables it.
+    var effectiveMinimalForRemoteHooks: Bool {
+        !configLoaded || status.minimal || config.minimal
+    }
+
     /// Set to `false` in headless snapshot tests so UI fixtures never mutate real UserDefaults.
     var persistShellPrefs: Bool = true
 
@@ -854,6 +860,35 @@ final class AbraStore: ObservableObject {
                 UserDefaults.standard.set(sanitized, forKey: "wake_word")
             }
             onWakeWordChanged?(sanitized)
+        }
+    }
+    @Published var commandHookEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "command_hook_enabled") as? Bool ?? false
+    }() {
+        didSet {
+            if persistShellPrefs { UserDefaults.standard.set(commandHookEnabled, forKey: "command_hook_enabled") }
+        }
+    }
+    @Published var commandHookTarget: String = {
+        UserDefaults.standard.string(forKey: "command_hook_target") ?? ""
+    }() {
+        didSet {
+            if persistShellPrefs { UserDefaults.standard.set(commandHookTarget, forKey: "command_hook_target") }
+        }
+    }
+    @Published var commandHookRouteMode: CommandHookRouteMode = {
+        let raw = UserDefaults.standard.string(forKey: "command_hook_route_mode") ?? CommandHookRouteMode.prefixOnly.rawValue
+        return CommandHookRouteMode(rawValue: raw) ?? .prefixOnly
+    }() {
+        didSet {
+            if persistShellPrefs { UserDefaults.standard.set(commandHookRouteMode.rawValue, forKey: "command_hook_route_mode") }
+        }
+    }
+    @Published var commandHookIncludeSelection: Bool = {
+        UserDefaults.standard.object(forKey: "command_hook_include_selection") as? Bool ?? false
+    }() {
+        didSet {
+            if persistShellPrefs { UserDefaults.standard.set(commandHookIncludeSelection, forKey: "command_hook_include_selection") }
         }
     }
     @Published var hotkey: Hotkey = .saved {
@@ -919,6 +954,7 @@ final class AbraStore: ObservableObject {
     var onWakeWordPrefChanged: ((Bool) -> Void)?
     var onWakeWordChanged: ((String) -> Void)?
     var onToggleWakeStandby: (() -> Void)?
+    var onTestCommandHook: ((@escaping (Result<String, Error>) -> Void) -> Void)?
     var onQuit: (() -> Void)?
 
     private var toastClearTask: DispatchWorkItem?
