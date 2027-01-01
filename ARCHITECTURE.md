@@ -19,11 +19,11 @@ wins becomes an engine-internal choice.
 ```
 ┌─ macOS shell (Swift + optional TinyASR) ──┐      ┌─ engine (permanent, Python) ──────────────────────┐
 │ hotkey · mic · tones · live pill ·        │ ───▶ │ Context ∥ STT → dictionary → Repair (optional)    │
-│ TinyASR (Fast / hands-free direct paste)  │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher      │
-│ · VoiceCommands (undo/edit/keys) · paste  │      └───────────────────────────────────────────────────┘
-└───────────────────────────────────────────┘         abra/engine
-   shells/mac (Swift, daily driver)                   abra/cli (review, finetune)
-   abra/shell (Python CLI fallback)
+│ TinyASR (Fast / hands-free / wake word)   │ ◀─── │ + clips.db, memory.db, edit_watcher, teacher,     │
+│ · VoiceCommands · CommandHook · paste     │      │   memory_audit                                    │
+└───────────────────────────────────────────┘      └───────────────────────────────────────────────────┘
+   shells/mac (Swift, daily driver)                   abra/engine
+   abra/shell (Python CLI fallback)                   abra/cli (review, finetune, memory_audit)
 ```
 
 ## Product thesis: local-owned STT + cloud self-improving loop (2026-12-14)
@@ -43,10 +43,10 @@ wins becomes an engine-internal choice.
 
 ## Layout
 
-- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `scheduler.py` (idle-gated background `auto_teacher` & AC-power/process-group-supervised `auto_finetune`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
-- `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate)
+- `abra/engine/` — `config.py` (`~/.abra/config.toml` + env overrides), `stt.py` (pluggable `cohere` / `parakeet` / `http` backends + optional LoRA adapter loading, lazy imports), `lora.py` (native MLX QLoRA `LoRALinear`, safetensors save/load, atomic promote/rollback), `eval.py` (verified dataset exporter, WER metrics, promotion gate), `stream.py` (pause-chunked local streaming STT over any `SttBackend`), `dictionary.py` (`vocab.toml` + `~/.abra/vocab.local.toml`), `context.py` (Temple `control.sock` protocol 5 `sessions.focused`, falling back to `sessions.ls` on an older Temple, + git/transcript context, frontmost-gated), `memory.py` (`~/.abra/memory.db` learned correction memory), `memory_audit.py` (optional Gemini LLM drift audit for non-manual memory entries with write-ahead `0600` JSONL log), `repair.py` (pluggable keep-alive HTTPS repair LLMs + fallback chain), `edit_watcher.py` (Signal A), `teacher.py` (Signal B `abra-teacher`), `scheduler.py` (idle-gated background `auto_teacher`, opt-in periodic `auto_memory_audit`, & AC-power/process-group-supervised `auto_finetune`), `core.py` (Engine pipeline + parallel context + deferred MLX cache clear), `store.py` (SQLite corpus + additive migrations), `serve.py` (stdio JSON protocol)
+- `abra/cli/` — `review.py` (`abra-review` terminal queue + `--stats --json`), `finetune.py` (`abra-finetune` native MLX QLoRA trainer + held-out WER promotion gate), `memory_audit.py` (`abra-memory-audit` optional LLM drift audit CLI with `--dry-run` / `--json`)
 - `abra/shell/` — the Python shell: pynput hotkey, persistent mic stream, afplay tones, pasteboard injection. In-process `Engine`, no protocol hop.
-- `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio and optionally embedding a native Rust CPU reflex layer (`CTinyASR` + `TinyASR.swift`): `Theme.swift` (unified Ink & Paper / Obsidian & Chalk monochrome palette, inverted primary buttons, custom switches, keycaps, cards), `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, double-tap hotkey tap, coalesced clipboard paste, audio player, store), `TinyASR.swift` (standalone Swift wrapper over `libtinyasr.a` + SHA-256 model downloader + zero-VAD push-to-talk decode), `VoiceCommands.swift` (voice editing, self-correction parser, Last-Utterance Buffer, locale-independent Accessibility undo & keystroke injection), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + Voice Adaptation hero card + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift`, `RecordingHUD.swift` (live streaming captions + hands-free + action pills), and `#if DEBUG` `SnapshotMode.swift`.
+- `shells/mac/` — the native Swift/SwiftUI shell (daily driver), talking to `abra-engine` over stdio and optionally embedding a native Rust CPU reflex layer (`CTinyASR` + `TinyASR.swift`): `Theme.swift` (unified Ink & Paper / Obsidian & Chalk monochrome palette, inverted primary buttons, custom switches, keycaps, cards), `Core.swift` (engine stdio client, CoreAudio capture + live RMS meter, double-tap hotkey tap, coalesced clipboard paste, audio player, store), `TinyASR.swift` (standalone Swift wrapper over `libtinyasr.a` + SHA-256 model downloader + zero-VAD push-to-talk decode), `VoiceCommands.swift` (voice editing, self-correction parser, Last-Utterance Buffer, locale-independent Accessibility undo & keystroke injection), `WakeWord.swift` (Layer 3 pure-Swift wake-word parser and state types; `main.swift` owns the rolling 10 s timer and standby/engaged lifecycle transitions), `CommandHook.swift` (Layer 4 pluggable command & computer-use hook: direct-exec CLI + HTTPS/loopback webhook runner, `ActiveAppContext` skipping fields identified as `AXSecureTextField` or unreadable roles, `snake_case` JSON event/response contract, 15 s process-group timeout & redirect refusal), `MainWindow.swift` (unified `NSSplitViewController` + toolbar + main menu), `Sidebar.swift`, `SettingsPanes.swift` (`General` / `Models` / `Personalization` + Wake/Automation settings + Voice Adaptation hero card + atomic `config_set`), `ReviewPane.swift` (scalable triage queue with inline WAV playback, keyboard triage, bulk preview, undo), `LibraryPanes.swift` (`History`, `Dictionary`, `Memory`), `MenuBarPopover.swift` (including live Wake Standby / Awake banner & toggle), `RecordingHUD.swift` (live streaming captions + hands-free + wake-engaged badge + action pills), and `#if DEBUG` `SnapshotMode.swift`.
 - `scripts/` — `build-tinyasr.sh` + `tinyasr_ptt_ext.rs` (sparse-clone & build pinned `dkaraush/tinyasr` static library), `dev.sh` (`make dev` / `make prod`), `dev-monitor.py` (`make dev-status` / `make dev-watch`), release scripts.
 - `tests/` — offline unit & regression test suite (`make test`).
 - `experiments/` — disposable bench harnesses and A/B tests only.
@@ -108,6 +108,11 @@ protocol-only; diagnostics go to stderr. Defined and versioned in
   updates `~/.abra/memory.db` (unrecording prior correction diffs on re-edit).
 - `memory_list` / `memory_delete {correction_id}` → `{entries}` — lists or
   forgets learned correction pairs in `~/.abra/memory.db`.
+- `memory_audit {dry_run?, max_entries?, model?}` → `{started, dry_run, learning}` —
+  triggers a non-blocking background LLM drift audit over non-`manual` rows in
+  `~/.abra/memory.db` (rejected in minimal mode). Results and proposed drops are
+  exposed in `learning_status`, and applied deletions are logged to
+  `~/.abra/memory_audit.jsonl`.
 - `review_list {limit?, before_id?, project?, query?}` →
   `{total, next_cursor, projects, items}` — flagged Shadow Teacher queue with
   bracket-safe structured `segments`, `changed_words`, and on-disk `audio_path`.

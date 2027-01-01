@@ -12,7 +12,7 @@ In this design, **Reflex** is the fast, always-available native CPU tier that re
    - Embedded directly in `AbraShell`, wired straight to `AudioCapture`'s 16 kHz float32 stream with zero IPC overhead.
    - Handles real-time streaming captions in the floating pill, Silero Voice Activity Detection (VAD), learned End-of-Utterance (EOU) detection, instant Fast/hands-free dictation, and voice-editing triggers.
 2. **Deliberate Layer (Python/MLX + optional Live Repair + personal LoRA)**
-   - Handles high-accuracy full-context transcription (`cohere-transcribe-2.0-8bit`, Parakeet TDT v3, or custom HTTP), personal LoRA voice adaptation, contextual Live Repair, and future pluggable external command/agent hooks.
+   - Handles high-accuracy full-context transcription (`cohere-transcribe-2.0-8bit`, Parakeet TDT v3, or custom HTTP), personal LoRA voice adaptation, and contextual Live Repair (while `AbraShell` routes explicit commands to pluggable local CLI or webhook hooks).
 
 Because the Reflex layer runs on CPU performance cores while MLX runs on the Apple Silicon GPU, both layers decode concurrently in Dual mode (in live usage, `AbraShell` waits up to 250 ms for the secondary CPU transcript before dispatching to the Python engine).
 
@@ -53,22 +53,30 @@ Key takeaways:
   - *Audio cues:* Distinct subtle cues for *committed* (`voice-commit.wav`) and *undone* (`voice-undo.wav`).
 - **Future voice-editing expansions:** `"Wait, actually..."` standalone revision trigger, `"replace X with Y"`, `"make that shorter"`, per-window focus tracking, and a dedicated *command heard* cue.
 
-### Layer 3: Always-On Addressable Mode (Wake & Intent Gate)
-- Low-CPU idle Silero VAD + local `tinyasr` listening (no audio leaves the Mac while idle).
-- Explicit wake address ("Abra, ..." / "Hey Abra...") plus a short follow-up window (~10 s) and an optional lightweight intent gate (`dictate` | `edit` | `command` | `ignore`).
-- Unmistakable visual state in the pill and menu bar distinguishing *passively listening* from *actively capturing*.
+### Layer 3: Always-On Addressable Mode (available on `main`, upcoming release)
+- **Local passive standby:** Uses `tinyasr`'s Silero VAD + streaming CPU decoder (`WakeWord.swift` for parsing/state types; `main.swift` for lifecycle and the rolling 10-second timer) so no audio leaves the Mac while waiting in standby. Opt-in and off by default (`Settings → General` or menu bar popover); requires the local TinyASR model, **Dual** or **Fast** mode (disabled in Accurate mode), and a supported TinyASR language (`en`, `ru`, `uk`).
+- **Strict wake grammar & custom wake phrases:** Supports greeted wake (`"Hey Abra, ..."`, `"Okay Abra, ..."`), punctuation-paused bare wake (`"Abra, ..."`), bare wake + known voice commands (`"Abra scratch that"`, `"Abra send it"`), and custom natural phrases (e.g. `"Hey Jarvis"`, `"C-3PO"`), while ignoring ordinary prose mentions (`"Abra is an open source app"`, `"Abra-cadabra"`).
+- **Rolling 10-second follow-up window:** Both bare wake (`"Hey Abra"`) and addressed wake instructions open a rolling 10-second engaged window with a distinct inverted **Abra** badge in the floating pill (separate from the menu bar's passive standby banner); a bare wake also plays a subtle ascending chime (`voice-wake.wav`) when sounds are enabled. While engaged, `"go to sleep"` returns to passive standby (leaving the microphone active for the wake phrase); `"Hey Abra, start hands-free"` enters continuous hands-free dictation (where `"stop listening"` exits hands-free back to wake standby); and `"Abra, turn off wake mode"` disables wake listening completely.
+- **Lifecycle safety:** Push-to-talk and hands-free suspend and resume wake standby cleanly; macOS sleep/wake tears down capture before sleep and attempts to resume standby after wake when eligible, with bounded mic retry.
 
-### Layer 4: Pluggable Command & Computer-Use Hook
-- Decouple voice capture from output sinks so every finalized utterance emits a structured `snake_case` JSON event:
+### Layer 4: Pluggable Command & Computer-Use Hook (available on `main`, upcoming release)
+- **Decoupled utterance routing (`CommandHook.swift`):** Opt-in under `Settings → General → Automation` with two trigger modes: **Prefix** (`"Command, <instruction>"` or `"Run command <instruction>"`, excluding prose like `"Run command line tools"`) and **Wake** (routes wake-addressed utterances plus any unaddressed follow-up speech spoken while the engaged wake window is open; the rolling 10-second timeout pauses while a command runs and restarts when it finishes).
+- **Structured `snake_case` JSON event contract:**
   ```json
   {
+    "schema_version": 1,
     "transcript": "...",
     "mode": "command",
+    "source": "push_to_talk",
     "active_app": "...",
+    "active_bundle_id": "...",
     "window_title": "...",
     "selected_text": "...",
-    "last_paste": "..."
+    "last_paste": "...",
+    "timestamp": "..."
   }
   ```
-- Route utterances to three sinks: **Dictate** (paste), **Edit** (undo/rewrite/keys), or **Command Hook** (a user-configured local CLI or webhook that can drive shell automation, coding assistants, or computer-use agents and stream status back to the pill).
-- Also enables 100x realtime offline transcription for long recordings using `tinyasr_file`'s bounded ~3 MB audio window + `tinypar` paragraph formatting.
+- **Local CLI sink:** Runs local executables directly via `Foundation.Process` (never `/bin/sh`) with `F_SETNOSIGPIPE` + `SIGPIPE` ignored, a single hard 15-second timeout, bounded stdout/stderr drain, and process-group `SIGKILL` cleanup on timeout. Abra delivers the event locally, though the user-configured executable itself is not network-sandboxed.
+- **Webhook sink:** Requires `https://` for non-localhost hosts, refuses all HTTP 3xx redirects, enforces a 256 KB streaming response cap, and blocks remote (non-localhost) webhooks in **Minimal mode** (localhost services are permitted locally and may themselves make outbound requests).
+- **Privacy, logging & safe actions:** `selected_text` is always emitted (`""` when disabled or unavailable, capped at 4,000 characters), defaults off, and skips elements identified as `AXSecureTextField` or whose Accessibility role cannot be read. Hook targets persist in UserDefaults and hook errors log to `~/Library/Logs/abra-shell.log`, so avoid embedding credentials in target strings or returning sensitive data in error messages. Hook responses return `action` (`"none"`, `"paste"`, `"copy"`, or `"replace_last"`), optional `text`, and `status`; dispatch-time focus and paste-ID pinning prevent late hook replies from overwriting text in a different app (falling back safely to clipboard copy).
+- **Future expansions:** Lightweight local intent classifier (`dictate` | `edit` | `command` | `ignore`) and 100x realtime offline transcription for long recordings using `tinyasr_file`'s bounded ~3 MB audio window + `tinypar` paragraph formatting.

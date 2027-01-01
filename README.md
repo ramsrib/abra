@@ -80,6 +80,24 @@ With the optional ~34 MB native CPU engine (`tinyasr`, downloaded from `Telegram
 - Sentences stream live in the pill and paste automatically as you pause (bypassing Python History, Review, and AI cleanup), with an automatic 5-minute idle pause.
 - Single-tap **Fn**, click **Stop Hands-Free**, or say **"stop listening"** to stop.
 
+### Always-on wake word (opt-in; available on `main`, upcoming release)
+
+Turn on **Always-on wake word** in **Settings → General** (or from the menu bar; off by default) to address abra without pressing a key. It requires the local ~34 MB engine, **Dual** or **Fast** mode (unavailable in Accurate mode), and a supported TinyASR language (`en`, `ru`, `uk`):
+
+- **Local standby:** listens locally using voice activity detection and TinyASR. No audio leaves your Mac while waiting in standby.
+- **Address abra:** say **"Hey Abra, ..."** (or a custom wake phrase) to dictate or run a voice command, or say **"Hey Abra"** alone to open a rolling 10-second follow-up window with an **Abra** badge in the floating pill and a subtle wake chime. Addressing abra with an instruction also opens that follow-up window.
+- **Session controls:** while awake in the follow-up window, say **"go to sleep"** to return to passive standby (the microphone stays active for the wake phrase). Say **"Hey Abra, start hands-free"** to switch to continuous hands-free dictation (saying **"stop listening"** exits hands-free and resumes wake standby if wake mode is on). Say **"Abra, turn off wake mode"** to stop always-on listening completely.
+- Ordinary mentions like *"Abra is an open source app"* stay ignored unless preceded by a greeting or pause. Push-to-talk and hands-free suspend and resume wake standby cleanly, and macOS sleep/wake tears down capture before sleep and attempts to resume standby when eligible.
+
+### Pluggable command hook (opt-in; available on `main`, upcoming release)
+
+Turn on **Command hook** under **Settings → General → Automation** (off by default) to route voice commands to a local command-line executable or webhook:
+
+- **Trigger modes:** **Prefix** mode routes utterances starting with **"Command, ..."** or **"Run command ..."** (leaving normal phrases like *"Run command line tools"* as dictation). **Wake** mode also routes wake-addressed utterances, including unaddressed follow-up speech spoken while the engaged wake window is open (its 10-second timeout pauses while a command runs and restarts when it finishes).
+- **Structured JSON contract:** abra sends a `snake_case` JSON event (over stdin for a local command-line executable run directly without a shell, or HTTP POST for a webhook) with `schema_version`, `transcript`, `mode`, `source`, `active_app`, `active_bundle_id`, `window_title`, `selected_text` (always included as `""` unless enabled in Settings, capped at 4,000 characters, and skipped on fields identified as `AXSecureTextField` or when the focused element's role cannot be read), `last_paste`, and `timestamp`.
+- **Actions returned to abra:** your hook can respond with JSON (`action`: `"none"`, `"paste"`, `"copy"`, or `"replace_last"`, plus optional `text` and `status`) to paste text, copy to the clipboard, replace the last paste, or show a brief status pill.
+- **Safety guardrails:** 15-second hard timeout, 256 KB response limit, HTTPS required for non-localhost webhooks, HTTP redirects refused, and remote webhooks blocked in **Minimal mode** (see [`docs/voice-interface.md`](docs/voice-interface.md) for the wire contract and cleanup details). Turn on Command hook, configure a trusted target, and click **Test** in Settings before issuing voice commands. Avoid placing secret tokens in the target string (stored in macOS UserDefaults) or returning sensitive data in hook error messages (logged to `~/Library/Logs/abra-shell.log`).
+
 ### Voice editing and hands-free controls
 
 Voice editing works in both push-to-talk and hands-free mode and can be turned on or off in **Settings → General**:
@@ -105,6 +123,7 @@ During an active hands-free session, these session and formatting controls stay 
 
 - **Dictionary:** add custom replacements for names, acronyms, and technical terms.
 - **Memory:** when you fix a transcript in **History** or approve/edit a fix in **Review**, abra learns plausible speech-recognition corrections immediately. Passive edits observed in supported terminal sessions pass through a phonetic filter (reducing prose rewrites, stopword swaps, polarity flips, and typos) and stay staged until they recur (or are re-confirmed in History).
+- **Optional LLM memory audit (available on `main`, upcoming release):** run `uv run abra-memory-audit --dry-run` to preview (note that `--dry-run` still sends non-manual pairs to Gemini and only skips deletion), or set `auto_memory_audit = true` alongside `auto_teacher = true` under `[learning]` in `~/.abra/config.toml` (enabling `auto_teacher` also enables Background review clip uploads to Gemini). Manual entries are never touched, and every removed row is written to `~/.abra/memory_audit.jsonl` before deletion.
 
 ### Adapts to your voice
 
@@ -136,15 +155,17 @@ Off by default. Turn it on in **Settings** (`⌘,`) to polish transcripts with G
 
 **Dictation is local by default.** Speech recognition runs on your Mac unless you configure a custom remote speech server.
 
-**Your data stays on your Mac.** Recordings, transcripts, dictionary rules, learned corrections, config, voice adapters, and optional TinyASR CPU models (`~/.abra/models/tinyasr/`) are stored locally under `~/.abra/` (with best-effort owner-only `0700`/`0600` permissions). If optional Temple terminal integration is enabled, recent conversation turns from the focused session can be stored in clip metadata (visible terminal screen lines are never persisted to disk). Downloaded MLX speech models live in your local Hugging Face cache, and basic app preferences (like your chosen hotkey and voice mode) use macOS UserDefaults. You can delete your `~/.abra/` data at any time.
+**Your data stays on your Mac.** Recordings, transcripts, dictionary rules, learned corrections, config, voice adapters, and optional TinyASR CPU models (`~/.abra/models/tinyasr/`) are stored locally under `~/.abra/` (with best-effort owner-only `0700`/`0600` permissions). If optional Temple terminal integration is enabled, recent conversation turns from the focused session can be stored in clip metadata (visible terminal screen lines are never persisted to disk). Downloaded MLX speech models live in your local Hugging Face cache, app preferences (such as hotkey, voice mode, wake phrase, and Command hook target) use macOS UserDefaults, and app diagnostics (including Command hook error output) are logged to `~/Library/Logs/abra-shell.log`. You can delete your `~/.abra/` data at any time.
 
 **Cloud features are strictly opt-in.** Nothing is sent to a cloud AI service or remote server unless you turn one of these on:
 
 - **Custom remote speech server:** posts recorded WAV audio to the HTTP server you configure.
 - **AI cleanup with a cloud provider:** sends transcript text along with your vocabulary, learned corrections, and any enabled session context to that provider.
 - **Background review** (or clicking **Run now** in Personalization): uploads recent recordings, transcripts, vocabulary, and project metadata to your configured Gemini model to check for word mismatches.
+- **Optional LLM memory audit** (`abra-memory-audit`, including `--dry-run`, or `[learning] auto_memory_audit = true`): sends non-manual learned correction pairs from `~/.abra/memory.db` to your configured Gemini model to inspect for drift.
+- **Command hook:** posts your command transcript, frontmost app/window metadata, last paste, and (if opted in) selected text to the target you configure. In **Wake** trigger mode, unaddressed follow-up speech spoken while the engaged wake window is open is also routed to the hook (the rolling 10-second timeout can extend while a command runs and restarts when it finishes). For local command-line executables and `localhost` webhooks, abra delivers the event locally, but that program or local service may itself access the network or forward data elsewhere (Minimal mode blocks remote webhooks, not local programs).
 
-**Want local-only dictation?** Leave AI cleanup, Background review, and custom remote speech server off, or turn on **Minimal mode** (disables remote transcription and all cloud AI features; model downloads and update checks may still use the network).
+**Want local-only dictation?** Leave AI cleanup, Background review, LLM memory audit, Command hook, and custom remote speech server off, or turn on **Minimal mode** (disables remote transcription, remote command webhooks, and all cloud AI features; model downloads, update checks, and local command-line hooks are not sandboxed by Minimal mode). Note that **Always-on wake word** keeps the microphone active locally while enabled (including after returning to standby), shown clearly in the menu bar.
 
 ## Build from source
 
